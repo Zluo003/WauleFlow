@@ -1,255 +1,470 @@
 <template>
-  <div class="bgArt" aria-hidden="true">
-    <canvas ref="emblemCanvas" />
+  <div class="bgStage" aria-hidden="true">
+    <div class="ambientGlow glowPrimary" />
+    <div class="ambientGlow glowSecondary" />
+    <div class="dotGrid" />
+    <div class="viewfinderFrame">
+      <span class="corner topLeft" />
+      <span class="corner topRight" />
+      <span class="corner bottomLeft" />
+      <span class="corner bottomRight" />
+    </div>
+
+    <div class="canvasPreview" :style="parallaxStyle">
+      <svg class="flowLinks" viewBox="0 0 640 440" fill="none" preserveAspectRatio="xMidYMid meet">
+        <defs>
+          <linearGradient id="flowLineA" x1="168" y1="118" x2="332" y2="208" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="currentColor" stop-opacity="0.22" />
+            <stop offset="50%" stop-color="#15a362" stop-opacity="0.72" />
+            <stop offset="100%" stop-color="currentColor" stop-opacity="0.28" />
+          </linearGradient>
+          <linearGradient id="flowLineB" x1="342" y1="266" x2="226" y2="338" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="currentColor" stop-opacity="0.28" />
+            <stop offset="50%" stop-color="#15a362" stop-opacity="0.78" />
+            <stop offset="100%" stop-color="currentColor" stop-opacity="0.22" />
+          </linearGradient>
+        </defs>
+
+        <path class="baseCurve" d="M 224 114 C 282 114, 276 196, 336 196" stroke="url(#flowLineA)" stroke-width="1.6" />
+        <path class="pulseCurve pulseA" d="M 224 114 C 282 114, 276 196, 336 196" stroke="#15a362" stroke-width="2" stroke-linecap="round" />
+
+        <path class="baseCurve" d="M 336 250 C 282 250, 292 332, 240 332" stroke="url(#flowLineB)" stroke-width="1.6" />
+        <path class="pulseCurve pulseB" d="M 336 250 C 282 250, 292 332, 240 332" stroke="#15a362" stroke-width="2" stroke-linecap="round" />
+      </svg>
+
+      <article class="flowNode nodeScript">
+        <header class="nodeHead">
+          <span class="nodeTag">01 · SCRIPT</span>
+          <span class="nodeMeta">SC.04</span>
+        </header>
+        <div class="nodeBody">
+          <div class="scriptLine strong" />
+          <div class="scriptLine medium" />
+          <div class="scriptLine short" />
+          <div class="scriptChips">
+            <span>24mm</span>
+            <span>夜戏</span>
+            <span>跟拍</span>
+          </div>
+        </div>
+        <span class="nodePort portRight" />
+      </article>
+
+      <article class="flowNode nodeDirector">
+        <header class="nodeHead">
+          <span class="nodeTag accent">02 · WAULEDIRECTOR</span>
+          <span class="liveBadge"><i />3D PREVIS</span>
+        </header>
+        <div class="directorViewport">
+          <svg viewBox="0 0 240 130" fill="none">
+            <g class="gridLines" stroke="currentColor" stroke-opacity="0.16" stroke-width="0.9">
+              <line x1="12" y1="108" x2="228" y2="108" />
+              <line x1="32" y1="88" x2="208" y2="88" />
+              <line x1="54" y1="70" x2="186" y2="70" />
+              <line x1="74" y1="54" x2="166" y2="54" />
+              <line x1="120" y1="42" x2="22" y2="118" />
+              <line x1="120" y1="42" x2="74" y2="118" />
+              <line x1="120" y1="42" x2="120" y2="118" />
+              <line x1="120" y1="42" x2="166" y2="118" />
+              <line x1="120" y1="42" x2="218" y2="118" />
+            </g>
+            <path d="M 52 92 L 122 58 L 154 76 L 96 108 Z" fill="#15a362" fill-opacity="0.14" stroke="#15a362" stroke-opacity="0.55" stroke-width="1" />
+            <circle cx="136" cy="70" r="6" fill="currentColor" fill-opacity="0.82" />
+            <path d="M 136 78 L 136 96" stroke="currentColor" stroke-opacity="0.72" stroke-width="2.2" stroke-linecap="round" />
+            <circle cx="170" cy="80" r="4.8" fill="#15a362" />
+            <path d="M 170 86 L 170 100" stroke="#15a362" stroke-width="2" stroke-linecap="round" />
+            <rect x="40" y="85" width="16" height="11" rx="2.5" stroke="#15a362" stroke-width="1.3" fill="#15a362" fill-opacity="0.18" />
+            <path d="M 56 88 L 63 85 L 63 96 L 56 93 Z" fill="#15a362" fill-opacity="0.65" />
+          </svg>
+          <div class="viewportHud">
+            <span>CAM A · f/2.8</span>
+            <span>24 FPS</span>
+          </div>
+        </div>
+        <span class="nodePort portLeft" />
+        <span class="nodePort portBottomLeft" />
+      </article>
+
+      <article class="flowNode nodeRender">
+        <header class="nodeHead">
+          <span class="nodeTag">03 · CINEMA RENDER</span>
+          <span class="nodeMeta">15.0s · HD</span>
+        </header>
+        <div class="renderFrames">
+          <div class="frameThumb frameA" />
+          <div class="frameThumb frameB" />
+          <div class="frameThumb frameC" />
+        </div>
+        <div class="timelineBar">
+          <div class="timelineFill" />
+        </div>
+        <span class="nodePort portTopRight" />
+      </article>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
-const emblemCanvas = ref<HTMLCanvasElement>();
-let context: CanvasRenderingContext2D | null = null;
-let resizeObserver: ResizeObserver | undefined;
-let themeObserver: MutationObserver | undefined;
-let reducedMotion: MediaQueryList | undefined;
-let animationId = 0;
-let lastFrame = 0;
-let elapsed = 0;
-let width = 0;
-let height = 0;
-let pixelRatio = 1;
-let darkTheme = true;
-const pointer = { x: 0.5, y: 0.45, targetX: 0.5, targetY: 0.45 };
+const offsetX = ref(0);
+const offsetY = ref(0);
 const events = new AbortController();
 
-const markPaths = [
-  "M 97.36 338.87 A 40.25 40.25 0 0 1 131.44 277.21 L 273.52 277.21 A 15.78 15.78 0 0 1 286.57 301.87 L 270.12 326.08 A 44.20 44.20 0 0 0 270.26 375.99 L 437.28 618.50 A 62.35 62.35 0 0 1 437.63 688.71 L 405.72 736.06 A 35.51 35.51 0 0 1 346.19 735.10 Z",
-  "M 373.58 338.87 A 40.25 40.25 0 0 1 407.66 277.21 L 549.74 277.21 A 15.78 15.78 0 0 1 562.80 301.87 L 546.34 326.08 A 44.20 44.20 0 0 0 546.48 375.99 L 713.50 618.50 A 62.35 62.35 0 0 1 713.85 688.71 L 681.94 736.06 A 35.51 35.51 0 0 1 622.41 735.10 Z",
-  "M 686.85 329.18 A 33.94 33.94 0 0 1 715.60 277.21 L 900.15 277.21 A 33.94 33.94 0 0 1 928.17 330.29 L 827.88 477.07 A 29.20 29.20 0 0 1 779.03 476.11 Z",
-];
-
-function detectDarkTheme() {
-  const root = document.documentElement;
-  const mode = root.getAttribute("theme-mode") || root.getAttribute("data-theme");
-  if (mode === "light") return false;
-  if (mode === "dark") return true;
-  return root.classList.contains("dark");
-}
-
-function drawWauleEmblem(ctx: CanvasRenderingContext2D, centerX: number, centerY: number, scale: number, pulse: number) {
-  ctx.save();
-  ctx.translate(centerX, centerY);
-  ctx.scale(scale, scale);
-  ctx.translate(-512, -512);
-
-  // 柔和黑白单色外光晕
-  const aura = ctx.createRadialGradient(512, 512, 48, 512, 512, 470);
-  if (darkTheme) {
-    aura.addColorStop(0, `rgba(255, 255, 255, ${0.14 + pulse * 0.05})`);
-    aura.addColorStop(0.55, `rgba(212, 212, 216, ${0.05 + pulse * 0.02})`);
-    aura.addColorStop(1, "rgba(9, 10, 13, 0)");
-  } else {
-    aura.addColorStop(0, `rgba(17, 19, 24, ${0.08 + pulse * 0.03})`);
-    aura.addColorStop(0.55, `rgba(17, 19, 24, ${0.03 + pulse * 0.015})`);
-    aura.addColorStop(1, "rgba(244, 244, 245, 0)");
-  }
-  ctx.fillStyle = aura;
-  ctx.fillRect(0, 0, 1024, 1024);
-
-  // 外圈精密光学定位环
-  ctx.save();
-  ctx.translate(512, 512);
-  ctx.rotate(elapsed * 0.05);
-  ctx.strokeStyle = darkTheme ? "rgba(255, 255, 255, 0.14)" : "rgba(17, 19, 24, 0.12)";
-  ctx.lineWidth = 2.5;
-  ctx.setLineDash([16, 14]);
-  ctx.beginPath();
-  ctx.arc(0, 0, 445, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.restore();
-
-  // 居中悬浮 WauleFlow 标志（纯黑白质感层次，无蓝色）
-  const fillGrad = ctx.createLinearGradient(96, 260, 928, 760);
-  if (darkTheme) {
-    fillGrad.addColorStop(0, "rgba(255, 255, 255, 0.98)");
-    fillGrad.addColorStop(0.55, "rgba(236, 238, 242, 0.94)");
-    fillGrad.addColorStop(1, "rgba(204, 208, 216, 0.88)");
-  } else {
-    fillGrad.addColorStop(0, "rgba(15, 17, 21, 0.96)");
-    fillGrad.addColorStop(0.55, "rgba(28, 31, 38, 0.92)");
-    fillGrad.addColorStop(1, "rgba(52, 56, 66, 0.86)");
-  }
-  ctx.fillStyle = fillGrad;
-  for (const pathData of markPaths) {
-    ctx.fill(new Path2D(pathData));
-  }
-
-  ctx.restore();
-}
-
-function draw() {
-  if (!context || !width || !height) return;
-  const ctx = context;
-  ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-
-  // 1. 极简黑白灰基底渐层
-  const baseGrad = ctx.createLinearGradient(0, 0, width, height);
-  if (darkTheme) {
-    baseGrad.addColorStop(0, "#14161b");
-    baseGrad.addColorStop(0.5, "#0b0c0f");
-    baseGrad.addColorStop(1, "#050608");
-  } else {
-    baseGrad.addColorStop(0, "#fafafa");
-    baseGrad.addColorStop(0.55, "#f3f4f6");
-    baseGrad.addColorStop(1, "#e9ebee");
-  }
-  ctx.fillStyle = baseGrad;
-  ctx.fillRect(0, 0, width, height);
-
-  const shiftX = (pointer.x - 0.5) * 44;
-  const shiftY = (pointer.y - 0.5) * 32;
-  const pulse = (Math.sin(elapsed * 1.1) + 1) * 0.5;
-
-  // 2. 极简中性柔光雾层
-  const ribbons = [
-    { cx: width * 0.28 + Math.sin(elapsed * 0.36) * 60 + shiftX * 0.6, cy: height * 0.26 + Math.cos(elapsed * 0.28) * 42 + shiftY * 0.6, r: Math.max(width, height) * 0.54, color: darkTheme ? "rgba(255, 255, 255, 0.065)" : "rgba(17, 19, 24, 0.045)" },
-    { cx: width * 0.74 + Math.cos(elapsed * 0.31) * 56 - shiftX * 0.5, cy: height * 0.34 + Math.sin(elapsed * 0.41) * 44 + shiftY * 0.5, r: Math.max(width, height) * 0.48, color: darkTheme ? "rgba(228, 228, 231, 0.05)" : "rgba(39, 39, 42, 0.035)" },
-    { cx: width * 0.52 + Math.sin(elapsed * 0.25 + 1.4) * 70 + shiftX * 0.3, cy: height * 0.78 + Math.cos(elapsed * 0.33) * 36 - shiftY * 0.4, r: Math.max(width, height) * 0.46, color: darkTheme ? "rgba(255, 255, 255, 0.04)" : "rgba(17, 19, 24, 0.03)" },
-  ];
-  for (const ribbon of ribbons) {
-    const grad = ctx.createRadialGradient(ribbon.cx, ribbon.cy, 0, ribbon.cx, ribbon.cy, ribbon.r);
-    grad.addColorStop(0, ribbon.color);
-    grad.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
-  }
-
-  // 3. 极淡中性斜向光带
-  ctx.save();
-  ctx.translate(width * 0.5 + shiftX * 0.4, height * 0.48 + shiftY * 0.4);
-  ctx.rotate(-0.48 + Math.sin(elapsed * 0.18) * 0.03);
-  const beamWidth = Math.max(width, height) * 1.4;
-  for (let index = -2; index <= 2; index++) {
-    const offset = index * 92 + Math.sin(elapsed * 0.5 + index) * 14;
-    const beamGrad = ctx.createLinearGradient(-beamWidth / 2, offset, beamWidth / 2, offset);
-    const alpha = (0.04 - Math.abs(index) * 0.007) * (darkTheme ? 1 : 0.85);
-    const rgb = darkTheme ? "255, 255, 255" : "17, 19, 24";
-    beamGrad.addColorStop(0, `rgba(${rgb}, 0)`);
-    beamGrad.addColorStop(0.5, `rgba(${rgb}, ${alpha.toFixed(4)})`);
-    beamGrad.addColorStop(1, `rgba(${rgb}, 0)`);
-    ctx.fillStyle = beamGrad;
-    ctx.fillRect(-beamWidth / 2, offset - 20, beamWidth, 40);
-  }
-  ctx.restore();
-
-  // 4. 精密点阵矩阵（单色黑白呼吸波纹）
-  const spacing = width < 640 ? 28 : 34;
-  const centerX = width * 0.5 + shiftX * 0.5;
-  const centerY = height * 0.46 + shiftY * 0.5;
-  const maxDist = Math.hypot(width, height) * 0.56;
-  const dotRgb = darkTheme ? "244, 244, 245" : "24, 24, 27";
-  for (let y = spacing / 2; y < height; y += spacing) {
-    for (let x = spacing / 2; x < width; x += spacing) {
-      const dist = Math.hypot(x - centerX, y - centerY);
-      const wave = (Math.sin(dist * 0.018 - elapsed * 1.45 + x * 0.004) + 1) * 0.5;
-      const falloff = Math.max(0.18, 1 - dist / maxDist);
-      const alpha = (0.05 + wave * 0.11) * falloff * (darkTheme ? 1 : 0.78);
-      const radius = 0.85 + wave * 0.8;
-      ctx.fillStyle = `rgba(${dotRgb}, ${alpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  // 5. 居中悬浮 WauleFlow 主徽标
-  const emblemSize = Math.min(width * 0.46, height * 0.46, 360);
-  drawWauleEmblem(ctx, centerX, centerY, emblemSize / 1024, pulse);
-}
-
-function tick(timestamp: number) {
-  animationId = 0;
-  if (events.signal.aborted || document.hidden || reducedMotion?.matches || !width || !height) return;
-  if (!lastFrame || timestamp - lastFrame >= 1000 / 30) {
-    elapsed += lastFrame ? Math.min((timestamp - lastFrame) / 1000, 0.07) : 0;
-    lastFrame = timestamp;
-    pointer.x += (pointer.targetX - pointer.x) * 0.08;
-    pointer.y += (pointer.targetY - pointer.y) * 0.08;
-    draw();
-  }
-  animationId = requestAnimationFrame(tick);
-}
-
-function syncAnimation() {
-  cancelAnimationFrame(animationId);
-  animationId = 0;
-  lastFrame = 0;
-  draw();
-  if (width && height && !document.hidden && !reducedMotion?.matches && !events.signal.aborted) {
-    animationId = requestAnimationFrame(tick);
-  }
-}
-
-function resize() {
-  const canvas = emblemCanvas.value;
-  if (!canvas) return;
-  const bounds = canvas.getBoundingClientRect();
-  width = bounds.width;
-  height = bounds.height;
-  pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(width * pixelRatio);
-  canvas.height = Math.round(height * pixelRatio);
-  syncAnimation();
-}
+const parallaxStyle = computed(() => ({
+  transform: `translate3d(${offsetX.value.toFixed(1)}px, ${offsetY.value.toFixed(1)}px, 0)`,
+}));
 
 onMounted(() => {
-  const canvas = emblemCanvas.value;
-  if (!canvas) return;
-  context = canvas.getContext("2d");
-  if (!context) return;
-  darkTheme = detectDarkTheme();
-  reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  resizeObserver = new ResizeObserver(resize);
-  resizeObserver.observe(canvas);
-  themeObserver = new MutationObserver(() => {
-    const next = detectDarkTheme();
-    if (next === darkTheme) return;
-    darkTheme = next;
-    draw();
-  });
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "theme-mode", "data-theme"] });
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  if (reducedMotion.matches) return;
   window.addEventListener("pointermove", event => {
-    if (event.pointerType === "touch" || reducedMotion?.matches || !width || !height) return;
-    const bounds = canvas.getBoundingClientRect();
-    if (!bounds.width || !bounds.height) return;
-    pointer.targetX = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
-    pointer.targetY = Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height));
+    if (event.pointerType === "touch") return;
+    const nx = event.clientX / Math.max(window.innerWidth, 1) - 0.5;
+    const ny = event.clientY / Math.max(window.innerHeight, 1) - 0.5;
+    offsetX.value = nx * -14;
+    offsetY.value = ny * -10;
   }, { passive: true, signal: events.signal });
-  document.addEventListener("visibilitychange", syncAnimation, { signal: events.signal });
-  reducedMotion.addEventListener("change", syncAnimation, { signal: events.signal });
-  resize();
 });
 
 onBeforeUnmount(() => {
   events.abort();
-  cancelAnimationFrame(animationId);
-  resizeObserver?.disconnect();
-  themeObserver?.disconnect();
 });
 </script>
 
 <style lang="scss" scoped>
-.bgArt {
+.bgStage {
   position: absolute;
   inset: 0;
   overflow: hidden;
   pointer-events: none;
+  color: #14181f;
+  background:
+    radial-gradient(circle at 22% 18%, rgb(21 163 98 / 11%), transparent 46%),
+    radial-gradient(circle at 82% 78%, rgb(20 24 31 / 5%), transparent 50%),
+    linear-gradient(155deg, #f8faf9 0%, #f1f4f6 52%, #e9eef1 100%);
 
-  canvas {
-    display: block;
-    width: 100%;
-    height: 100%;
+  .dark & {
+    color: #f3f5f8;
+    background:
+      radial-gradient(circle at 20% 18%, rgb(21 163 98 / 16%), transparent 44%),
+      radial-gradient(circle at 82% 80%, rgb(148 163 184 / 9%), transparent 48%),
+      linear-gradient(160deg, #101419 0%, #0b0e12 52%, #080a0d 100%);
+  }
+
+  .ambientGlow {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(72px);
+    opacity: 0.7;
+
+    &.glowPrimary {
+      top: -120px;
+      left: -80px;
+      width: 420px;
+      height: 420px;
+      background: rgb(21 163 98 / 16%);
+
+      .dark & { background: rgb(21 163 98 / 20%); }
+    }
+
+    &.glowSecondary {
+      right: -110px;
+      bottom: -140px;
+      width: 460px;
+      height: 460px;
+      background: rgb(15 23 42 / 7%);
+
+      .dark & { background: rgb(255 255 255 / 6%); }
+    }
+  }
+
+  .dotGrid {
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgb(15 23 42 / 14%) 1px, transparent 1px);
+    background-size: 24px 24px;
+    mask-image: radial-gradient(circle at 50% 48%, #000000 32%, transparent 86%);
+
+    .dark & {
+      background-image: radial-gradient(rgb(255 255 255 / 12%) 1px, transparent 1px);
+    }
+  }
+
+  .viewfinderFrame {
+    position: absolute;
+    inset: 24px;
+
+    .corner {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      border-color: rgb(15 23 42 / 16%);
+      border-style: solid;
+      border-width: 0;
+
+      .dark & { border-color: rgb(255 255 255 / 14%); }
+
+      &.topLeft { top: 0; left: 0; border-top-width: 1.5px; border-left-width: 1.5px; }
+      &.topRight { top: 0; right: 0; border-top-width: 1.5px; border-right-width: 1.5px; }
+      &.bottomLeft { bottom: 0; left: 0; border-bottom-width: 1.5px; border-left-width: 1.5px; }
+      &.bottomRight { bottom: 0; right: 0; border-bottom-width: 1.5px; border-right-width: 1.5px; }
+    }
+  }
+
+  .canvasPreview {
+    position: absolute;
+    top: 46%;
+    left: 50%;
+    width: min(640px, 92%);
+    aspect-ratio: 640 / 440;
+    margin-top: -220px;
+    margin-left: min(-320px, -46%);
+    transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+
+    .flowLinks {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+
+      .pulseCurve {
+        stroke-dasharray: 28 190;
+        animation: flowDash 4.4s linear infinite;
+
+        &.pulseB {
+          animation-delay: -2.1s;
+        }
+      }
+    }
+
+    .flowNode {
+      position: absolute;
+      border: 1px solid rgb(15 23 42 / 10%);
+      border-radius: 16px;
+      background: rgb(255 255 255 / 84%);
+      box-shadow: 0 18px 40px -24px rgb(15 23 42 / 22%), 0 1px 0 rgb(255 255 255 / 80%) inset;
+      backdrop-filter: blur(14px);
+
+      .dark & {
+        border-color: rgb(255 255 255 / 10%);
+        background: rgb(18 22 29 / 84%);
+        box-shadow: 0 24px 48px -22px rgb(0 0 0 / 70%), 0 1px 0 rgb(255 255 255 / 6%) inset;
+      }
+
+      .nodeHead {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+
+        .nodeTag {
+          font-family: ui-monospace, "SF Mono", Menlo, monospace;
+          font-size: 10px;
+          font-weight: 600;
+          letter-spacing: 0.08em;
+          color: rgb(15 23 42 / 54%);
+
+          .dark & { color: rgb(255 255 255 / 54%); }
+
+          &.accent {
+            color: #15a362;
+          }
+        }
+
+        .nodeMeta {
+          font-family: ui-monospace, "SF Mono", Menlo, monospace;
+          font-size: 10px;
+          color: rgb(15 23 42 / 42%);
+
+          .dark & { color: rgb(255 255 255 / 42%); }
+        }
+
+        .liveBadge {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 2px 7px;
+          border-radius: 999px;
+          background: rgb(21 163 98 / 12%);
+          color: #15a362;
+          font-family: ui-monospace, "SF Mono", Menlo, monospace;
+          font-size: 9.5px;
+          font-weight: 600;
+          letter-spacing: 0.05em;
+
+          i {
+            width: 5px;
+            height: 5px;
+            border-radius: 50%;
+            background: #15a362;
+            animation: livePulse 2.4s ease-in-out infinite;
+          }
+        }
+      }
+
+      .nodePort {
+        position: absolute;
+        width: 9px;
+        height: 9px;
+        border: 2px solid #15a362;
+        border-radius: 50%;
+        background: #ffffff;
+
+        .dark & { background: #101419; }
+
+        &.portRight { top: 50%; right: -5px; transform: translateY(-50%); }
+        &.portLeft { top: 44%; left: -5px; transform: translateY(-50%); }
+        &.portBottomLeft { bottom: 20%; left: -5px; }
+        &.portTopRight { top: 46%; right: -5px; }
+      }
+
+      &.nodeScript {
+        top: 12%;
+        left: 5%;
+        width: 32%;
+        padding: 13px 14px;
+
+        .nodeBody {
+          display: grid;
+          gap: 7px;
+
+          .scriptLine {
+            height: 6px;
+            border-radius: 999px;
+            background: rgb(15 23 42 / 10%);
+
+            .dark & { background: rgb(255 255 255 / 11%); }
+            &.strong { width: 88%; background: rgb(15 23 42 / 20%); .dark & { background: rgb(255 255 255 / 24%); } }
+            &.medium { width: 72%; }
+            &.short { width: 54%; }
+          }
+
+          .scriptChips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 5px;
+            margin-top: 4px;
+
+            span {
+              padding: 2px 7px;
+              border-radius: 6px;
+              background: rgb(15 23 42 / 5%);
+              color: rgb(15 23 42 / 64%);
+              font-size: 10px;
+              font-weight: 500;
+
+              .dark & {
+                background: rgb(255 255 255 / 6%);
+                color: rgb(255 255 255 / 68%);
+              }
+            }
+          }
+        }
+      }
+
+      &.nodeDirector {
+        top: 25%;
+        right: 4%;
+        width: 44%;
+        padding: 13px 14px 12px;
+
+        .directorViewport {
+          position: relative;
+          overflow: hidden;
+          border: 1px solid rgb(15 23 42 / 8%);
+          border-radius: 10px;
+          background: linear-gradient(180deg, rgb(15 23 42 / 4%) 0%, rgb(15 23 42 / 8%) 100%);
+
+          .dark & {
+            border-color: rgb(255 255 255 / 8%);
+            background: linear-gradient(180deg, rgb(255 255 255 / 3%) 0%, rgb(0 0 0 / 34%) 100%);
+          }
+
+          svg {
+            display: block;
+            width: 100%;
+            height: auto;
+          }
+
+          .viewportHud {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 6px 9px;
+            border-top: 1px solid rgb(15 23 42 / 6%);
+            font-family: ui-monospace, "SF Mono", Menlo, monospace;
+            font-size: 9.5px;
+            color: rgb(15 23 42 / 50%);
+
+            .dark & {
+              border-top-color: rgb(255 255 255 / 7%);
+              color: rgb(255 255 255 / 50%);
+            }
+          }
+        }
+      }
+
+      &.nodeRender {
+        bottom: 8%;
+        left: 9%;
+        width: 38%;
+        padding: 13px 14px;
+
+        .renderFrames {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 6px;
+          margin-bottom: 10px;
+
+          .frameThumb {
+            aspect-ratio: 16 / 10;
+            border-radius: 6px;
+            border: 1px solid rgb(15 23 42 / 8%);
+
+            .dark & { border-color: rgb(255 255 255 / 8%); }
+
+            &.frameA { background: linear-gradient(135deg, rgb(21 163 98 / 26%), rgb(15 23 42 / 14%)); }
+            &.frameB { background: linear-gradient(135deg, rgb(21 163 98 / 38%), rgb(14 116 144 / 22%)); }
+            &.frameC { background: linear-gradient(135deg, rgb(15 23 42 / 16%), rgb(21 163 98 / 28%)); }
+          }
+        }
+
+        .timelineBar {
+          height: 5px;
+          overflow: hidden;
+          border-radius: 999px;
+          background: rgb(15 23 42 / 8%);
+
+          .dark & { background: rgb(255 255 255 / 10%); }
+
+          .timelineFill {
+            width: 68%;
+            height: 100%;
+            border-radius: inherit;
+            background: linear-gradient(90deg, #15a362 0%, #34d399 100%);
+          }
+        }
+      }
+    }
+  }
+}
+
+@keyframes flowDash {
+  from { stroke-dashoffset: 218; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bgStage .canvasPreview .flowLinks .pulseCurve,
+  .bgStage .canvasPreview .flowNode .nodeHead .liveBadge i {
+    animation: none;
   }
 }
 </style>
