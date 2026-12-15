@@ -236,3 +236,65 @@ apps/server/
 - 不新增测试框架、测试专用依赖、package scripts 中的测试或自检命令，以及 CI 自动测试入口。不把检查、依赖安装和环境准备隐式绑定到开发、构建或其他命令。
 - 开发时可按当前任务显式执行已有的 `typecheck`、构建和必要的手动验证，但不因此新增或保留测试代码；验证结果如实说明，不把编译通过当成功能测试通过。
 - **运行时业务校验必须保留。** 入参校验、权限与路径边界、文件冲突保护、更新检查、安装环境检测和产品调试功能不属于测试模块，不能因为名称包含 `check`、`assert` 或 `debug` 就删除。
+
+## 客户端打包、签名公证与 WauleFlow-API 升级产物规范
+
+### 版本号与升级源
+
+- 客户端与内置前端版本号统一维护在 `electrobun.config.ts` 的 `app.version`（`X.Y.Z` 格式，构建时亦可通过 `appVersion` 环境变量覆盖）。
+- 默认网关地址为 `https://flow.waule.ai`，客户端自动升级源地址为 `https://flow.waule.ai/api/v1/client-releases/updates`（可通过 `WAULEFLOW_API_BASE_URL` / `WAULEFLOW_UPDATE_BASE_URL` 覆盖）。
+- 打包前先清理对应目标的旧产物目录，避免混入上一版本的 `.tar.zst`、`.patch` 或安装包。
+
+### Windows（`win-x64`）打包与升级产物
+
+- **构建前置环境**：Windows x64 + NSIS（默认 `C:/Program Files (x86)/NSIS/makensis.exe`，可用 `NSIS_PATH` 覆盖）+ Visual Studio C++ 生成工具（需含 `Microsoft.VisualStudio.Component.VC.Tools.x86.x64`）+ `.NET Framework 4.x`（`csc.exe`）。
+- **打包命令**：
+  - 标准完整打包（产出 NSIS 安装包 + 应用内热升级全量包与清单，**不要只跑 `build:desktop`**，必须跑 `package:desktop` 才会生成 `Setup.exe`）：
+    ```powershell
+    Remove-Item -Recurse -Force build/desktop/artifacts -ErrorAction SilentlyContinue
+    bun run package:desktop
+    ```
+  - 如需自动对比线上基线生成增量补丁（`.patch`）并归档快照目录：
+    ```powershell
+    bun run release:desktop <X.Y.Z> --auto
+    ```
+    （首次发版或无需增量补丁时使用 `--initial`。）
+  - **代码签名（可选，有代码签名证书时启用）**：在执行上述命令前设置 `windowsSigningThumbprint=<40位证书SHA1指纹>`（可选 `windowsSignToolPath`、`windowsSigningTimestampUrl`），脚本会在打归档前自动给助手程序及最终 `Setup.exe` 签名并验签。
+- **产物目录**：`build/desktop/artifacts/`（Windows x64 下 `desktopTarget` 为空，直接输出在该目录；使用 `release:desktop` 时还会复制一份到 `build/desktop/releases/<X.Y.Z>/`）。
+- **上传至 WauleFlow-API（管理后台 → 客户端下载与升级服务，平台选 `win-x64`）所需全部文件**：
+  1. `wauleflow-<X.Y.Z>-Setup.exe` — 完整 NSIS 安装包（用于官网/下载页分发）
+  2. `stable-win-x64-*.tar.zst` — 应用内热升级全量归档包（文件名须与 `update.json` 中的 `artifact.file` 一致）
+  3. `stable-win-x64-update.json` — 更新清单（含 `schemaVersion: 1`、`identifier: "com.wauleflow.desktop"`、`channel: "stable"`、`version`、`hash`、`platform: "win"`、`arch: "x64"`、`artifact.file`）
+  4. `stable-win-x64-checksum.json` — 归档校验清单（`{ hash, tarSha256, tarSize }`，如存在一并上传）
+  5. `stable-win-x64-<prevHash>.patch` — 增量差分补丁（可选，仅在开启增量构建时生成；缺失时客户端自动回退使用全量 `.tar.zst` 升级）
+
+### macOS Apple Silicon（`macos-arm64`）打包、签名公证与升级产物
+
+- **打包命令**（仅有 `Developer ID Application` 证书时产出签名 `.dmg` + 热升级全套）：
+  ```bash
+  rm -rf build/desktop/artifacts/macArm64
+  macCodesign=1 macNotarize=0 ELECTROBUN_DEVELOPER_ID="Developer ID Application: Shanghai Moicare Information Technology Co., Ltd. (3K8A9NWA8Y)" bun run build:desktop
+  ```
+- **Apple 公证与装订校验**（使用 keychain profile `yingzo-notary`）：
+  ```bash
+  DMG="build/desktop/artifacts/macArm64/macos-arm64-WauleFlow.dmg"
+  APP="build/desktop/app/stable-macos-arm64/WauleFlow.app"
+  xcrun notarytool submit "$DMG" --keychain-profile "yingzo-notary" --wait --output-format json
+  xcrun stapler staple "$DMG" && xcrun stapler validate "$DMG"
+  spctl -a -t open --context context:primary-signature -v "$DMG"
+  xcrun stapler staple "$APP" && xcrun stapler validate "$APP"
+  spctl -a -t exec -vvv "$APP"
+  ```
+  （若后续配备 `Developer ID Installer` 证书并需要 `.pkg` 安装包，设置 `ELECTROBUN_INSTALLER_ID` 后运行 `bun run package:desktop` 或 `bun run release:desktop <X.Y.Z> --auto`。）
+- **产物目录**：`build/desktop/artifacts/macArm64/`
+- **上传至 WauleFlow-API（管理后台 → 客户端下载与升级服务，平台选 `macos-arm64`）所需全部文件**：
+  1. `macos-arm64-WauleFlow.dmg`（或 `wauleflow-<X.Y.Z>-macos-arm64.pkg`）— 完整签名公证安装包
+  2. `stable-macos-arm64-WauleFlow.app.tar.zst` — 应用内热升级全量归档包
+  3. `stable-macos-arm64-checksum.json` — **强制必填**（`{ hash, tarSha256, tarSize }`，服务端与 macOS 客户端热升级均强制校验）
+  4. `stable-macos-arm64-update.json` — 更新清单（含 `version`、`hash`、`artifact.file` 等）
+  5. `stable-macos-arm64-<prevHash>.patch` — 增量差分补丁（可选）
+
+### 上传前一致性核对
+
+- 核对 `*-update.json` 中的 `version`、`platform`、`arch`、`hash`、`artifact.file` 与实际文件完全一致，且 `*-checksum.json` 中的 `hash`、`tarSha256`、`tarSize` 与 `.tar.zst` 解压后的 TAR 字节完全匹配；严禁手工改动 `.tar.zst` 而不重算 `checksum.json`。
+- 在 `WauleFlow-API` 管理后台「客户端下载与升级服务」页面，可直接将目标产物目录下的上述全部文件批量拖入/全选导入，页面会自动分类并读取 `*-update.json` 填充版本号与构建 Hash。
