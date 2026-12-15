@@ -1,0 +1,17 @@
+{
+  "name": "@wauleflow/tool-ffmpeg",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@wauleflow/ffmpeg": "workspace:*",
+    "zod": "^4.6.2"
+  },
+  "devDependencies": {
+    "@wauleflow/tools-scaffold": "workspace:*"
+  }
+}

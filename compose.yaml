@@ -1,0 +1,14 @@
+services:
+  wauleflow:
+    image: wauleflow:latest
+    container_name: wauleflow
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - wauleflowData:/app/data
+
+volumes:
+  wauleflowData:

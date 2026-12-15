@@ -1,0 +1,17 @@
+{
+  "name": "@wauleflow/tool-web-search",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "duck-duck-scrape": "^2.2.7",
+    "zod": "^4.6.2"
+  },
+  "devDependencies": {
+    "@wauleflow/tools-scaffold": "workspace:*"
+  }
+}

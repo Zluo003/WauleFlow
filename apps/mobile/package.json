@@ -1,0 +1,20 @@
+{
+  "name": "@wauleflow/mobile",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun src/server.ts",
+    "setup": "bun scripts/prepare.ts",
+    "build": "bun scripts/build.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@wauleflow/file": "workspace:*",
+    "@wauleflow/server": "workspace:*",
+    "@wauleflow/web": "workspace:*",
+    "express": "^5.2.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6"
+  }
+}

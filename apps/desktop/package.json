@@ -1,0 +1,22 @@
+{
+  "name": "@wauleflow/desktop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun scripts/build.ts dev",
+    "build": "bun scripts/build.ts build",
+    "package": "bun scripts/build.ts package",
+    "typecheck": "bun scripts/build.ts typecheck"
+  },
+  "dependencies": {
+    "@wauleflow/file": "workspace:*",
+    "@wauleflow/server": "workspace:*",
+    "@wauleflow/startup": "workspace:*",
+    "@wauleflow/i18n": "workspace:*",
+    "express": "^5.2.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "electrobun": "2.0.7"
+  }
+}
