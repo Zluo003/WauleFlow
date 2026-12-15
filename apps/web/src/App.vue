@@ -12,12 +12,6 @@
       <ffmpegRequired />
       <desktopQuit v-if="actualPlatform.isDesktop" />
       <reloginDialog />
-      <updateBox
-        v-if="updateBoxBuild && !installFailure"
-        v-model="updateBoxVisible"
-        :version="updateBoxBuild.version"
-        :buildCode="updateBoxBuild.hash"
-        @dismiss="rememberUpdateBox" />
       <el-dialog v-if="installFailure" v-model="installFailureVisible" title="更新未成功" width="min(520px, 92vw)" alignCenter appendToBody :closeOnClickModal="false">
         <div v-if="installFailure" class="installFailureContent">
           <p class="failureMessage">{{ installFailure.message }}</p>
@@ -69,8 +63,6 @@ import { useMcpControl } from "@/lib/mcpControl";
 import ffmpegRequired from "@/components/settings/ffmpegRequired.vue";
 import desktopQuit from "@/components/desktopQuit.vue";
 import reloginDialog from "@/components/reloginDialog.vue";
-import updateBox from "@/components/updateBox/index.vue";
-import { useUpdateBox } from "@/components/updateBox/useUpdateBox";
 import "element-plus/theme-chalk/dark/css-vars.css";
 
 useMcpControl();
@@ -86,7 +78,6 @@ const elementLocale = computed(() => elementLocales[locale.value]);
 // ACT: TDesign 自带语言包声明为 readonly，而 ConfigProvider 的只读使用接口声明为可写。
 const tdesignLocale = computed(() => ({ ...tdesignLocales[locale.value], chat: chatLocale.value }) as unknown as GlobalConfigProvider);
 
-const { updateBoxVisible, updateBoxBuild, showUpdateBox, rememberUpdateBox } = useUpdateBox();
 const installFailureVisible = ref(false);
 const installFailure = shallowRef<updateSnapshot["installFailure"]>();
 const shownInstallAttempts = new Set<string>();
@@ -95,7 +86,6 @@ watch(desktopUpdateSnapshot, snapshot => {
   if (!actualPlatform.isDesktop || !snapshot) return;
   if (snapshot.installFailure) {
     installFailure.value = snapshot.installFailure;
-    updateBoxVisible.value = false;
     const attemptId = snapshot.installFailure.attemptId;
     if (shownInstallAttempts.has(attemptId)) return;
     shownInstallAttempts.add(attemptId);
@@ -114,7 +104,6 @@ watch(desktopUpdateSnapshot, snapshot => {
     installFailure.value = undefined;
     installFailureVisible.value = false;
   }
-  showUpdateBox(snapshot.version, snapshot.hash);
 }, { immediate: true });
 
 function preventPageZoom(event: WheelEvent) {
