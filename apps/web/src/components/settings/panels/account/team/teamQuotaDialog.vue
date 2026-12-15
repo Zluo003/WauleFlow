@@ -38,17 +38,15 @@
         :closable="false"
         showIcon />
 
-      <el-form :id="formId" class="quotaForm" labelPosition="top" :disabled="submitting || maxAmount <= 0" @submit.prevent="submit">
-        <el-form-item :label="mode === 'allocate' ? '本次增加金额（元）' : '本次扣减金额（元）'">
+      <el-form :id="formId" class="quotaForm" labelPosition="top" novalidate :disabled="submitting || maxAmount <= 0" @submit.prevent="submit">
+        <el-form-item :label="mode === 'allocate' ? '本次增加金额（元）' : '本次扣减金额（元）'" :error="amountError">
           <div class="amountControls">
-            <el-input-number
-              v-model="amount"
-              :min="0"
-              :max="maxAmount"
-              :precision="2"
-              :step="10"
-              :controls="false"
-              placeholder="输入调整金额" />
+            <el-input
+              v-model="amountInput"
+              inputmode="decimal"
+              autocomplete="off"
+              clearable
+              placeholder="输入整数或小数金额" />
             <div class="ratioButtons">
               <el-button v-for="ratio in ratios" :key="ratio.label" size="small" plain @click="applyRatio(ratio.value)">
                 {{ ratio.label }}
@@ -56,7 +54,7 @@
             </div>
           </div>
           <el-slider
-            v-model="amount"
+            v-model="sliderAmount"
             class="amountSlider"
             :min="0"
             :max="sliderMax"
@@ -111,7 +109,9 @@ const ratios = [
   { label: "50%", value: 0.5 },
   { label: "全部", value: 1 },
 ];
-const amount = ref(0);
+const amountPattern = /^\d+(?:\.\d{1,6})?$/;
+const partialAmountPattern = /^\d+\.$/;
+const amountInput = ref("");
 const note = ref("");
 const submitting = ref(false);
 const errorMessage = ref("");
@@ -124,7 +124,28 @@ const maxAmount = computed(() => {
 });
 const sliderMax = computed(() => (maxAmount.value > 0 ? maxAmount.value : 1));
 const sliderStep = computed(() => (maxAmount.value >= 100 ? 1 : 0.01));
-const validAmount = computed(() => (Number.isFinite(amount.value) ? Math.min(Math.max(0, amount.value), maxAmount.value) : 0));
+const trimmedAmountInput = computed(() => amountInput.value.trim());
+const parsedAmount = computed<number | undefined>(() => {
+  const text = trimmedAmountInput.value;
+  if (!text || !amountPattern.test(text)) return undefined;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : undefined;
+});
+const amountError = computed(() => {
+  const text = trimmedAmountInput.value;
+  if (!text || partialAmountPattern.test(text)) return "";
+  if (parsedAmount.value === undefined) return "请输入有效的整数或小数";
+  if (parsedAmount.value <= 0) return "调整金额必须大于 0";
+  if (parsedAmount.value > maxAmount.value) return `金额不能超过可用上限 ${formatMoney(maxAmount.value)}`;
+  return "";
+});
+const validAmount = computed(() => (parsedAmount.value !== undefined ? Math.min(Math.max(0, parsedAmount.value), maxAmount.value) : 0));
+const sliderAmount = computed({
+  get: () => validAmount.value,
+  set: (value: number) => {
+    amountInput.value = formatEditableAmount(value);
+  },
+});
 const previewAvailableBalance = computed(() => {
   const base = props.member?.availableBalance ?? 0;
   return mode.value === "allocate" ? base + validAmount.value : Math.max(0, base - validAmount.value);
@@ -134,31 +155,36 @@ const previewPoolBalance = computed(() => {
   return mode.value === "allocate" ? Math.max(0, base - validAmount.value) : base + validAmount.value;
 });
 const ready = computed(() => !!props.member && !submitting.value && maxAmount.value > 0
-  && Number.isFinite(amount.value) && amount.value > 0 && amount.value <= maxAmount.value);
+  && parsedAmount.value !== undefined && parsedAmount.value > 0 && parsedAmount.value <= maxAmount.value);
 
 function formatMoney(value?: number) {
   return formatBalanceMoney(value);
 }
 
+function formatEditableAmount(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return "";
+  return String(Math.round(value * 100) / 100);
+}
+
 function applyRatio(ratio: number) {
-  amount.value = Math.floor(maxAmount.value * ratio * 100) / 100;
+  amountInput.value = formatEditableAmount(Math.floor(maxAmount.value * ratio * 100) / 100);
 }
 
 watch([visible, () => props.member?.memberId], ([open]) => {
   if (!open) return;
   mode.value = "allocate";
-  amount.value = 0;
+  amountInput.value = "";
   note.value = "";
   errorMessage.value = "";
 });
 
 watch(mode, () => {
-  amount.value = 0;
+  amountInput.value = "";
   errorMessage.value = "";
 });
 
 async function submit() {
-  if (!ready.value || !props.member) return;
+  if (!ready.value || !props.member || parsedAmount.value === undefined) return;
   submitting.value = true;
   errorMessage.value = "";
   try {
@@ -168,7 +194,7 @@ async function submit() {
       data: {
         memberId: props.member.memberId,
         action: mode.value,
-        amount: Number(amount.value.toFixed(2)),
+        amount: parsedAmount.value,
         idempotencyKey: crypto.randomUUID(),
         note: note.value.trim(),
       },
@@ -236,7 +262,7 @@ async function submit() {
       gap: 8px;
       width: 100%;
 
-      :deep(.el-input-number) {
+      :deep(.el-input) {
         flex: 1;
         min-width: 140px;
       }

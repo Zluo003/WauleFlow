@@ -7,19 +7,17 @@
     appendToBody
     destroyOnClose
     :closeOnClickModal="!submitting">
-    <el-form :id="formId" class="teamInviteForm" labelPosition="top" :disabled="submitting" @submit.prevent="submit">
+    <el-form :id="formId" class="teamInviteForm" labelPosition="top" novalidate :disabled="submitting" @submit.prevent="submit">
       <el-form-item label="成员注册邮箱" required :error="emailError">
         <el-input v-model="form.email" type="email" autocomplete="off" placeholder="请输入对方的 WauleFlow 注册邮箱" />
       </el-form-item>
-      <el-form-item label="初始分配额度（元）">
-        <el-input-number
-          v-model="form.initialQuota"
-          :min="0"
-          :max="maxInitialQuota"
-          :precision="2"
-          :step="10"
-          :controls="false"
-          placeholder="0 表示入团后再分配" />
+      <el-form-item label="初始分配额度（元）" :error="quotaError">
+        <el-input
+          v-model="form.initialQuotaInput"
+          inputmode="decimal"
+          autocomplete="off"
+          clearable
+          placeholder="留空或 0 表示入团后再分配（支持整数和小数）" />
         <p class="quotaHint">
           主账号总池可用余额：<strong>{{ formatMoney(poolBalance) }}</strong>。发送邀请时不预扣余额，对方同意加入时实时从总池划拨。
         </p>
@@ -45,13 +43,31 @@ const visible = defineModel<boolean>({ default: false });
 const emit = defineEmits<{ invited: [] }>();
 const formId = useId();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const form = reactive<{ email: string; initialQuota: number }>({ email: "", initialQuota: 0 });
+const quotaPattern = /^\d+(?:\.\d{1,6})?$/;
+const partialQuotaPattern = /^\d+\.$/;
+const form = reactive<{ email: string; initialQuotaInput: string }>({ email: "", initialQuotaInput: "" });
 const submitting = ref(false);
 const errorMessage = ref("");
 const maxInitialQuota = computed(() => Math.max(0, Number.isFinite(props.poolBalance) ? props.poolBalance : 0));
 const emailError = computed(() => form.email.trim() && !emailPattern.test(form.email.trim()) ? translate("请输入有效的邮箱地址") : "");
-const ready = computed(() => emailPattern.test(form.email.trim()) && Number.isFinite(form.initialQuota)
-  && form.initialQuota >= 0 && form.initialQuota <= maxInitialQuota.value && !submitting.value);
+const trimmedQuotaInput = computed(() => form.initialQuotaInput.trim());
+const parsedInitialQuota = computed<number | undefined>(() => {
+  const text = trimmedQuotaInput.value;
+  if (!text) return 0;
+  if (!quotaPattern.test(text)) return undefined;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : undefined;
+});
+const quotaError = computed(() => {
+  const text = trimmedQuotaInput.value;
+  if (!text || partialQuotaPattern.test(text)) return "";
+  if (parsedInitialQuota.value === undefined) return "请输入有效的整数或小数";
+  if (parsedInitialQuota.value > maxInitialQuota.value) return `初始额度不能超过可用余额 ${formatMoney(maxInitialQuota.value)}`;
+  return "";
+});
+const ready = computed(() => emailPattern.test(form.email.trim())
+  && parsedInitialQuota.value !== undefined && parsedInitialQuota.value >= 0
+  && parsedInitialQuota.value <= maxInitialQuota.value && !submitting.value);
 
 function formatMoney(value: number) {
   return formatBalanceMoney(value);
@@ -60,12 +76,12 @@ function formatMoney(value: number) {
 watch(visible, open => {
   if (!open) return;
   form.email = "";
-  form.initialQuota = 0;
+  form.initialQuotaInput = "";
   errorMessage.value = "";
 });
 
 async function submit() {
-  if (!ready.value) return;
+  if (!ready.value || parsedInitialQuota.value === undefined) return;
   submitting.value = true;
   errorMessage.value = "";
   try {
@@ -74,7 +90,7 @@ async function submit() {
       url: "/api/channel/team/invite",
       data: {
         email: form.email.trim(),
-        initialQuota: Number(form.initialQuota.toFixed(2)),
+        initialQuota: parsedInitialQuota.value,
       },
     });
     ElMessage.success(translate("团队邀请已发送"));
@@ -97,7 +113,7 @@ async function submit() {
     margin-bottom: 0;
   }
 
-  :deep(.el-input-number) {
+  :deep(.el-input) {
     width: 100%;
   }
 

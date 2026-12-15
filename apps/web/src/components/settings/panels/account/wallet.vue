@@ -90,7 +90,7 @@
                   :min="minAmount"
                   :max="maxAmount"
                   :precision="2"
-                  :step="10"
+                  :step="0.01"
                   :controls="false"
                   :disabled="mutationBusy"
                   placeholder="输入自定义充值金额" />
