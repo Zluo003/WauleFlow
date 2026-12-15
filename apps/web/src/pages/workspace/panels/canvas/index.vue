@@ -1269,7 +1269,7 @@ async function pasteClipboardNode(position: { x: number; y: number }, command?: 
 function zoomCanvas(event: WheelEvent | (Event & { scale: number })) {
   if (event.type === "gestureend") gestureScale = undefined;
   if (!props.active || props.settingsVisible || document.fullscreenElement || flow.userSelectionActive.value) return;
-  if (!(event.target instanceof Element) || !event.target.closest(".vue-flow__pane, .vue-flow__node, .vue-flow__edge, .vue-flow__nodesselection")) return;
+  if (!(event.target instanceof Element) || !event.target.closest(".vue-flow__pane, .vue-flow__node, .vue-flow__edge, .vue-flow__nodesselection, .floatingSlot")) return;
   let factor: number;
   let point = pointerPosition;
   if ("scale" in event) {
@@ -1687,7 +1687,9 @@ const defaultEdgeOptions = markRaw({
   }
 
   &.handMode :deep(.vue-flow__transformationpane),
-  &.handMode :deep(.vue-flow__transformationpane *) {
+  &.handMode :deep(.vue-flow__transformationpane *),
+  &.handMode :deep(.floatingSlot),
+  &.handMode :deep(.floatingSlot *) {
     pointer-events: none !important;
   }
 

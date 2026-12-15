@@ -28,70 +28,78 @@
         </el-dropdown-menu>
       </template>
     </el-dropdown>
-    <div
-      v-if="interactive && (documentTarget || (topVisible && slotsVisible))"
-      class="floatingSlot topSlot nodrag nopan nowheel"
-      :style="{ width: typeof topWidth === 'number' ? `${topWidth}px` : topWidth }"
-      @pointerdown.stop
-      @mousedown.stop
-      @dblclick.stop
-      @keydown.stop
-      @contextmenu.stop>
-      <slot name="top">
-        <el-card class="mediaToolbar" shadow="never" :bodyStyle="{ padding: '6px' }">
-          <el-button
-            :icon="IconFolderPlus"
-            :disabled="!assetOutputs.length || !saveNodeToAssets"
-            text
-            title="添加到素材库"
-            aria-label="添加到素材库"
-            @click.stop="handleCommand('saveAsset')">添加到素材库</el-button>
-          <slot name="topActions" />
-          <el-divider direction="vertical" />
-          <slot name="topRightActions" />
-          <el-button
-            v-if="canSendToPeers"
-            :icon="IconSend"
-            :disabled="!assetOutputs.length"
-            text
-            title="发送给用户"
-            aria-label="发送给用户"
-            @click.stop="handleCommand('sendToUser')" />
-          <el-button
-            :tag="downloadUrl ? 'a' : 'button'"
-            :href="downloadUrl || undefined"
-            :download="downloadName"
-            :icon="IconDownload"
-            :disabled="!downloadUrl"
-            :loading="downloading"
-            :aria-busy="downloading"
-            text
-            :title="downloading ? '正在保存…' : '下载'"
-            aria-label="下载"
-            @downloadstate="downloading = $event.detail"
-            @click.stop />
-          <el-button
-            v-if="fullscreenVisible"
-            :icon="IconMaximize"
-            :disabled="!downloadUrl"
-            text
-            title="全屏"
-            aria-label="全屏"
-            @click.stop="emit('fullscreen')" />
-        </el-card>
-      </slot>
-    </div>
-    <div
-      v-if="interactive && $slots.bottom && (documentTarget || (bottomVisible && slotsVisible))"
-      class="floatingSlot bottomSlot nodrag nopan nowheel"
-      :style="{ width: typeof bottomWidth === 'number' ? `${bottomWidth}px` : bottomWidth }"
-      @pointerdown.stop
-      @mousedown.stop
-      @dblclick.stop
-      @keydown.stop
-      @contextmenu.stop>
-      <slot name="bottom" />
-    </div>
+    <teleport v-if="documentTarget || viewportRef" :to="viewportRef ?? 'body'" :disabled="!!documentTarget">
+      <div
+        v-if="interactive && (documentTarget || (!node.hidden && viewportRef && topVisible && slotsVisible))"
+        ref="topSlotElement"
+        class="floatingSlot topSlot nodrag nopan nowheel"
+        :class="{ selectedSlot: node.selected }"
+        :style="topSlotStyle"
+        @wheel.capture="zoomCanvas"
+        @pointerdown.stop
+        @mousedown.stop
+        @dblclick.stop
+        @keydown.stop
+        @contextmenu.stop>
+        <slot name="top">
+          <el-card class="mediaToolbar" shadow="never" :bodyStyle="{ padding: '6px' }">
+            <el-button
+              :icon="IconFolderPlus"
+              :disabled="!assetOutputs.length || !saveNodeToAssets"
+              text
+              title="添加到素材库"
+              aria-label="添加到素材库"
+              @click.stop="handleCommand('saveAsset')">添加到素材库</el-button>
+            <slot name="topActions" />
+            <el-divider direction="vertical" />
+            <slot name="topRightActions" />
+            <el-button
+              v-if="canSendToPeers"
+              :icon="IconSend"
+              :disabled="!assetOutputs.length"
+              text
+              title="发送给用户"
+              aria-label="发送给用户"
+              @click.stop="handleCommand('sendToUser')" />
+            <el-button
+              :tag="downloadUrl ? 'a' : 'button'"
+              :href="downloadUrl || undefined"
+              :download="downloadName"
+              :icon="IconDownload"
+              :disabled="!downloadUrl"
+              :loading="downloading"
+              :aria-busy="downloading"
+              text
+              :title="downloading ? '正在保存…' : '下载'"
+              aria-label="下载"
+              @downloadstate="downloading = $event.detail"
+              @click.stop />
+            <el-button
+              v-if="fullscreenVisible"
+              :icon="IconMaximize"
+              :disabled="!downloadUrl"
+              text
+              title="全屏"
+              aria-label="全屏"
+              @click.stop="emit('fullscreen')" />
+          </el-card>
+        </slot>
+      </div>
+      <div
+        v-if="interactive && $slots.bottom && (documentTarget || (!node.hidden && viewportRef && bottomVisible && slotsVisible))"
+        ref="bottomSlotElement"
+        class="floatingSlot bottomSlot nodrag nopan nowheel"
+        :class="{ selectedSlot: node.selected }"
+        :style="bottomSlotStyle"
+        @wheel.capture="zoomCanvas"
+        @pointerdown.stop
+        @mousedown.stop
+        @dblclick.stop
+        @keydown.stop
+        @contextmenu.stop>
+        <slot name="bottom" />
+      </div>
+    </teleport>
     <div v-show="!documentTarget" class="titleBar" :class="{ touchDetail: interactive && titleDetail && !node.selected }">
       <component :is="icon ?? IconBox" class="titleIcon" :size="16" aria-hidden="true" />
       <input
@@ -208,7 +216,7 @@
 
 <script setup lang="ts">
 import { computed, inject, nextTick, onScopeDispose, ref, shallowRef, watch, watchEffect, type Component, type ShallowRef } from "vue";
-import { Handle, Position, getTransformForBounds, pointToRendererPoint, useNode, useVueFlow, wheelDelta } from "@vue-flow/core";
+import { Handle, Position, pointToRendererPoint, useNode, useVueFlow, wheelDelta } from "@vue-flow/core";
 import {
   IconRefresh,
   IconTrash,
@@ -284,6 +292,8 @@ const { id: nodeId, node } = useNode();
 const documentContext = inject<NodeDocumentContext | undefined>("nodeDocument", undefined);
 const documentTarget = computed(() => interactive.value ? documentContext?.targets.get(nodeId) : undefined);
 const skeletonElement = ref<HTMLElement>();
+const topSlotElement = ref<HTMLElement>();
+const bottomSlotElement = ref<HTMLElement>();
 const canvasSize = shallowRef<{ width: string; height: string }>();
 let documentLease: symbol | undefined;
 function mountDocument(target: HTMLElement) {
@@ -330,6 +340,7 @@ const {
   minZoom,
   maxZoom,
   viewport,
+  viewportRef,
   vueFlowRef,
   addNodes,
   addEdges,
@@ -469,6 +480,28 @@ const connectedHandles = computed<Set<string>>((previous) => {
   return previous?.size === connected.size && [...connected].every((key) => previous.has(key)) ? previous : connected;
 });
 
+const floatingPosition = computed(() => {
+  if (documentTarget.value) return undefined;
+  const width = node.dimensions.width;
+  const height = node.dimensions.height;
+  if (!(width > 0 && height > 0)) return { visibility: "hidden" as const };
+  const { x, y, zoom } = viewport.value;
+  const { x: nodeX, y: nodeY } = node.computedPosition;
+  return {
+    "--slotX": `${x + (nodeX + width / 2) * zoom}px`,
+    "--slotTopY": `${y + nodeY * zoom - 12}px`,
+    "--slotBottomY": `${y + (nodeY + height) * zoom + 12}px`,
+  };
+});
+const topSlotStyle = computed(() => ({
+  width: typeof props.topWidth === "number" ? `${props.topWidth}px` : props.topWidth,
+  ...floatingPosition.value,
+}));
+const bottomSlotStyle = computed(() => ({
+  width: typeof props.bottomWidth === "number" ? `${props.bottomWidth}px` : props.bottomWidth,
+  ...floatingPosition.value,
+}));
+
 async function focusNode(event: MouseEvent) {
   if (documentTarget.value || processingTask.value) return;
   const element = event.currentTarget as HTMLElement;
@@ -477,21 +510,29 @@ async function focusNode(event: MouseEvent) {
   if (!flowElement || !element.isConnected) return;
   const flowRect = flowElement.getBoundingClientRect();
   if (flowRect.width <= 0 || flowRect.height <= 0) return;
-  const rects = [element, ...element.querySelectorAll<HTMLElement>(":scope > .floatingSlot")]
-    .filter((item) => item.getClientRects().length)
-    .map((item) => item.getBoundingClientRect());
-  const left = Math.min(...rects.map((rect) => rect.left));
-  const top = Math.min(...rects.map((rect) => rect.top));
-  const origin = pointToRendererPoint({ x: left - flowRect.left, y: top - flowRect.top }, viewport.value);
-  const targetViewport = getTransformForBounds(
-    {
-      ...origin,
-      width: (Math.max(...rects.map((rect) => rect.right)) - left) / viewport.value.zoom,
-      height: (Math.max(...rects.map((rect) => rect.bottom)) - top) / viewport.value.zoom,
-    },
-    flowRect.width, flowRect.height, minZoom.value, maxZoom.value, 0.2
-  );
-  await setViewport(targetViewport, { duration: 300 });
+  const nodeRect = element.getBoundingClientRect();
+  const nodeWidth = nodeRect.width / viewport.value.zoom;
+  const nodeHeight = nodeRect.height / viewport.value.zoom;
+  if (nodeWidth <= 0 || nodeHeight <= 0) return;
+  const origin = pointToRendererPoint({ x: nodeRect.left - flowRect.left, y: nodeRect.top - flowRect.top }, viewport.value);
+  const topHeight = topSlotElement.value?.getClientRects().length ? topSlotElement.value.getBoundingClientRect().height + 12 : 0;
+  const bottomHeight = bottomSlotElement.value?.getClientRects().length ? bottomSlotElement.value.getBoundingClientRect().height + 12 : 0;
+  const slotHeight = topHeight + bottomHeight;
+  const usableWidth = flowRect.width / 1.4;
+  const usableHeight = flowRect.height / 1.4;
+  // ACT: 浮动槽位不随画布缩放，聚焦时从视口高度中扣除其固定像素高度，空间不足时退让留白或回退仅按节点缩放。
+  const availableNodeHeight = usableHeight - slotHeight >= 80
+    ? usableHeight - slotHeight
+    : flowRect.height - 32 - slotHeight > 0
+      ? flowRect.height - 32 - slotHeight
+      : usableHeight;
+  const zoom = Math.min(maxZoom.value, Math.max(minZoom.value, Math.min(usableWidth / nodeWidth, availableNodeHeight / nodeHeight)));
+  const offsetY = slotHeight > 0 && flowRect.height - slotHeight > 0 ? (topHeight - bottomHeight) / 2 : 0;
+  await setViewport({
+    x: flowRect.width / 2 - (origin.x + nodeWidth / 2) * zoom,
+    y: flowRect.height / 2 + offsetY - (origin.y + nodeHeight / 2) * zoom,
+    zoom,
+  }, { duration: 300 });
 }
 
 function zoomCanvas(event: WheelEvent) {
@@ -819,31 +860,6 @@ watch(
     .cardContainer .resizeCorner { opacity: 0.55; }
   }
 
-  .floatingSlot {
-    position: absolute;
-    left: 50%;
-    z-index: 2;
-    transform: translateX(-50%);
-
-    &.topSlot {
-      bottom: calc(100% + 12px);
-    }
-    &.bottomSlot {
-      top: calc(100% + 12px);
-    }
-
-    .mediaToolbar {
-      &:deep(.el-button) {
-        width: auto;
-        min-width: 32px;
-        height: 32px;
-        margin: 0;
-        padding: 0 8px;
-        text-decoration: none;
-      }
-    }
-  }
-
   .titleBar {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -1096,6 +1112,40 @@ watch(
     }
   }
 }
+
+.floatingSlot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  color: var(--el-text-color-primary);
+  text-align: left;
+  pointer-events: auto;
+
+  &.selectedSlot {
+    z-index: 3;
+  }
+
+  &.topSlot {
+    transform: translate(var(--slotX, 0px), var(--slotTopY, 0px)) translate(-50%, -100%);
+  }
+
+  &.bottomSlot {
+    transform: translate(var(--slotX, 0px), var(--slotBottomY, 0px)) translateX(-50%);
+  }
+
+  .mediaToolbar {
+    &:deep(.el-button) {
+      width: auto;
+      min-width: 32px;
+      height: 32px;
+      margin: 0;
+      padding: 0 8px;
+      text-decoration: none;
+    }
+  }
+}
+
 @keyframes nodeLoading {
   to {
     transform: rotate(360deg);
