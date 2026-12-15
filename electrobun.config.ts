@@ -76,7 +76,7 @@ export default {
   release: {
     baseUrl: process.env.WAULEFLOW_UPDATE_BASE_URL?.trim()
       || process.env.YINGFLOW_UPDATE_BASE_URL?.trim()
-      || `${(process.env.WAULEFLOW_API_BASE_URL?.trim() || process.env.YINGFLOW_API_BASE_URL?.trim() || process.env.NEWYINGZO_API_BASE_URL?.trim() || "http://192.168.100.2:8080").replace(/\/+$/, "")}/api/v1/client-releases/updates`,
+      || `${(process.env.WAULEFLOW_API_BASE_URL?.trim() || process.env.YINGFLOW_API_BASE_URL?.trim() || process.env.NEWYINGZO_API_BASE_URL?.trim() || "https://flow.waule.ai").replace(/\/+$/, "")}/api/v1/client-releases/updates`,
     // ACT: 常规构建不访问更新服务器；release:desktop 显式开启增量构建。
     generatePatch: process.env.generateUpdatePatch === "1",
   },

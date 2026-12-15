@@ -8,8 +8,7 @@ export type { StoredAuthSession } from "./sessionCrypto";
 
 export const sessionCookieName = "wauleflowSession";
 const refreshLeadMs = 90_000;
-// ACT: 临时指向指定局域网网关地址，正式发布前改回生产地址或由环境变量注入。
-const defaultCloudApiBaseUrl = "http://192.168.100.2:8080";
+const defaultCloudApiBaseUrl = "https://flow.waule.ai";
 
 let memorySession: StoredAuthSession | null | undefined;
 let loadPromise: Promise<StoredAuthSession | null> | null = null;
