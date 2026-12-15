@@ -43,8 +43,9 @@ const visible = defineModel<boolean>({ default: false });
 const emit = defineEmits<{ invited: [] }>();
 const formId = useId();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const quotaPattern = /^\d+(?:\.\d{1,6})?$/;
+const quotaPattern = /^\d+(?:\.\d{1,2})?$/;
 const partialQuotaPattern = /^\d+\.$/;
+const excessDecimalPattern = /^\d+\.\d{3,}$/;
 const form = reactive<{ email: string; initialQuotaInput: string }>({ email: "", initialQuotaInput: "" });
 const submitting = ref(false);
 const errorMessage = ref("");
@@ -61,6 +62,7 @@ const parsedInitialQuota = computed<number | undefined>(() => {
 const quotaError = computed(() => {
   const text = trimmedQuotaInput.value;
   if (!text || partialQuotaPattern.test(text)) return "";
+  if (excessDecimalPattern.test(text)) return "最多支持 2 位小数";
   if (parsedInitialQuota.value === undefined) return "请输入有效的整数或小数";
   if (parsedInitialQuota.value > maxInitialQuota.value) return `初始额度不能超过可用余额 ${formatMoney(maxInitialQuota.value)}`;
   return "";

@@ -109,8 +109,9 @@ const ratios = [
   { label: "50%", value: 0.5 },
   { label: "全部", value: 1 },
 ];
-const amountPattern = /^\d+(?:\.\d{1,6})?$/;
+const amountPattern = /^\d+(?:\.\d{1,2})?$/;
 const partialAmountPattern = /^\d+\.$/;
+const excessDecimalPattern = /^\d+\.\d{3,}$/;
 const amountInput = ref("");
 const note = ref("");
 const submitting = ref(false);
@@ -134,6 +135,7 @@ const parsedAmount = computed<number | undefined>(() => {
 const amountError = computed(() => {
   const text = trimmedAmountInput.value;
   if (!text || partialAmountPattern.test(text)) return "";
+  if (excessDecimalPattern.test(text)) return "最多支持 2 位小数";
   if (parsedAmount.value === undefined) return "请输入有效的整数或小数";
   if (parsedAmount.value <= 0) return "调整金额必须大于 0";
   if (parsedAmount.value > maxAmount.value) return `金额不能超过可用上限 ${formatMoney(maxAmount.value)}`;
