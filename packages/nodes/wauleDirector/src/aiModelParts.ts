@@ -3,7 +3,7 @@ import { Box3, Group, MathUtils, Vector3 } from "three";
 import { resolveAssetModel } from "./assetModelResolver";
 import { usesNativeScale } from "./assetLibrary";
 import { getAssetPlacementScale } from "./assetMetadata";
-import { createModelGroup, modelSchema, type ModelDefinition } from "./modelGeometry";
+import { createModelGroup, modelSchema, normalizeModelPart, type ModelDefinition } from "./modelGeometry";
 import { measureCollisionBounds } from "./sceneCollision";
 import { disposeObject } from "./sceneResources";
 import type { SceneAsset, SceneObject } from "./sceneDocument";
@@ -75,6 +75,31 @@ export async function readModelParts(object: SceneObject) {
   };
 }
 
+const emptyArrayPatchFields = ["profile", "path", "vertices", "indices"] as const;
+const emptyStringPatchFields = ["name", "color", "emissive"] as const;
+
+export function normalizeUpdateModelPartsArgs(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.patches)) return value;
+  return {
+    ...record,
+    patches: record.patches.map(patch => {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) return patch;
+      const patchRecord = patch as Record<string, unknown>;
+      if (!patchRecord.changes || typeof patchRecord.changes !== "object" || Array.isArray(patchRecord.changes)) return patch;
+      const changes: Record<string, unknown> = { ...(patchRecord.changes as Record<string, unknown>) };
+      for (const key of emptyArrayPatchFields) {
+        if (Array.isArray(changes[key]) && (changes[key] as unknown[]).length === 0) delete changes[key];
+      }
+      for (const key of emptyStringPatchFields) {
+        if (typeof changes[key] === "string" && (changes[key] as string).trim() === "") delete changes[key];
+      }
+      return { ...patchRecord, changes };
+    }),
+  };
+}
+
 export async function patchModelParts(object: SceneObject, input: z.infer<typeof updateModelPartsSchema>) {
   const { definition, assetRevision } = await modelSource(object);
   if (assetRevision !== input.assetRevision) throw new Error("模型部件修订已变化，请重新readModelParts后再修改");
@@ -85,7 +110,7 @@ export async function patchModelParts(object: SceneObject, input: z.infer<typeof
     if (!changes) return part;
     const updated: Record<string, unknown> = { ...part, ...changes };
     for (const [name, value] of Object.entries(changes)) if (value === null) delete updated[name];
-    return updated;
+    return normalizeModelPart(updated);
   }) });
   const changedParts = input.patches.filter(patch => JSON.stringify(definition.parts[patch.partIndex]) !== JSON.stringify(next.parts[patch.partIndex]))
     .map(patch => ({ partIndex: patch.partIndex, name: next.parts[patch.partIndex]!.name, fields: Object.keys(patch.changes) }));

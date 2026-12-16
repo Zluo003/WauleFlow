@@ -274,6 +274,28 @@ export interface ToolFiles {
   importImage(url: string): Promise<{ path: string; mimeType: string }>;
 }
 
+export interface WebSearchSource {
+  url: string;
+  title?: string;
+  snippet?: string;
+  publishedAt?: string;
+}
+
+export interface WebSearchRequest {
+  query: string;
+  maxResults?: number;
+  timeoutMs?: number;
+}
+
+export interface WebSearchResult {
+  sources: WebSearchSource[];
+  truncated: boolean;
+}
+
+export interface WebSearchContext {
+  search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>;
+}
+
 export interface ToolContext {
   model: LocalModelClient & {
     register(definition: LocalModelDefinition): Promise<void>;
@@ -294,6 +316,7 @@ export interface ToolContext {
   ffmpeg(signal?: AbortSignal): Promise<FfmpegFactory>;
   executeFfmpeg(request: BrowserFfmpegRequest, emit: (event: FfmpegRemoteEvent) => void, signal?: AbortSignal): Promise<void>;
   media?: MediaContext;
+  webSearch?: WebSearchContext;
   canvas?: CanvasContext;
   question?: QuestionContext;
   skills?: SkillContext;

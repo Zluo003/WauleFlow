@@ -1264,7 +1264,10 @@ export function createHolodeckDraft(options: DraftOptions) {
       const helper = createAiSceneDraft({ document: draft, assets: [...assets.values()], readonlyCatalog: true, mode, selectedId: modelObjectId ?? selected?.id, anchor: helperAnchor });
       const selectedTool = helper.tools.find(item => item.name === def.name)!;
       let values = args;
-      if (mode === "model" && def.name === "createModel" && modelObjectId && args && typeof args === "object" && !("replaceId" in args)) values = { ...args, replaceId: modelObjectId };
+      if (mode === "model" && def.name === "createModel" && modelObjectId && args && typeof args === "object") {
+        const replaceId = (args as { replaceId?: unknown }).replaceId;
+        if (typeof replaceId !== "string" || !replaceId.trim()) values = { ...args, replaceId: modelObjectId };
+      }
       const result = await selectedTool.execute(values, signal);
       signal?.throwIfAborted();
       requireCurrent(current);

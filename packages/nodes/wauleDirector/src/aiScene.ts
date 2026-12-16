@@ -1,6 +1,6 @@
 import { z, type NodeAiTool } from "@wauleflow/nodes-scaffold/runtime";
 import { parseToolArgs } from "./toolArgs";
-import { modelSchema, type ModelDefinition } from "./modelGeometry";
+import { modelSchema, normalizeModelDefinition, type ModelDefinition } from "./modelGeometry";
 import { createSceneObject, getObjectGravityEnabled, assetThemes, assetStates, assetItemTypes, type SceneAnchor, type SceneAsset, type SceneDocument, type SceneObject, type SceneWeather } from "./sceneDocument";
 import { getAssetItemType } from "./assetMetadata";
 import { parseSceneDocument, sceneLightingSchema, sceneTimeSchema, sceneWeatherLayersPatchSchema } from "./sceneValidation";
@@ -14,7 +14,7 @@ import { createBrushPathSchema, createSceneBrushPath, getObjectBrushCapabilities
 import { layoutSceneStreet, layoutStreetSchema } from "./streetLayout";
 import { getSetTemplateAssets, groupSetObjects, runSetTemplate, setTemplates } from "./setTemplates";
 import { arrangeAssetsSchema, arrangeSceneAssets, faceRotation, measureAssetFootprint, measureAssetSize, placeCrowdSchema, placeSceneCrowd, replaceObjectsAsset } from "./setDressing";
-import { patchModelParts, readModelParts, readModelPartsSchema, updateModelPartsSchema } from "./aiModelParts";
+import { normalizeUpdateModelPartsArgs, patchModelParts, readModelParts, readModelPartsSchema, updateModelPartsSchema } from "./aiModelParts";
 import { buildRoomShellSchema, createRoomShellObject } from "./spatialShell";
 
 export const maxCustomModelsPerTurn = 28;
@@ -58,13 +58,30 @@ export function snapshotSceneAnchor(value: SceneAnchor | undefined, document: Sc
   return anchor;
 }
 
-function createTool<Schema extends z.ZodType>(name: string, description: string, schema: Schema, execute: (args: z.output<Schema>, signal?: AbortSignal) => unknown): NodeAiTool {
+function normalizeCreateModelArgs(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+  if (record.definition !== undefined) record.definition = normalizeModelDefinition(record.definition);
+  for (const key of ["replaceId", "position", "rotation", "scale", "height", "gravityEnabled"] as const) {
+    const current = record[key];
+    if (current === null || (key === "replaceId" && typeof current === "string" && current.trim() === "")) delete record[key];
+  }
+  return record;
+}
+
+function createTool<Schema extends z.ZodType>(
+  name: string,
+  description: string,
+  schema: Schema,
+  execute: (args: z.output<Schema>, signal?: AbortSignal) => unknown,
+  preprocess?: (args: unknown) => unknown,
+): NodeAiTool {
   return {
     name, description, parameters: z.toJSONSchema(schema, { io: "input" }),
     execute(args, signal) {
       signal?.throwIfAborted();
       if (new TextEncoder().encode(JSON.stringify(args)).byteLength > 1024 * 1024) throw new Error("工具参数不能超过1 MB");
-      return execute(parseToolArgs(name, schema, args), signal);
+      return execute(parseToolArgs(name, schema, preprocess ? preprocess(args) : args), signal);
     },
   };
 }
@@ -133,7 +150,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
       if (input.mode === "model") modelObjectId = current.id;
     }
     return { ...result.summary, ...(inspected ? { assetRevision: inspected.assetRevision } : {}) };
-  });
+  }, normalizeUpdateModelPartsArgs);
   const listAssets = createTool("listAssets", "检索真实主素材，支持query名称（多关键词空格分隔，AND全部命中优先，其次按命中词数相关性降序）、theme题材、itemType类型组合筛选，主数量不包含款式与状态衍生。返回项附带真实包围盒尺寸size:{width,depth,height}（米），便于按参考图精确匹配物体比例与缩放。归并前名称会命中对应主项；需要该具体款式时，用同一query和返回assetId调用listAssetVariants。theme和itemType也匹配父项下已收纳子款的题材和类型，返回字段仍是主项默认值；需要对应子款时，将题材或类型名称作为listAssetVariants的query。例如破损汽车先用itemType=交通查车型主项，再筛选破损状态。每页最多60项，nextOffset非null时保留全部筛选并用该offset继续读取。新增人物时先返回person胶囊人（群演、NPC默认），其次riggedPerson骨骼人物（主角、用户明确要求或要做肢体动作的人物）；只有用户明确指定其他形象时才另选或建模。返回真实assetId供addAsset复用，不猜ID。", z.strictObject({ query: z.string().max(160).optional(), theme: z.enum(assetThemes).optional(), itemType: z.enum(assetItemTypes).optional(), offset: z.number().int().min(0).max(100000).optional() }), ({ query, theme, itemType, offset = 0 }) => {
     const tokens = [...new Set(query?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [])];
     // 胶囊人（默认NPC）排第一，骨骼人物（主角、要做动作的人物）第二。
@@ -204,7 +221,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
     models.set(id, clone(args.definition));
     if (input.mode === "model") modelObjectId = object.id;
     return { id: object.id, assetId: id, name: asset.name, parts: args.definition.parts.length, valid: true };
-  });
+  }, normalizeCreateModelArgs);
   // ACT: 新增、调整、删除、换素材都能一次传多个（items/ids），少几次模型往返；单个的老写法照旧可用。
   const addFields = { name: z.string().trim().min(1).max(160).optional(), rotation: vector.optional(), faceToward: z.strictObject({ x: z.number().finite().min(-10000).max(10000), z: z.number().finite().min(-10000).max(10000) }).optional(), scale: scaleVector.optional(), height: placement.height, gravityEnabled: placement.gravityEnabled };
   const addItem = z.strictObject({ assetId: identifier, position: vector, ...addFields });

@@ -89,7 +89,7 @@ const submittedSkipped = ref(false);
 const formApi = shallowRef<Api>();
 const formValues = ref<Record<string, unknown>>({});
 const formOptions = computed<Options>(() => ({ form: { labelPosition: "top", disabled: submitting.value }, submitBtn: false, resetBtn: false }));
-const formRules = computed<Rule[]>(() => (props.tool.question?.fields ?? []).map(field => ({
+const formRules = computed<Rule[]>(() => formCreate.copyRules((props.tool.question?.fields ?? []).map(field => ({
   type: field.type === "textarea" ? "input" : field.type,
   field: field.field,
   title: field.title,
@@ -108,7 +108,7 @@ const formRules = computed<Rule[]>(() => (props.tool.question?.fields ?? []).map
     ...(field.type === "checkbox" ? { min: 1 } : {}),
     ...(["input", "textarea"].includes(field.type) ? { whitespace: true } : {}),
   }] : [],
-})));
+}))) as Rule[]);
 const question = computed(() => props.tool.question?.question ?? (typeof props.tool.args?.question === "string" ? props.tool.args.question : ""));
 const options = computed(() => {
   const values = props.tool.question?.options ?? props.tool.args?.options;
@@ -199,6 +199,30 @@ async function submitAnswer(skip: boolean) {
       margin-bottom: 0;
       overflow: auto;
       font-family: var(--el-font-family);
+    }
+  }
+
+  :deep(.el-radio-group),
+  :deep(.el-checkbox-group) {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    width: 100%;
+
+    .el-radio,
+    .el-checkbox {
+      width: 100%;
+      height: auto;
+      margin: 0;
+      padding: 6px 0;
+
+      .el-radio__label,
+      .el-checkbox__label {
+        white-space: normal;
+        overflow-wrap: anywhere;
+        line-height: 1.5;
+      }
     }
   }
 

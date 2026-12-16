@@ -181,7 +181,12 @@ const document = computed({
   },
 });
 
-function reportError(error: unknown) { if (!disposed) errorMessage.value = error instanceof Error ? error.message : "操作失败，请重试"; }
+function extractErrorMessage(error: unknown, fallback = "操作失败，请重试") {
+  const responseMessage = (error as { response?: { data?: { message?: unknown } } } | null)?.response?.data?.message;
+  if (typeof responseMessage === "string" && responseMessage.trim()) return responseMessage.trim();
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+function reportError(error: unknown) { if (!disposed) errorMessage.value = extractErrorMessage(error); }
 
 // ACT: 场景存在节点自己的素材目录里（同宿主导演台的 model.json），画布 JSON 只记路径：宿主每次自动保存（平移画布、挪一下物体）
 // 都整份序列化画布，场景（尤其内联 AI 模型顶点）放在节点数据里会让一张画布到几十 MB、每次保存卡一秒多。
@@ -263,7 +268,7 @@ function flushSceneWrite() {
 function scheduleSceneWrite() {
   clearTimeout(sceneWriteTimer);
   sceneWriteTimer = setTimeout(() => {
-    flushSceneWrite().catch(error => reportError(new Error(`场景保存失败：${error instanceof Error ? error.message : "无法写入场景文件"}`)));
+    flushSceneWrite().catch(error => reportError(new Error(`场景保存失败：${extractErrorMessage(error, "无法写入场景文件")}`)));
   }, 500);
 }
 
@@ -350,13 +355,13 @@ const conversationStore = {
     const targetFiles = files.getWorkspaceFiles();
     if (!conversationDirectoryReady) {
       for (const directory of ["assets", `assets/${id}`]) {
-        await targetFiles.mkdir(directory).catch((error: { response?: { data?: { data?: { code?: string } } } }) => {
+        await retryBusy(() => targetFiles.mkdir(directory)).catch((error: { response?: { data?: { data?: { code?: string } } } }) => {
           if (error.response?.data?.data?.code !== "EEXIST") throw error;
         });
       }
       conversationDirectoryReady = true;
     }
-    await targetFiles.writeJson(conversationPath, value);
+    await retryBusy(() => targetFiles.writeJson(conversationPath, value));
   },
 };
 let conversationDirectoryReady = false;

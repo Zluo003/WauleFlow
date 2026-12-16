@@ -108,6 +108,43 @@ export const modelSchema = z.strictObject({
 }).refine(model => model.parts.reduce((count, part) => count + triangleBudget(part), 0) <= 50000, "模型最多50000个三角形，请减少部件或轮廓细节");
 export type ModelDefinition = z.infer<typeof modelSchema>;
 
+const optionalPartFields = ["name", "position", "rotation", "scale", "color", "roughness", "metalness", "opacity", "emissive", "emissiveIntensity"] as const;
+
+// ACT: 严格 JSON Schema 模型调用 createModel/updateModelParts 时常为所有可选字段填入占位值（如空数组、0、null、空串）；
+// 按当前 shape 剔除不适用字段与空占位，仍由 partSchema 严格校验当前形状必填的几何约束。
+export function normalizeModelPart(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const part: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+  const shape = typeof part.shape === "string" ? part.shape : undefined;
+  if (shape && shape !== "lathe" && shape !== "extrude") delete part.profile;
+  if (shape && shape !== "extrude") delete part.depth;
+  else if (part.depth === null || part.depth === 0) delete part.depth;
+  if (shape && shape !== "tube") {
+    delete part.path;
+    delete part.radius;
+  } else if (part.radius === null || part.radius === 0) {
+    delete part.radius;
+  }
+  if (shape && shape !== "mesh") {
+    delete part.vertices;
+    delete part.indices;
+  } else if (part.indices === null || (Array.isArray(part.indices) && part.indices.length === 0)) {
+    delete part.indices;
+  }
+  for (const key of optionalPartFields) {
+    const current = part[key];
+    if (current === null || (typeof current === "string" && current.trim() === "")) delete part[key];
+  }
+  return part;
+}
+
+export function normalizeModelDefinition(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.parts)) return value;
+  return { ...record, parts: record.parts.map(normalizeModelPart) };
+}
+
 function partGeometry(part: ModelDefinition["parts"][number]): BufferGeometry {
   if (part.shape === "sphere") return new SphereGeometry(0.5, 16, 12);
   if (part.shape === "cylinder") return new CylinderGeometry(0.5, 0.5, 1, 16);

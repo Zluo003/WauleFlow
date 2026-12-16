@@ -5,10 +5,17 @@
       <span class="questionTitle">{{ title }}</span>
       <el-tag size="small" :type="answered && !skipped ? 'success' : 'info'" disable-transitions>{{ statusText }}</el-tag>
     </header>
-    <p v-if="questionText" class="questionText">{{ questionText }}</p>
+    <template v-if="tool.status === 'error'">
+      <p class="questionText">表单暂时未生成，请 AI 重新整理。</p>
+      <details v-if="errorDetail" class="errorDetails">
+        <summary>查看错误详情</summary>
+        <pre class="errorText">{{ errorDetail }}</pre>
+      </details>
+    </template>
+    <p v-else-if="questionText" class="questionText">{{ questionText }}</p>
     <form v-if="waiting" class="questionForm" @submit.prevent="submit(false)">
       <template v-if="fields.length">
-        <label v-for="field in fields" :key="field.field" class="questionField">
+        <div v-for="field in fields" :key="field.field" class="questionField">
           <span class="fieldTitle">{{ field.title }}<em v-if="field.required" aria-hidden="true">*</em></span>
           <el-radio-group v-if="field.type === 'radio'" v-model="values[field.field]" :disabled="submitting">
             <el-radio v-for="option in field.options ?? []" :key="option" :value="option" border size="small">{{ option }}</el-radio>
@@ -22,7 +29,7 @@
           <el-input-number v-else-if="field.type === 'inputNumber'" v-model="values[field.field]" size="small" controlsPosition="right" :disabled="submitting" />
           <el-switch v-else-if="field.type === 'switch'" v-model="values[field.field]" :disabled="submitting" />
           <el-input v-else v-model="values[field.field]" size="small" :type="field.type === 'textarea' ? 'textarea' : 'text'" :autosize="field.type === 'textarea' ? { minRows: 2, maxRows: 5 } : undefined" :maxlength="8000" :placeholder="field.placeholder" :disabled="submitting" />
-        </label>
+        </div>
       </template>
       <template v-else>
         <el-radio-group v-if="options.length" v-model="selected" class="questionOptions" :disabled="submitting" :aria-label="questionText">
@@ -89,7 +96,13 @@ const waiting = computed(() => props.tool.status === "running" && !!question.val
 const answered = computed(() => !!(result.value || submitted.value));
 const skipped = computed(() => (result.value ?? submitted.value)?.skipped ?? false);
 const answerText = computed(() => skipped.value ? "已跳过" : (result.value ?? submitted.value)?.answer ?? "");
-const statusText = computed(() => waiting.value ? "等你回答" : answered.value ? skipped.value ? "已跳过" : "已回答" : props.tool.status === "running" ? "准备中" : "已结束");
+const errorDetail = computed(() => props.tool.error || props.tool.result || "");
+const statusText = computed(() => {
+  if (props.tool.status === "error") return "待重新生成";
+  if (waiting.value) return "等你回答";
+  if (answered.value) return skipped.value ? "已跳过" : "已回答";
+  return props.tool.status === "running" ? "准备中" : "已结束";
+});
 const draftAnswer = computed(() => [selected.value, text.value.trim()].filter(Boolean).join("\n"));
 const missingRequired = computed(() => fields.value.some(field => {
   if (!field.required) return false;
@@ -135,12 +148,13 @@ async function submit(skip: boolean) {
     > svg { flex-shrink: 0; color: var(--el-color-primary); }
     .questionTitle { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   }
-  .questionText, .answerText { margin: 0; color: var(--el-text-color-regular); font-size: 12px; line-height: 1.7; white-space: pre-wrap; }
+  .questionText, .answerText, .errorText { margin: 0; color: var(--el-text-color-regular); font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
   .answerText { color: var(--el-text-color-primary); }
+  .errorDetails { color: var(--el-text-color-secondary); font-size: 12px; summary { cursor: pointer; } .errorText { max-height: 200px; margin-top: 4px; overflow: auto; font-family: var(--el-font-family); } }
   .questionForm { display: flex; flex-direction: column; gap: 8px; }
   .questionField { display: flex; flex-direction: column; gap: 4px; font-size: 12px; .fieldTitle { color: var(--el-text-color-regular); em { margin-left: 2px; color: var(--el-color-danger); font-style: normal; } } }
   .questionOptions, :deep(.el-radio-group), :deep(.el-checkbox-group) { display: flex; flex-wrap: wrap; gap: 6px; }
-  :deep(.el-radio.is-bordered), :deep(.el-checkbox.is-bordered) { margin: 0; }
+  :deep(.el-radio.is-bordered), :deep(.el-checkbox.is-bordered) { height: auto; margin: 0; padding: 6px 10px; .el-radio__label, .el-checkbox__label { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; } }
   .questionError { margin: 0; color: var(--el-color-danger); font-size: 12px; }
   .questionActions { display: flex; gap: 6px; :deep(.el-button + .el-button) { margin-left: 0; } }
 }

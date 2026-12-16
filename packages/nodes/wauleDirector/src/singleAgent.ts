@@ -451,7 +451,7 @@ export async function runHolodeckAgent(input: {
       // 宿主提问器（askUser）：和画布 Agent 一样在对话里出提问卡，等用户回答或跳过；等待期间不算超时。
       if (event.type === "question") {
         if (typeof event.callId !== "string" || typeof event.toolCallId !== "string") throw new Error("收到无效的提问");
-        const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && !!item.trim()).slice(0, 20) : undefined;
+        const strings = (value: unknown) => Array.isArray(value) ? [...new Set(value.filter((item): item is string => typeof item === "string" && !!item.trim()).map(item => item.trim()))].slice(0, 20) : undefined;
         const fields = Array.isArray(event.fields) ? (event.fields as unknown[]).flatMap(field => {
           if (!field || typeof field !== "object") return [];
           const item = field as Record<string, unknown>;

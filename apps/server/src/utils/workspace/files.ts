@@ -170,6 +170,24 @@ export function lockWorkspaceFiles(paths: string[]) {
   return () => keys.forEach(path => busyFiles.delete(path));
 }
 
+export async function mkdirWorkspaceDirectory(path: string, recursive = false) {
+  const key = process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+  // ACT: 目录已存在时 mkdir 不会修改磁盘，仅自身或祖先被锁才报 EBUSY，避免子路径长耗时任务（如视频处理）阻塞同级节点建目录。
+  if (![...busyFiles].some(busy => isWithin(busy, key))) {
+    const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (existing) {
+      if (recursive && existing.isDirectory()) return;
+      throw Object.assign(new Error("已存在同名文件或目录"), { code: "EEXIST" });
+    }
+  }
+  const release = lockWorkspaceFiles([path]);
+  try { await mkdir(path, recursive ? { recursive: true } : undefined); }
+  finally { release(); }
+}
+
 // ACT: 媒体元素不能附带工作区请求头，用进程内随机密钥签名已授权的文件地址；无状态、随进程重启失效，多实例部署需改为共享密钥。
 const fileLinkSecret = randomBytes(32);
 export function signFileLink(directory: string, path: string) {

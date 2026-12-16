@@ -7,7 +7,7 @@ import { canvasSchemas, isNodeToolAllowed, nodeToolPermissionsSchema } from "@wa
 import { getRuntimePlatform } from "@/lib/platform";
 import { importImage } from "@/utils/workspace/chatImages";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { access, constants, copyFile, createReadStream, mkdir, readFile, readdir, stat, withFileAccess } from "@wauleflow/file";
+import { access, constants, copyFile, createReadStream, readFile, readdir, stat, withFileAccess } from "@wauleflow/file";
 import {
   defineTool, createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createLsToolDefinition,
   detectSupportedImageMimeTypeFromFile, type ToolDefinition,
@@ -15,7 +15,7 @@ import {
 import type { CanvasContext, QuestionContext, ToolContext, ToolFiles, MediaGenerationRequest } from "@wauleflow/tools-scaffold/runtime";
 import { asrRequestSchema } from "@wauleflow/tools-scaffold/runtime";
 import conf from "@/utils/conf";
-import { isWithin, resolveWorkspacePath, writeWorkspaceFile, renameWorkspaceFile, removeWorkspaceFile, lockWorkspaceFiles, protectWorkspaceRoot } from "@/utils/workspace/files";
+import { isWithin, resolveWorkspacePath, writeWorkspaceFile, renameWorkspaceFile, removeWorkspaceFile, lockWorkspaceFiles, mkdirWorkspaceDirectory, protectWorkspaceRoot } from "@/utils/workspace/files";
 import { listTools, loadTool, validateToolConfig } from "@/utils/plugins/tools";
 import { listNodeServerTools, loadNodeServerTool } from "@/utils/plugins/nodes";
 import { createPluginModelContext } from "@/utils/plugins/modelContext";
@@ -23,6 +23,7 @@ import { createSkillContext } from "@/agent/skills";
 import { createAssetContext } from "@/agent/assets";
 import { readDocument } from "@/utils/documents";
 import { createMcpAgentTools } from "@/utils/mcp/servers";
+import { fetchCloudJson } from "@/utils/auth";
 
 export function createAgentToolContext(cwd: string, config: Record<string, unknown> = {}, canvas?: CanvasContext, question?: QuestionContext, workspaceAvailable = true): ToolContext {
   const sourceCanvas = canvas;
@@ -91,15 +92,7 @@ export function createAgentToolContext(cwd: string, config: Record<string, unkno
       await writeWorkspaceFile(target, content, exclusive);
     }),
     mkdir: async (path, recursive = false) => {
-      const target = await resolvePath(path);
-      // ACT: 递归创建已有目录无需修改，锁父目录会与 Agent 自己持有的会话文件锁冲突。
-      if (recursive && (await stat(target).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      }))?.isDirectory()) return;
-      const release = lockWorkspaceFiles([target]);
-      try { await mkdir(target, { recursive }); }
-      finally { release(); }
+      await mkdirWorkspaceDirectory(await resolvePath(path), recursive);
     },
     rename: (path, target) => withWritePaths([path, target], async ([source, destination]) => {
       protectWorkspaceRoot(cwd, source);
@@ -143,6 +136,35 @@ export function createAgentToolContext(cwd: string, config: Record<string, unkno
       generateVideo: (request, signal) => generate("video", request, signal),
       generateAudio: (request, signal) => generate("audio", request, signal),
     } : undefined,
+    webSearch: {
+      async search(request, signal) {
+        signal?.throwIfAborted();
+        const maxResults = request.maxResults ?? 8;
+        const data = await fetchCloudJson<{
+          query?: string;
+          provider?: string;
+          results?: { url?: string; title?: string; snippet?: string; page_age?: string }[];
+        }>("/api/v1/web-search", {
+          method: "POST",
+          body: { query: request.query, max_results: maxResults },
+          signal,
+          timeoutMs: request.timeoutMs ?? 30000,
+        });
+        const rawResults = Array.isArray(data?.results) ? data.results : [];
+        const sources = rawResults
+          .filter((item): item is { url: string; title?: string; snippet?: string; page_age?: string } => typeof item?.url === "string" && item.url.trim().length > 0)
+          .map(item => ({
+            url: item.url.trim(),
+            ...(item.title ? { title: item.title } : {}),
+            ...(item.snippet ? { snippet: item.snippet } : {}),
+            ...(item.page_age ? { publishedAt: item.page_age } : {}),
+          }));
+        return {
+          sources: sources.slice(0, maxResults),
+          truncated: sources.length > maxResults,
+        };
+      },
+    },
     sdk: {
       defineTool, createWriteToolDefinition, createEditToolDefinition, createLsToolDefinition,
       createReadToolDefinition: (directory, options) => {

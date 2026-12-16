@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, opendir, readFile, realpath, rm, unlink } from "@wauleflow/file";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import conf from "@/utils/conf";
-import { hashWorkspaceFile, isWithin, lockWorkspaceFiles, protectWorkspaceRoot, renameWorkspaceFile, resolveWorkspacePath, writeWorkspaceFile, writeWorkspaceFileStream } from "@/utils/workspace/files";
+import { hashWorkspaceFile, isWithin, lockWorkspaceFiles, mkdirWorkspaceDirectory, protectWorkspaceRoot, renameWorkspaceFile, resolveWorkspacePath, writeWorkspaceFile, writeWorkspaceFileStream } from "@/utils/workspace/files";
 import { mentionAssetType, type MentionAsset, type MentionQuery } from "@/agent/mentionSources";
 import {
   notifyLocalAssetMoved,
@@ -88,9 +88,7 @@ export async function writeAssetFileStream(path: string, source: AsyncIterable<U
 
 export async function createAssetDirectory(path: string) {
   const target = await resolveAssetPath(path);
-  const release = lockWorkspaceFiles([target.path]);
-  try { await mkdir(target.path); }
-  finally { release(); }
+  await mkdirWorkspaceDirectory(target.path);
   await notifyLocalDirectoryCreated(target.path);
 }
 
