@@ -772,6 +772,10 @@ export class NewYingzoChannel extends LegacyChannel {
       }),
       this.getAccountSession(undefined, options, false).catch(() => loggedOutProfile()),
     ]);
+    const intersectPositiveMin = (a: number, b: number) => (a > 0 && b > 0 ? Math.max(a, b) : a > 0 ? a : b > 0 ? b : 0);
+    const intersectPositiveMax = (a: number, b: number) => (a > 0 && b > 0 ? Math.min(a, b) : a > 0 ? a : b > 0 ? b : 0);
+    const globalMin = intersectPositiveMin(asNumber(raw.global_min ?? raw.globalMin, 0), asNumber(raw.min_amount ?? raw.minAmount, 0));
+    const globalMax = intersectPositiveMax(asNumber(raw.global_max ?? raw.globalMax, 0), asNumber(raw.max_amount ?? raw.maxAmount, 0));
     const methodsRaw = asRecord(raw.methods);
     const methods: WalletCheckoutMethod[] = [];
     for (const [type, item] of Object.entries(methodsRaw)) {
@@ -782,8 +786,8 @@ export class NewYingzoChannel extends LegacyChannel {
         type,
         label: asString(entry.display_name ?? entry.displayName ?? entry.label ?? entry.name, defaultPaymentLabel(type)),
         enabled,
-        minAmount: asNumber(entry.single_min ?? entry.singleMin ?? entry.min_amount ?? entry.minAmount, asNumber(raw.global_min, 1)),
-        maxAmount: asNumber(entry.single_max ?? entry.singleMax ?? entry.max_amount ?? entry.maxAmount, asNumber(raw.global_max, 10000)),
+        minAmount: intersectPositiveMin(asNumber(entry.single_min ?? entry.singleMin ?? entry.min_amount ?? entry.minAmount, 0), globalMin),
+        maxAmount: intersectPositiveMax(asNumber(entry.single_max ?? entry.singleMax ?? entry.max_amount ?? entry.maxAmount, 0), globalMax),
         feeRate: asNumber(entry.fee_rate ?? entry.feeRate, asNumber(raw.recharge_fee_rate, 0)),
         interactionMode: resolveInteractionMode(type, entry.interaction_mode ?? entry.interactionMode),
       });
@@ -795,8 +799,8 @@ export class NewYingzoChannel extends LegacyChannel {
       : asString(raw.recharge_blocked_reason) || undefined;
     return {
       methods,
-      globalMin: asNumber(raw.global_min, 1),
-      globalMax: asNumber(raw.global_max, 10000),
+      globalMin,
+      globalMax,
       rechargeAllowed,
       rechargeBlockedReason,
       subscriptionEnabled: false,

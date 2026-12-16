@@ -88,14 +88,19 @@
                 <el-input-number
                   v-model="amount"
                   :min="minAmount"
-                  :max="maxAmount"
+                  :max="maxAmount ?? Infinity"
                   :precision="2"
                   :step="0.01"
                   :controls="false"
                   :disabled="mutationBusy"
                   placeholder="输入自定义充值金额" />
                 <span class="limitText">
-                  单笔限额：{{ formatCurrency(minAmount, activeCurrency) }} – {{ formatCurrency(maxAmount, activeCurrency) }}
+                  <template v-if="maxAmount !== undefined">
+                    单笔限额：{{ formatCurrency(minAmount, activeCurrency) }} – {{ formatCurrency(maxAmount, activeCurrency) }}
+                  </template>
+                  <template v-else>
+                    单笔最低：{{ formatCurrency(minAmount, activeCurrency) }}（不限上限）
+                  </template>
                 </span>
               </div>
             </div>
@@ -306,15 +311,15 @@ const activeCurrency = computed(() => (selectedMethod.value?.currency || "CNY").
 const activeFeeRate = computed(() => selectedMethod.value?.feeRate ?? checkoutInfo.value?.rechargeFeeRate ?? 0);
 const minAmount = computed(() => {
   const candidates = [checkoutInfo.value?.globalMin, selectedMethod.value?.minAmount].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-  return candidates.length ? Math.max(...candidates) : 1;
+  return candidates.length ? Math.max(...candidates) : 0.01;
 });
-const maxAmount = computed(() => {
+const maxAmount = computed<number | undefined>(() => {
   const candidates = [checkoutInfo.value?.globalMax, selectedMethod.value?.maxAmount].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-  return candidates.length ? Math.min(...candidates) : 100000;
+  return candidates.length ? Math.min(...candidates) : undefined;
 });
 const presetAmounts = computed(() => {
   const presets = checkoutInfo.value?.presetAmounts?.length ? checkoutInfo.value.presetAmounts : [10, 50, 100, 500];
-  return presets.filter(val => Number.isFinite(val) && val >= minAmount.value && val <= maxAmount.value);
+  return presets.filter(val => Number.isFinite(val) && val >= minAmount.value && (maxAmount.value === undefined || val <= maxAmount.value));
 });
 const bonusTiers = computed(() => checkoutInfo.value?.rechargeBonusTiers ?? []);
 const matchedTierIndex = computed(() => {
@@ -332,7 +337,7 @@ const agreementHtml = computed(() => DOMPurify.sanitize(markdown.parse(checkoutI
   ALLOWED_ATTR: ["href", "title"],
 }));
 const amountValid = computed(() => typeof amount.value === "number" && Number.isFinite(amount.value)
-  && amount.value >= minAmount.value && amount.value <= maxAmount.value);
+  && amount.value >= minAmount.value && (maxAmount.value === undefined || amount.value <= maxAmount.value));
 const payableAmount = computed(() => {
   const base = amount.value ?? 0;
   return activeFeeRate.value > 0 ? Number((base * (1 + activeFeeRate.value)).toFixed(2)) : Number(base.toFixed(2));
@@ -416,7 +421,7 @@ async function loadCheckoutInfo() {
     if (!enabledMethods.some(item => item.type === selectedPaymentType.value)) {
       selectedPaymentType.value = enabledMethods[0]?.type ?? "";
     }
-    if (typeof amount.value !== "number" || amount.value < minAmount.value || amount.value > maxAmount.value) {
+    if (typeof amount.value !== "number" || amount.value < minAmount.value || (maxAmount.value !== undefined && amount.value > maxAmount.value)) {
       amount.value = presetAmounts.value[0] ?? minAmount.value;
     }
   } catch (error) {
