@@ -1,4 +1,4 @@
-import { chmod, constants, copyFile, lstat, mkdir, readdir, realpath, stat } from "@wauleflow/file";
+import { chmod, constants, copyFile, lstat, mkdir, readdir, realpath, realpathSync, stat } from "@wauleflow/file";
 import { homedir } from "node:os";
 import { isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 
@@ -61,16 +61,24 @@ export function resolveDesktopDataDirectory(options: DesktopDataDirectoryOptions
   const env = options.env ?? process.env;
   const homeDirectory = options.homeDirectory ?? homedir();
   const pathApi = platform === "win32" ? win32 : posix;
+  const legacyDataDirectory = options.resourcesDirectory && (platform === "darwin" || platform === "win32")
+    ? pathApi.resolve(options.resourcesDirectory, platform === "darwin" ? "../../.." : "../..", "data")
+    : undefined;
 
   const configured = readConfiguredEnv(env, "WAULEFLOW_DATA_DIR", "YINGFLOW_DATA_DIR");
   if (configured) {
-    return { dataDirectory: pathApi.resolve(configured), explicit: true };
+    const resolvedConfigured = pathApi.resolve(configured);
+    // ACT: 旧版桌面进程会把安装目录旁的 data 写入进程环境变量，热更新重启会被子进程继承；
+    // 若该值与旧安装目录的 legacyDataDirectory 相同，视为遗留内部环境变量忽略，继续使用标准用户目录并触发无损迁移。
+    if (!legacyDataDirectory || !isInheritedLegacyEnvPath(resolvedConfigured, legacyDataDirectory, platform)) {
+      return { dataDirectory: resolvedConfigured, explicit: true };
+    }
   }
 
   if (platform === "darwin") {
     return {
       dataDirectory: pathApi.resolve(homeDirectory, "Library", "Application Support", "WauleFlow"),
-      legacyDataDirectory: options.resourcesDirectory ? pathApi.resolve(options.resourcesDirectory, "../../..", "data") : undefined,
+      legacyDataDirectory,
       explicit: false,
     };
   }
@@ -83,7 +91,7 @@ export function resolveDesktopDataDirectory(options: DesktopDataDirectoryOptions
       : pathApi.join(homeDirectory, "AppData", "Roaming");
     return {
       dataDirectory: pathApi.resolve(appDataRoot, "WauleFlow"),
-      legacyDataDirectory: options.resourcesDirectory ? pathApi.resolve(options.resourcesDirectory, "../..", "data") : undefined,
+      legacyDataDirectory,
       explicit: false,
     };
   }
@@ -98,13 +106,24 @@ export function resolveDesktopDataDirectory(options: DesktopDataDirectoryOptions
   };
 }
 
-function normalizePathKey(path: string): string {
-  const resolved = resolve(path);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+function normalizePathKey(path: string, platform: NodeJS.Platform = process.platform): string {
+  const pathApi = platform === "win32" ? win32 : posix;
+  const resolved = pathApi.resolve(path);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function isSamePath(left: string, right: string): boolean {
-  return normalizePathKey(left) === normalizePathKey(right);
+function isSamePath(left: string, right: string, platform: NodeJS.Platform = process.platform): boolean {
+  return normalizePathKey(left, platform) === normalizePathKey(right, platform);
+}
+
+function isInheritedLegacyEnvPath(configuredPath: string, legacyDataDirectory: string, platform: NodeJS.Platform): boolean {
+  if (isSamePath(configuredPath, legacyDataDirectory, platform)) return true;
+  if (platform !== process.platform) return false;
+  try {
+    return isSamePath(realpathSync(configuredPath), realpathSync(legacyDataDirectory), platform);
+  } catch {
+    return false;
+  }
 }
 
 function isNestedPath(parent: string, child: string): boolean {

@@ -1,10 +1,15 @@
-import { mkdirSync, writeFileSync } from "@wauleflow/file";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "@wauleflow/file";
+import { dirname, resolve } from "node:path";
 import { formatWithOptions } from "node:util";
 import { resolveDesktopDataDirectory } from "./dataDirectory";
 
 if (process.platform === "win32") {
-  const { dataDirectory } = resolveDesktopDataDirectory();
+  // ACT: 尚未加载 electrobun/main，按 Electrobun 目录布局定位 Resources，避免热更新继承旧环境变量写回旧目录日志。
+  const resourcesDirectory = [
+    resolve("../Resources"),
+    resolve(dirname(process.execPath), "../Resources"),
+  ].find(candidate => existsSync(resolve(candidate, "version.json")));
+  const { dataDirectory } = resolveDesktopDataDirectory({ resourcesDirectory });
   try { mkdirSync(dataDirectory, { recursive: true }); }
   catch { /* 日志目录创建失败不阻断桌面入口加载。 */ }
   const logPath = resolve(dataDirectory, "app.log");

@@ -421,8 +421,21 @@ async function start() {
           const isSystemInstaller = "usesSystemInstaller" in updater && Boolean(updater.usesSystemInstaller);
           if (isSystemInstaller) return updater.applyUpdate();
           if (!await confirmQuit()) throw new Error(t`更新重启已取消`);
-          // ACT: 只批准这次更新调用链中的退出；普通关闭仍需确认，更新失败后不会留下全局放行状态。
-          await quitApproval.run(true, () => updater.applyUpdate());
+          // ACT: 仅清理内部写入或继承的数据目录环境变量，避免热更新重启污染新进程；失败未退出时恢复原值。
+          const savedDataDir = !explicit ? process.env.WAULEFLOW_DATA_DIR : undefined;
+          const savedLegacyDataDir = !explicit ? process.env.YINGFLOW_DATA_DIR : undefined;
+          if (!explicit) {
+            delete process.env.WAULEFLOW_DATA_DIR;
+            delete process.env.YINGFLOW_DATA_DIR;
+          }
+          try {
+            // ACT: 只批准这次更新调用链中的退出；普通关闭仍需确认，更新失败后不会留下全局放行状态。
+            await quitApproval.run(true, () => updater.applyUpdate());
+          } catch (error) {
+            if (savedDataDir !== undefined) process.env.WAULEFLOW_DATA_DIR = savedDataDir;
+            if (savedLegacyDataDir !== undefined) process.env.YINGFLOW_DATA_DIR = savedLegacyDataDir;
+            throw error;
+          }
         },
       },
     } satisfies DesktopRuntime;
