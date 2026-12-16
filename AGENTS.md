@@ -178,9 +178,9 @@ apps/server/
 ### 配置与持久化
 
 - `conf` 只在 `src/utils/conf/index.ts` 初始化，通过 `src/utils.ts` 统一导出，接口使用 `u.conf`。不要在每个接口或每次请求中创建实例。
-- 配置统一存为数据目录下的 `settings.json`，保持 `configName: "settings"`、`configFileMode: 0o600`。开发环境使用仓库根目录 `data/`，该目录必须被 Git 忽略；生产环境使用安装目录下的 `data/`，不再使用默认用户配置目录。
-- 启动入口通过 `createApp` 在路由加载前确定 `WAULEFLOW_DATA_DIR`，读写必须使用同一目录。独立 server 从源码或 `build/server` 所在位置定位应用根目录；桌面开发脚本显式传入仓库根目录的 `data/`，不要依赖启动时的 `process.cwd()`。
-- Windows 桌面使用实际安装根目录的 `data/`（与可更新的 `app/` 同级），macOS 使用 `.app` 所在目录的 `data/`。不要写入可被更新替换的程序资源或应用包内部。
+- 配置统一存为数据目录下的 `settings.json`，保持 `configName: "settings"`、`configFileMode: 0o600`。开发环境使用仓库根目录 `data/`，该目录必须被 Git 忽略；独立 server 生产环境默认使用应用根目录下的 `data/`，桌面客户端生产环境默认使用系统标准用户应用数据目录。
+- 启动入口通过 `createApp` 在路由加载前确定 `WAULEFLOW_DATA_DIR`，读写必须使用同一目录。显式传入 `WAULEFLOW_DATA_DIR`（或兼容环境变量 `YINGFLOW_DATA_DIR`）时最高优先；独立 server 从源码或 `build/server` 所在位置定位应用根目录；桌面开发脚本显式传入仓库根目录的 `data/`，不要依赖启动时的 `process.cwd()`。
+- 桌面客户端默认数据目录：macOS 使用 `~/Library/Application Support/WauleFlow`，Windows 使用 `%AppData%\WauleFlow`，Linux 使用 `${XDG_DATA_HOME:-~/.local/share}/wauleflow/data`。macOS 与 Windows 首次启动时若未显式设置环境变量、新目录尚未初始化且旧位置 `data/`（macOS `.app` 父目录 `data/`、Windows 安装根目录 `data/`）存在真实数据，会自动无损复制到新目录并保留旧目录原件。不要写入可被更新替换的程序资源或应用包内部。
 - 当前保存接口接收 `{ settings: { ... } }`，使用 `z.record(z.string(), z.json())` 校验设置对象；完整覆盖保存，读取时返回 `settings`，未保存时返回 `{}`。
 - 未经相关需求，不将完整覆盖改成部分合并。工具实例与文件占用状态是进程内单例，不支持多进程并发写入同一工作区。
 

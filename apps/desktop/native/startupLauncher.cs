@@ -48,7 +48,15 @@ internal static class startupLauncher
 
         try
         {
-            File.AppendAllText(Path.Combine(bin, "app.log"), "\r\n[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+            string logDirectory = Environment.GetEnvironmentVariable("WAULEFLOW_DATA_DIR");
+            if (String.IsNullOrWhiteSpace(logDirectory)) logDirectory = Environment.GetEnvironmentVariable("YINGFLOW_DATA_DIR");
+            if (String.IsNullOrWhiteSpace(logDirectory))
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                logDirectory = String.IsNullOrWhiteSpace(appData) ? bin : Path.Combine(appData, "WauleFlow");
+            }
+            Directory.CreateDirectory(logDirectory);
+            File.AppendAllText(Path.Combine(logDirectory, "app.log"), "\r\n[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
                 + "] [startup] " + (compatibility ? "兼容" : "正常") + "启动失败。" + detail + "\r\n", new UTF8Encoding(false));
         }
         catch (Exception logError) { detail += "\r\n启动日志写入失败：" + logError.Message; }

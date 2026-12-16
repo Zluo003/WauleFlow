@@ -127,6 +127,7 @@ Function logInstallFailure
 FunctionEnd
 
 Function un.onInit
+  SetShellVarContext current
   StrCpy $removeUserData ${BST_UNCHECKED}
 FunctionEnd
 
@@ -142,7 +143,7 @@ Function un.showUninstallOptions
   ${NSD_CreateCheckbox} 0 36u 100% 14u "同时删除用户数据"
   Pop $removeUserDataCheckbox
   ${NSD_SetState} $removeUserDataCheckbox $removeUserData
-  ${NSD_CreateLabel} 12u 56u 94% 36u "删除本安装目录内的设置、素材、插件、项目列表及 WebView2 本地状态（若存在）。勾选后无法恢复；不勾选则保留。"
+  ${NSD_CreateLabel} 12u 56u 94% 44u "删除用户数据目录（$APPDATA\WauleFlow）中的设置、素材、插件、项目列表，以及本安装目录内的旧数据与 WebView2 本地状态（若存在）。勾选后无法恢复；不勾选则保留。"
   Pop $0
   GetDlgItem $0 $HWNDPARENT 1
   ${NSD_SetText} $0 "卸载"
@@ -333,8 +334,14 @@ Section "Uninstall"
   Delete "$INSTDIR\闪退请双击我兼容运行.bat"
   IfErrors uninstallFailed
   ${If} $removeUserData == ${BST_CHECKED}
-    RMDir /r "$INSTDIR\data"
-    RMDir /r "$INSTDIR\WebView2"
+    ${If} $APPDATA != ""
+      IfFileExists "$APPDATA\WauleFlow\*.*" 0 +2
+        RMDir /r "$APPDATA\WauleFlow"
+    ${EndIf}
+    IfFileExists "$INSTDIR\data\*.*" 0 +2
+      RMDir /r "$INSTDIR\data"
+    IfFileExists "$INSTDIR\WebView2\*.*" 0 +2
+      RMDir /r "$INSTDIR\WebView2"
     IfErrors uninstallFailed
   ${EndIf}
   ReadRegStr $0 HKCU "${uninstallKey}" "wauleflowInstallDirectory"

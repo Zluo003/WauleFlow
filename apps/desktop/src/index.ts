@@ -13,6 +13,7 @@ import type { DesktopRuntime, ProtocolCallbackRequest } from "@wauleflow/server/
 import { showNativeSplash } from "@wauleflow/startup";
 import Electrobun, { ApplicationMenu, BrowserWindow, PATHS, Screen, Utils, Updater } from "electrobun/main";
 import { parseProtocolUrl } from "./protocol";
+import { migrateLegacyDataDirectory, resolveDesktopDataDirectory } from "./dataDirectory";
 import saveFile, { selectSaveFile } from "./saveFile";
 import createLinuxDebUpdater from "./update/linuxDebUpdater";
 import createMacPkgUpdater from "./update/macPkgUpdater";
@@ -95,10 +96,18 @@ async function start() {
   let isClosing = false;
 
   try {
-    // Linux 安装目录由包管理器管理，数据使用 XDG 用户目录；Windows/macOS 保留原位置。
+    // macOS/Windows 默认使用系统标准用户应用数据目录，Linux 保持 XDG 用户目录；显式环境变量最高优先。
     const installDirectory = resolve(PATHS.RESOURCES_FOLDER, process.platform === "darwin" ? "../../.." : "../..");
-    const dataDirectory = process.env.WAULEFLOW_DATA_DIR ?? process.env.YINGFLOW_DATA_DIR ?? (process.platform === "linux"
-      ? resolve(Utils.paths.appData, "wauleflow/data") : resolve(installDirectory, "data"));
+    const { dataDirectory, legacyDataDirectory, explicit } = resolveDesktopDataDirectory({
+      resourcesDirectory: PATHS.RESOURCES_FOLDER,
+    });
+    if (!explicit && legacyDataDirectory) {
+      try {
+        await migrateLegacyDataDirectory(legacyDataDirectory, dataDirectory);
+      } catch (error) {
+        console.error("迁移旧数据目录失败，将继续使用新数据目录启动：", error);
+      }
+    }
     // ACT: 先显示原生动画，再加载服务，避免初始化期间没有反馈。
     const startupSettings = await file(resolve(dataDirectory, "settings.json")).json().catch((error) => {
       if (error.code !== "ENOENT") console.error("读取启动设置失败，使用默认启动动画：", error);

@@ -1,9 +1,13 @@
-import { writeFileSync } from "@wauleflow/file";
+import { mkdirSync, writeFileSync } from "@wauleflow/file";
 import { resolve } from "node:path";
 import { formatWithOptions } from "node:util";
+import { resolveDesktopDataDirectory } from "./dataDirectory";
 
 if (process.platform === "win32") {
-  const logPath = resolve("app.log");
+  const { dataDirectory } = resolveDesktopDataDirectory();
+  try { mkdirSync(dataDirectory, { recursive: true }); }
+  catch { /* 日志目录创建失败不阻断桌面入口加载。 */ }
+  const logPath = resolve(dataDirectory, "app.log");
   const printError = console.error.bind(console);
   for (const method of ["log", "info", "warn", "error", "debug"] as const) {
     const print = console[method].bind(console);

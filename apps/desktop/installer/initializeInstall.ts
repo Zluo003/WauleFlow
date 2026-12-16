@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, rmSync, writeAtomicSync } from "@wauleflow/file";
 import { file } from "@wauleflow/file/bun";
 import { basename, isAbsolute, join } from "node:path";
+import { resolveDesktopDataDirectory } from "../src/dataDirectory";
 
 const directories = process.argv.slice(2);
 if (directories.length !== 3 || directories.some(directory => !isAbsolute(directory))) {
@@ -37,6 +38,7 @@ writeAtomicSync(join(installDirectory, "闪退请双击我兼容运行.bat"), [
 ].join("\r\n"));
 
 // 重装同一构建也重新同步内置节点和工具；技能沿用首次初始化，保留用户修改。
+const { dataDirectory } = resolveDesktopDataDirectory();
 for (const directory of ["nodes", "tools"]) {
-  rmSync(join(installDirectory, "data", directory, "initialized"), { force: true });
+  rmSync(join(dataDirectory, directory, "initialized"), { force: true });
 }
