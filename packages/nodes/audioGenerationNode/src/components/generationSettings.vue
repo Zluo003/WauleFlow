@@ -3,31 +3,33 @@
     <template #reference>
       <el-button class="settingsButton" text size="small" :disabled="disabled" :aria-expanded="settingsVisible" aria-label="音频生成设置">
         <icon-adjustments-horizontal :size="15" aria-hidden="true" />
-        <span>{{ languageLabel }} · {{ sampleRate / 1000 }}k · {{ format }}</span>
+        <span>{{ hideBasicControls ? "更多参数" : `${languageLabel} · ${sampleRate / 1000}k · ${format}` }}</span>
         <component :is="settingsVisible ? IconChevronDown : IconChevronUp" :size="14" aria-hidden="true" />
       </el-button>
     </template>
     <div class="generationSettings nodrag nopan nowheel" @pointerdown.stop @mousedown.stop @dblclick.stop @keydown.stop @wheel.stop>
       <div class="settingsHeader">
         <icon-adjustments-horizontal :size="17" aria-hidden="true" />
-        <span>音频参数</span>
+        <span>{{ hideBasicControls ? "扩展参数" : "音频参数" }}</span>
       </div>
-      <div class="settingsFields">
-        <div class="settingField">
-          <span class="fieldLabel">语种</span>
-          <el-segmented v-model="language" :options="languageOptions" :disabled="disabled" block aria-label="音频语种" />
+      <template v-if="!hideBasicControls">
+        <div class="settingsFields">
+          <div class="settingField">
+            <span class="fieldLabel">语种</span>
+            <el-segmented v-model="language" :options="languageOptions" :disabled="disabled" block aria-label="音频语种" />
+          </div>
+          <div class="settingField">
+            <span class="fieldLabel">采样率</span>
+            <el-segmented v-model="sampleRate" :options="sampleRates" :disabled="disabled" block aria-label="音频采样率" />
+          </div>
+          <div class="settingField">
+            <span class="fieldLabel">输出格式</span>
+            <el-segmented v-model="format" :options="formats" :disabled="disabled" block aria-label="音频输出格式" />
+          </div>
         </div>
-        <div class="settingField">
-          <span class="fieldLabel">采样率</span>
-          <el-segmented v-model="sampleRate" :options="sampleRates" :disabled="disabled" block aria-label="音频采样率" />
-        </div>
-        <div class="settingField">
-          <span class="fieldLabel">输出格式</span>
-          <el-segmented v-model="format" :options="formats" :disabled="disabled" block aria-label="音频输出格式" />
-        </div>
-      </div>
-      <div class="settingsSummary">{{ languageLabel }} · {{ sampleRate / 1000 }} kHz · {{ formatLabels[format] ?? format }}</div>
-      <modelForm v-model="other" :rules="model?.rules" :disabled="disabled" />
+        <div class="settingsSummary">{{ languageLabel }} · {{ sampleRate / 1000 }} kHz · {{ formatLabels[format] ?? format }}</div>
+      </template>
+      <modelForm v-model="other" :rules="model?.rules" :disabled="disabled" :class="{ standaloneForm: hideBasicControls }" />
     </div>
   </el-popover>
 </template>
@@ -40,7 +42,7 @@ import type { NodeMediaModel } from "@wauleflow/nodes-scaffold/runtime";
 import modelForm from "@wauleflow/node-shared/modelForm";
 import { languageOptions, sampleRateOptions, formatOptions } from "../audioSettings";
 
-defineProps<{ model?: NodeMediaModel; disabled?: boolean }>();
+defineProps<{ model?: NodeMediaModel; disabled?: boolean; hideBasicControls?: boolean }>();
 const settingsVisible = ref(false);
 const language = defineModel<string>("language", { required: true });
 const sampleRate = defineModel<number>("sampleRate", { required: true });
@@ -108,6 +110,12 @@ const languageLabel = computed(() => languageOptions.find(item => item.value ===
     font-size: 11px;
     line-height: 18px;
     text-align: right;
+  }
+
+  .standaloneForm {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
   }
 }
 </style>

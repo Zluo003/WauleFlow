@@ -2,7 +2,8 @@ import { computed, inject, onScopeDispose, toValue, watch, type MaybeRefOrGetter
 import { runAgentLoop, type AgentTool, type AgentToolResult } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessage, type Context, type Message, type Model } from "@earendil-works/pi-ai";
 import { EventSourceParserStream } from "eventsource-parser/stream";
-import type { MediaGenerationRequest, MediaModel } from "@wauleflow/tools-scaffold/runtime";
+import type { AudioScenario, AudioScenarioLimit, MediaGenerationRequest, MediaModel, MediaModelVoice } from "@wauleflow/tools-scaffold/runtime";
+export type { AudioScenario, AudioScenarioLimit, MediaModelVoice } from "@wauleflow/tools-scaffold/runtime";
 import type { NodeOutput } from "./values";
 import { readNodeModels, subscribeNodeModels } from "./modelCatalog";
 export { invalidateNodeModels, readNodeModels, subscribeNodeModels } from "./modelCatalog";
@@ -74,7 +75,7 @@ export type NodeImageResult = { path: string; mimeType: string; mediaType: "imag
 export type NodeVideoRequest = Omit<MediaGenerationRequest, "size"> & { directory: string; outputDirectory: string };
 export type NodeVideoResult = { path: string; mimeType: string; mediaType: "video" };
 /** videoDurations 仅用于报价：参考视频提交前会被截取时，按截取后的时长估价，与 videos 一一对应。 */
-export type NodeMediaPriceRequest = (NodeImageRequest & { mediaType: "image" }) | (NodeVideoRequest & { mediaType: "video"; videoDurations?: number[] }) | (NodeAudioRequest & { mediaType: "audio" });
+export type NodeMediaPriceRequest = (NodeImageRequest & { mediaType: "image" }) | (NodeVideoRequest & { mediaType: "video"; videoDurations?: number[] }) | (NodeAudioRequest & { mediaType: "audio"; videoDurations?: number[] });
 export type NodeMediaPrice = { price: string; tips: string; totalAmount?: number };
 
 export function getMediaPriceKey(input: NodeMediaPriceRequest) {
@@ -83,7 +84,7 @@ export function getMediaPriceKey(input: NodeMediaPriceRequest) {
     value && typeof value === "object" && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
 }
-export type NodeAudioRequest = Pick<MediaGenerationRequest, "providerId" | "modelId" | "prompt" | "images" | "audios" | "voice" | "speed" | "volume" | "pitch" | "language" | "format" | "sampleRate" | "other"> & { directory: string; outputDirectory: string };
+export type NodeAudioRequest = Pick<MediaGenerationRequest, "providerId" | "modelId" | "prompt" | "images" | "videos" | "audios" | "voice" | "speed" | "volume" | "pitch" | "language" | "format" | "sampleRate" | "other"> & { directory: string; outputDirectory: string };
 export type NodeAudioResult = { path: string; mimeType: string; mediaType: "audio" };
 export type NodeAiRequest = {
   providerId: string;
@@ -135,6 +136,7 @@ type MediaTaskResult = { code: number; data: NodeMediaResult[] | null; message: 
 export type NodeMediaTaskStatus = {
   taskId: string;
   state?: "running" | "interrupted" | "succeeded" | "failed" | "cancelled";
+  progress?: number;
   resumable?: boolean;
   providerData?: unknown;
   nodeId?: string;

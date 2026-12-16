@@ -122,6 +122,26 @@ export interface CanvasContext extends CanvasInfo {
   call(request: CanvasToolCall, signal?: AbortSignal): Promise<unknown>;
 }
 
+export interface MediaModelVoice {
+  title: string;
+  voice: string;
+  gender?: string;
+  age?: string;
+  language?: string;
+  style?: string;
+}
+
+export type AudioScenario = "text-reading" | "omni-dubbing";
+
+export interface AudioScenarioLimit {
+  maxPromptLength: number;
+  voiceRequired?: boolean;
+  maxImages?: number;
+  maxAudios?: number;
+  maxVideos?: number;
+  imageExclusiveWithAudioVideo?: boolean;
+}
+
 export interface MediaModel {
   rules?: Rule[];
   supportsPrice?: boolean;
@@ -135,7 +155,12 @@ export interface MediaModel {
   imageRatios?: string[];
   durationResolutionMap?: { duration: number[]; resolution: string[]; ratio?: string[] }[];
   audio?: boolean | "optional";
-  voices?: { title: string; voice: string }[];
+  voices?: MediaModelVoice[];
+  scenarios?: AudioScenario[];
+  supportsVoiceDesign?: boolean;
+  scenarioLimits?: Partial<Record<AudioScenario, AudioScenarioLimit>>;
+  description?: string;
+  pricingSummary?: string;
 }
 
 export interface MediaReference {

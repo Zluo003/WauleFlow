@@ -7,7 +7,7 @@ import { audioGenerationSchema, imageGenerationSchema, videoGenerationSchema } f
 import { z } from "zod";
 import { error, errorFromCause, success } from "@/lib/responseFormat";
 import conf from "@/utils/conf";
-import { cancelRemoteMediaTask, generateMedia, isMediaNotSubmitted, type MediaGenerationCheckpoint } from "@/utils/media/generation";
+import { cancelRemoteMediaTask, generateMedia, isMediaNotSubmitted, validateMediaGenerationRequest, type MediaGenerationCheckpoint } from "@/utils/media/generation";
 import { resolveWorkspacePath } from "@/utils/workspace/files";
 
 const maxRecordSize = 16 * 1024 * 1024;
@@ -66,6 +66,7 @@ type MediaTask = {
   blobs: BlobReference[];
   prepared?: { source: ProviderTaskData; data: ProviderTaskData; blobs: BlobReference[] };
   active: boolean;
+  progress?: number;
   controller?: AbortController;
   settledAt?: number;
   persistenceError?: unknown;
@@ -246,7 +247,16 @@ function publicData(task: MediaTask) {
 
 async function snapshot(task: MediaTask) {
   const { taskId, state, nodeId, canvasPath, result } = task.record;
-  return { taskId, state, resumable: await resumable(task), nodeId, canvasPath, providerData: publicData(task), ...(result ? { result } : {}) };
+  return {
+    taskId,
+    state,
+    ...(task.progress !== undefined ? { progress: task.progress } : {}),
+    resumable: await resumable(task),
+    nodeId,
+    canvasPath,
+    providerData: publicData(task),
+    ...(result ? { result } : {}),
+  };
 }
 
 async function execute(task: MediaTask, resume: boolean) {
@@ -259,9 +269,13 @@ async function execute(task: MediaTask, resume: boolean) {
         Object.assign(record.checkpoint, patch);
         await persist(task);
       }),
+      onProgress: progress => {
+        if (record.state === "running") task.progress = progress;
+      },
     });
     await locked(task.key, async () => {
       if (record.state !== "running") return;
+      task.progress = 100;
       record.state = "succeeded";
       record.result = success(files);
       await persist(task);
@@ -271,7 +285,12 @@ async function execute(task: MediaTask, resume: boolean) {
       await locked(task.key, async () => {
         if (record.state !== "running") return;
         const notSubmitted = isMediaNotSubmitted(cause);
-        record.state = notSubmitted || (cause as { code?: string } | null)?.code === "MEDIA_TASK_FAILED" ? "failed" : "interrupted";
+        const code = (cause as { code?: string } | null)?.code;
+        record.state = code === "MEDIA_TASK_CANCELLED"
+          ? "cancelled"
+          : notSubmitted || code === "MEDIA_TASK_FAILED"
+            ? "failed"
+            : "interrupted";
         const result = errorFromCause(cause);
         record.result = { ...result, code: result.code === 200 ? 500 : result.code, data: null };
         await persist(task);
@@ -321,6 +340,7 @@ export async function start(cwd: string, taskId: string, mediaType: "image" | "v
   cwd = await realpath(cwd);
   const key = taskPath(cwd, taskId);
   const parsed = requestSchemas[mediaType].parse(request);
+  validateMediaGenerationRequest(mediaType, parsed);
   if (attachment.nodeId !== undefined) z.string().min(1).max(512).parse(attachment.nodeId);
   if (attachment.canvasPath !== undefined) {
     relativePathSchema.parse(attachment.canvasPath);

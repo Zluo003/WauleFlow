@@ -269,6 +269,10 @@ watch(model, (value) => {
   if (sender && JSON.stringify(getStoredModel(value)) !== JSON.stringify(getStoredModel(sender.getModel()))) syncModel(value);
 }, { deep: true });
 
+watch(() => props.placeholder, (value) => {
+  sender?.updateConfig({ placeholder: value ?? "描述一下生成风格提示词，输入 @ 引用参考" });
+});
+
 watch(() => props.references, async (options) => {
   const instance = sender;
   if (!instance) return;

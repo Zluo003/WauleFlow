@@ -58,6 +58,7 @@ export const audioGenerationSchema = z.strictObject({
   other: sharedFields.other,
   outputDirectory: sharedFields.outputDirectory,
   images: sharedFields.images,
+  videos: z.array(videoReference).max(64).optional(),
   audios: z.array(audioReference).max(64).optional(),
   voice: z.string().trim().min(1).max(256).optional(),
   speed: z.number().finite().positive().optional(),

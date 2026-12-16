@@ -63,7 +63,7 @@ description: 通过 WauleFlow MCP 操作工作区、多画布、全部 9 类画�
 | `remote-videoNode`（视频） | `node:setVideo`；视频专项工具：`node:captureFrame`（截帧）、`node:extractAudio`（提取音轨）、`node:separateAudioVideo`（音画分离）、`node:trimVideo`（按秒裁剪）、`node:createRetakeNode`（创建片段重拍节点）、`node:createFrameAnalysisNode`（创建逐帧拉片节点）；本地媒体工具箱：`node:listMediaTools`、`node:runMediaTool` |
 | `remote-videoGenerationNode`（视频生成） | `node:getConfig`、`node:setConfig`、`node:setPrompt`、`node:generateVideo`、`node:configureAndGenerateVideo`、`node:setVideo`、`node:setRetakeClips`（重拍片段区间与提示词）、`node:listHistory`、`node:selectHistory`、`node:getGenerationStatus`、`node:cancelGeneration`，以及上述全部 6 项视频专项工具 + `node:listMediaTools`/`node:runMediaTool` |
 | `remote-audioNode`（音频） | `node:setAudio`；音频专项工具：`node:transcribeAudio`（语音转文字生成文本节点）、`node:clipAudio`（按段裁剪）、`node:changeAudioSpeed`（0.1–4 倍变速）；本地媒体工具箱：`node:listMediaTools`、`node:runMediaTool` |
-| `remote-audioGenerationNode`（音频生成） | `node:getConfig`、`node:setConfig`、`node:setPrompt`、`node:generateAudio`、`node:configureAndGenerateAudio`、`node:setAudio`、`node:getGenerationStatus`、`node:cancelGeneration`，以及上述全部 3 项音频专项工具 + `node:listMediaTools`/`node:runMediaTool` |
+| `remote-audioGenerationNode`（音频生成） | `node:getConfig`、`node:setConfig`、`node:setPrompt`、`node:generateAudio`、`node:configureAndGenerateAudio`、`node:setAudio`、`node:getGenerationStatus`、`node:cancelGeneration`（`seed-audio-1.5` 支持多模态配音含参考视频/音频/图片、音色设计与文本朗读及 143 个分类音色），以及上述全部 3 项音频专项工具 + `node:listMediaTools`/`node:runMediaTool` |
 | `remote-frameAnalysisNode`（逐帧拉片，默认隐藏于前端新建菜单） | `node:getConfig`、`node:setConfig`（检测方式 `adaptive`/`content`、阈值、最短镜头、提取维度、AI 辅助）、`node:setVideo`、`node:runAnalysis`（切分镜头并在画布右侧生成关键帧/视频片段/音轨节点）、`node:runAiSummary`、`node:getAnalysisResult` |
 | `remote-wauleDirector`（白模预演 3D 场景与导演预演，45 项函数） | **① 实时场景编辑器系（25 项 `editor*`，立即生效可撤销、支持物体名/机位名/第 N 镜）**：`editorOpen`、`editorClose`、`editorSave`、`editorState`、`editorWait`（等待超过约 100s 的导出/内置导演 `jobId`）、`editorCapture`（按当前视角/机位/第 N 镜截屏存盘）、`editorHistory`、`editorPanel`、`editorSelect`、`editorObjects`（`edit`/`remove`/`duplicate`/`group`/`ungroup`/`renameGroup`/`replace`）、`editorFindAssets`、`editorAddAssets`、`editorSetTemplate`（一键布景）、`editorImportModel`（导入工作区 GLB ≤ 50 MB）、`editorWorld`（氛围/时间/天气层/风力/光照/大气/尺寸）、`editorPlayback`、`editorCameras`（机位与时间轴镜头段/画幅/`fixLineTiming`）、`editorPerformance`、`editorAutoCoverage`（一键分镜）、`editorPrevisScript`（剧本一键预演）、`editorExport`（导出 720p/1080p LIVE 合成或分机位预演视频到画布或文件）、`editorAgentChat`、`editorAgentStop`、`editorAgentAnswer`、`editorAgentSessions`。<br>**② Holodeck 私有草稿协议系（20 项，先草稿核验再采用）**：`worldBegin` → `worldRead`/`stageRead`/`worldTool`（资产查询、地形地貌、局部水体、批量散布、画笔墙路、时间天气等）/`buildRoomShell`/`worldImportAsset`（登记 Kiln 导出 GLB 并验双哈希）/`stageAct`/`stageShots`/`worldCameras`/`worldAnimate`/`worldEditAnimation`/`worldPerform`/`worldRehearse`/`worldPerformanceRemove`/`worldLifeConfigure` → `worldSubmit`（一步完成 `worldPropose`→`worldObserve`→`worldCheck` 并返回真实视口截图与穿插/悬空/路径诊断）→ `worldApply`。 |
 
@@ -86,9 +86,14 @@ description: 通过 WauleFlow MCP 操作工作区、多画布、全部 9 类画�
 ## 5. 云端模型、直接媒体生成与本机媒体处理（8 个无画布工具）
 
 - **云端模型目录与直接生成（5 个，统一走 WauleFlow 云端网关）**：
-  - `listModels`（`{ kind?: "all"|"text"|"media"|"image"|"video"|"audio", fresh? }`，无需工作区）：查询可用语言/文本模型与图片/视频/音频媒体模型、规格与价格摘要。
-  - `getMediaPrice`（`{ mediaType, providerId, modelId, ..., videoDurations?, fresh? }`）：按参数向云端网关查询预估费用（纯文本无参考素材时无需工作区）。
+  - `listModels`（`{ kind?: "all"|"text"|"media"|"image"|"video"|"audio", fresh? }`，无需工作区）：查询可用语言/文本模型与图片/视频/音频媒体模型、规格（含音频 `scenarios`/`supportsVoiceDesign`/`scenarioLimits` 与音色列表 `voices`，含 `title`/`voice`/`gender`/`age`/`language`/`style`）与价格摘要。
+  - `getMediaPrice`（`{ mediaType, providerId, modelId, ..., videoDurations?, fresh? }`）：按参数向云端网关查询预估费用（纯文本无参考素材时无需工作区；`seed-audio-1.5` 按无参考视频 / 含参考视频两档结合字数预估）。
   - `generateMedia`（需工作区，默认输出至 `assets/generated`，可用 `outputDirectory` 指定）：无需打开画布直接生图/生视频/生音频。默认同步等待返回文件列表；传入 `async: true` 或自定义 `taskId`（UUID）则启动持久化异步任务并立即返回 `taskId`。
+    - **`seed-audio-1.5` 音色设计与多模态配音约定**：
+      - 先用 `listModels({ kind: "audio" })` 获取模型与 143 个官方音色（按 `gender`/`age`/`language`/`style` 检索 `voice` ID）。
+      - **文本朗读（`other: { scenario: "text-reading" }`）**：必填 `voice`，`prompt` ≤ 300 字，**不可传** `images`/`audios`/`videos`。
+      - **多模态配音与音色设计（`other: { scenario: "omni-dubbing" }`）**：`prompt` ≤ 10,000 字，`voice` 可选；支持多模态参考 `videos`（≤1，触发含参考视频计费档）、`audios`（≤6，可用于声线/音色参考）、`images`（≤1，与 `audios`/`videos` **互斥**）。做**音色设计**时可在 `prompt` 中清晰描述音色特征（性别、年龄、口音、情绪、质感）与朗读台词/表演指令（可叠加最多 6 条参考音频，也可留空 `voice` 由模型自动塑造，或叠加预设 `voice`；可选附带 `other.voiceDesign` 元数据）。
+      - **计费与异步**：按实际输出音频时长向上取整整秒多退少补，失败/超时/取消全额自动退款；生成通常耗时 30–120 秒，长任务优先传 `async: true` 并用 `mediaTask` 轮询或取消。
   - `mediaTask`（需工作区，`{ action: "status"|"cancel", taskIds, resume? }`）：查询、恢复或取消 `generateMedia(async: true)` 及画布生成节点启动的持久化任务。
   - `transcribeAudio`（需工作区，`{ path, mimeType?, model?, language?, prompt?, responseFormat? }`）：云端语音转写，支持 `json`/`text`/`srt`/`vtt`/`verbose_json`。
 - **本机 AI 媒体工具箱与 FFmpeg（3 个，需工作区、无需画布）**：

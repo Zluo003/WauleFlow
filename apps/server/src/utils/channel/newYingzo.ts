@@ -143,16 +143,21 @@ function parseOptionalNumber(value: unknown): number | null {
 
 function parseMediaBillingMeta(rawMeta: unknown, fallbackModality = "") {
   const meta = asRecord(rawMeta);
-  const rawStage = asString(meta.billing_stage ?? meta.billingStage);
+  const rawStage = asString(meta.billing_stage ?? meta.billingStage).trim().toLowerCase();
   const billingStage: TaskBillingStage | undefined = rawStage === "precharged" || rawStage === "settled" || rawStage === "refunded"
     ? rawStage
     : undefined;
-  const taskStatus = asString(meta.task_status ?? meta.taskStatus).toLowerCase();
+  const taskStatus = asString(meta.task_status ?? meta.taskStatus).trim().toLowerCase();
   const modality = asString(meta.modality, fallbackModality) || undefined;
   const prechargedAmount = parseOptionalNumber(meta.precharged_cost ?? meta.prechargedCost ?? meta.estimated_cost ?? meta.estimatedCost);
   const settledAmount = parseOptionalNumber(meta.settled_cost ?? meta.settledCost);
   const refundedAmount = parseOptionalNumber(meta.refunded_cost ?? meta.refundedCost);
   const supplementAmount = parseOptionalNumber(meta.supplement_cost ?? meta.supplementCost);
+  const billingSeconds = parseOptionalNumber(
+    meta.billing_seconds ?? meta.billingSeconds
+    ?? meta.output_audio_duration ?? meta.outputAudioDuration
+    ?? meta.duration_seconds ?? meta.durationSeconds,
+  );
   const pricingRule = asString(meta.pricing_rule ?? meta.pricingRule) || undefined;
   const errorReason = asString(meta.error_message ?? meta.errorMessage);
   const completedAt = toOptionalTimestampMs(meta.completed_at ?? meta.completedAt) ?? null;
@@ -163,7 +168,7 @@ function parseMediaBillingMeta(rawMeta: unknown, fallbackModality = "") {
   } else if (billingStage === "settled") {
     status = "settled";
   } else if (billingStage === "refunded") {
-    status = taskStatus === "cancelled" ? "cancelled_refunded" : "failed_refunded";
+    status = taskStatus === "cancelled" || taskStatus === "canceled" ? "cancelled_refunded" : "failed_refunded";
   }
   return {
     billingStage,
@@ -174,6 +179,7 @@ function parseMediaBillingMeta(rawMeta: unknown, fallbackModality = "") {
     settledAmount,
     refundedAmount,
     supplementAmount,
+    billingSeconds,
     pricingRule,
     errorReason,
     completedAt,
@@ -184,11 +190,19 @@ function normalizeTeamUsageItem(raw: unknown): RawRecord {
   const item = asRecord(camelCaseKeys(raw));
   const memberId = asNumber(item.memberId ?? item.teamMemberId, 0);
   const parsed = parseMediaBillingMeta(item.billingMetadata, asString(item.mediaModality));
+  const rawAmount = asNumber(item.amount ?? item.actualCost ?? item.totalCost, 0);
   const amount = parsed.billingStage === "refunded"
     ? 0
     : parsed.billingStage === "precharged"
-      ? (parsed.prechargedAmount ?? asNumber(item.amount ?? item.actualCost ?? item.totalCost, 0))
-      : asNumber(item.amount ?? item.actualCost ?? item.totalCost, 0);
+      ? (parsed.prechargedAmount ?? rawAmount)
+      : parsed.billingStage === "settled"
+        ? (parsed.settledAmount ?? rawAmount)
+        : rawAmount;
+  const duration = typeof item.durationMs === "number"
+    ? Math.round(item.durationMs / 1000)
+    : parsed.billingSeconds !== null
+      ? Math.ceil(parsed.billingSeconds)
+      : undefined;
   return {
     ...item,
     ...(memberId > 0 ? { memberId } : {}),
@@ -209,7 +223,7 @@ function normalizeTeamUsageItem(raw: unknown): RawRecord {
     ...(parsed.supplementAmount !== null ? { supplementAmount: parsed.supplementAmount } : {}),
     ...(parsed.pricingRule ? { pricingRule: parsed.pricingRule } : {}),
     ...(parsed.errorReason ? { errorReason: parsed.errorReason } : {}),
-    ...(typeof item.durationMs === "number" ? { duration: Math.round(item.durationMs / 1000) } : {}),
+    ...(duration !== undefined ? { duration } : {}),
     createdAt: toOptionalTimestampMs(item.createdAt) ?? Date.now(),
   };
 }
@@ -750,7 +764,11 @@ export class NewYingzoChannel extends LegacyChannel {
         ...(parsed.refundedAmount !== null ? { refundedAmount: parsed.refundedAmount } : {}),
         ...(parsed.supplementAmount !== null ? { supplementAmount: parsed.supplementAmount } : {}),
         ...(parsed.pricingRule ? { pricingRule: parsed.pricingRule } : {}),
-        duration: typeof row.duration_ms === "number" ? Math.round(row.duration_ms / 1000) : null,
+        duration: typeof row.duration_ms === "number"
+          ? Math.round(row.duration_ms / 1000)
+          : parsed.billingSeconds !== null
+            ? Math.ceil(parsed.billingSeconds)
+            : null,
         status: parsed.status,
         result: "",
         resultUrl: "",
@@ -970,15 +988,23 @@ export class NewYingzoChannel extends LegacyChannel {
           abilities: [
             ...(m.supportsReferenceOrder ? ["referenceOrder"] : []),
             ...(m.supportsRetake ? ["retake"] : []),
+            ...(type === "audio" && m.scenarios?.length ? m.scenarios : []),
+            ...(type === "audio" && m.supportsVoiceDesign ? ["voiceDesign"] : []),
           ],
-          qualities: type === "video" ? videoResolutions : (m.imageSizes ?? []),
+          qualities: type === "video" ? videoResolutions : type === "image" ? (m.imageSizes ?? []) : [],
           available: true,
           description: m.description || m.label,
           currency: "cny",
           priceUnit: "元",
           billing: {
             type: 4,
-            ruleDescription: m.pricingSummary || (type === "video" ? "按分辨率秒数人民币计费" : "按分辨率张数人民币计费"),
+            ruleDescription: m.pricingSummary || (
+              type === "video"
+                ? "按分辨率秒数人民币计费"
+                : type === "audio"
+                  ? "按实际输出音频秒数人民币计费"
+                  : "按分辨率张数人民币计费"
+            ),
           },
         });
       }

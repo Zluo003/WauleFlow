@@ -1,4 +1,4 @@
-import type { MediaModel } from "@wauleflow/tools-scaffold/runtime";
+import type { AudioScenario, AudioScenarioLimit, MediaModel, MediaModelVoice } from "@wauleflow/tools-scaffold/runtime";
 import { fetchCloudJson, getStoredSession, onAuthSessionChanged } from "@/utils/auth";
 import { thinkingLevels, type ReasoningEfforts, type ThinkingLevel } from "@/lib/modelReasoning";
 import { reasoningEffortsSchema } from "@/utils/ai/provider";
@@ -172,6 +172,82 @@ function normalizeDurationResolutionMap(raw: unknown): MediaModel["durationResol
   return rows.length ? rows : undefined;
 }
 
+const audioScenarioSet = new Set<AudioScenario>(["text-reading", "omni-dubbing"]);
+
+function cleanVoiceMeta(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "—" || trimmed === "-" || trimmed === "--") return undefined;
+  return trimmed;
+}
+
+function asOptionalNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+function normalizeAudioVoices(raw: unknown): MediaModelVoice[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const voices: MediaModelVoice[] = [];
+  for (const entry of raw) {
+    const row = asRecord(entry);
+    const title = asString(row.title ?? row.name).trim();
+    const voice = asString(row.voice ?? row.voice_id ?? row.voiceId ?? row.id).trim();
+    if (!title || !voice) continue;
+    const gender = cleanVoiceMeta(row.gender);
+    const age = cleanVoiceMeta(row.age);
+    const language = cleanVoiceMeta(row.language);
+    const style = cleanVoiceMeta(row.style);
+    voices.push({
+      title,
+      voice,
+      ...(gender ? { gender } : {}),
+      ...(age ? { age } : {}),
+      ...(language ? { language } : {}),
+      ...(style ? { style } : {}),
+    });
+  }
+  return voices.length ? voices : undefined;
+}
+
+function normalizeAudioScenarios(raw: unknown, fallbackMode?: unknown): AudioScenario[] | undefined {
+  const source = Array.isArray(raw) ? raw : Array.isArray(fallbackMode) ? fallbackMode : [];
+  const scenarios: AudioScenario[] = [];
+  for (const entry of source) {
+    if (typeof entry !== "string") continue;
+    const normalized = entry.trim() as AudioScenario;
+    if (audioScenarioSet.has(normalized) && !scenarios.includes(normalized)) {
+      scenarios.push(normalized);
+    }
+  }
+  return scenarios.length ? scenarios : undefined;
+}
+
+function normalizeAudioScenarioLimits(raw: unknown): Partial<Record<AudioScenario, AudioScenarioLimit>> | undefined {
+  const source = asRecord(raw);
+  const limits: Partial<Record<AudioScenario, AudioScenarioLimit>> = {};
+  for (const scenario of audioScenarioSet) {
+    const entry = asRecord(source[scenario]);
+    const maxPromptLength = asOptionalNonNegativeInt(entry.max_prompt_length ?? entry.maxPromptLength);
+    if (!maxPromptLength) continue;
+    const rawVoiceRequired = entry.voice_required ?? entry.voiceRequired;
+    const voiceRequired = typeof rawVoiceRequired === "boolean" ? rawVoiceRequired : undefined;
+    const maxImages = asOptionalNonNegativeInt(entry.max_images ?? entry.maxImages);
+    const maxAudios = asOptionalNonNegativeInt(entry.max_audios ?? entry.maxAudios);
+    const maxVideos = asOptionalNonNegativeInt(entry.max_videos ?? entry.maxVideos);
+    const rawExclusive = entry.image_exclusive_with_audio_video ?? entry.imageExclusiveWithAudioVideo;
+    const imageExclusiveWithAudioVideo = typeof rawExclusive === "boolean" ? rawExclusive : undefined;
+    limits[scenario] = {
+      maxPromptLength,
+      ...(voiceRequired !== undefined ? { voiceRequired } : {}),
+      ...(maxImages !== undefined ? { maxImages } : {}),
+      ...(maxAudios !== undefined ? { maxAudios } : {}),
+      ...(maxVideos !== undefined ? { maxVideos } : {}),
+      ...(imageExclusiveWithAudioVideo !== undefined ? { imageExclusiveWithAudioVideo } : {}),
+    };
+  }
+  return Object.keys(limits).length ? limits : undefined;
+}
+
 function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): CloudMediaModel | null {
   const item = asRecord(raw);
   const id = asString(item.id ?? item.model_id ?? item.modelId).trim();
@@ -185,7 +261,14 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
   );
   const mode = (item.mode ?? capabilities.mode) as MediaModel["mode"];
   const audio = (item.audio ?? capabilities.audio) as MediaModel["audio"];
-  const voices = (item.voices ?? capabilities.voices) as MediaModel["voices"];
+  const voices = type === "audio" ? normalizeAudioVoices(item.voices ?? capabilities.voices) : undefined;
+  const scenarios = type === "audio" ? normalizeAudioScenarios(item.scenarios ?? capabilities.scenarios, mode) : undefined;
+  const scenarioLimits = type === "audio"
+    ? normalizeAudioScenarioLimits(item.scenario_limits ?? item.scenarioLimits ?? capabilities.scenario_limits ?? capabilities.scenarioLimits)
+    : undefined;
+  const rawSupportsVoiceDesign = item.supports_voice_design ?? item.supportsVoiceDesign
+    ?? capabilities.supports_voice_design ?? capabilities.supportsVoiceDesign;
+  const supportsVoiceDesign = type === "audio" && typeof rawSupportsVoiceDesign === "boolean" ? rawSupportsVoiceDesign : undefined;
   const rawRules = Array.isArray(item.rules) ? item.rules : Array.isArray(capabilities.rules) ? capabilities.rules : undefined;
   const rules = rawRules?.length ? rawRules as MediaModel["rules"] : undefined;
   const supportsReferenceOrder = Boolean(
@@ -209,7 +292,12 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     ...(durationResolutionMap ? { durationResolutionMap } : {}),
     ...(audio !== undefined ? { audio } : {}),
     ...(type === "image" ? { ...(imageSizes ? { imageSizes } : {}), ...(imageRatios ? { imageRatios } : {}) } : {}),
-    ...(type === "audio" && voices ? { voices } : {}),
+    ...(type === "audio" ? {
+      ...(voices ? { voices } : {}),
+      ...(scenarios ? { scenarios } : {}),
+      ...(supportsVoiceDesign !== undefined ? { supportsVoiceDesign } : {}),
+      ...(scenarioLimits ? { scenarioLimits } : {}),
+    } : {}),
     supportsReferenceOrder,
     supportsRetake,
     ...(typeof item.description === "string" ? { description: item.description } : {}),

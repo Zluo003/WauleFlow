@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { join, relative } from "node:path";
 import { mkdir, readFile, realpath, stat, unlink } from "@wauleflow/file";
 import type { ProviderPrice, ProviderTaskData } from "@wauleflow/providers";
-import type { GeneratedMedia, MediaGenerationRequest, MediaModel, MediaReference } from "@wauleflow/tools-scaffold/runtime";
+import type { AudioScenario, GeneratedMedia, MediaGenerationRequest, MediaModel, MediaReference } from "@wauleflow/tools-scaffold/runtime";
 import { fetchCloudJson } from "@/utils/auth";
 import { getAppCatalog } from "@/utils/ai/catalog";
 import { getNewYingzoChannel } from "@/utils/channel";
@@ -31,6 +31,7 @@ type MediaGenerationTask = {
   resume: boolean;
   checkpoint: MediaGenerationCheckpoint;
   save: (patch: Partial<MediaGenerationCheckpoint>) => Promise<void>;
+  onProgress?: (progress: number) => void;
 };
 
 const notSubmittedFailures = new WeakSet<object>();
@@ -45,6 +46,15 @@ const mediaExtensions: Record<string, string> = {
   "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/ogg": "ogv",
   "audio/mpeg": "mp3", "audio/wav": "wav", "audio/ogg": "ogg", "audio/webm": "webm",
   "audio/flac": "flac", "audio/aac": "aac", "audio/mp4": "m4a", "audio/opus": "opus", "audio/pcm": "pcm",
+};
+
+const mediaMimeAliases: Record<string, string> = {
+  "image/jpg": "image/jpeg",
+  "audio/mp3": "audio/mpeg",
+  "audio/x-wav": "audio/wav",
+  "audio/wave": "audio/wav",
+  "audio/x-flac": "audio/flac",
+  "audio/x-m4a": "audio/mp4",
 };
 
 const defaultMimeByType: Record<"image" | "video" | "audio", string> = {
@@ -108,6 +118,15 @@ type CloudMediaImageItem = {
   sha256?: string;
 };
 
+type CloudMediaAudioItem = {
+  url?: string;
+  download_url?: string;
+  mime_type?: string;
+  object_key?: string;
+  sha256?: string;
+  duration?: number;
+};
+
 type CloudMediaTaskResponse = {
   id?: string;
   task_id?: string;
@@ -117,8 +136,11 @@ type CloudMediaTaskResponse = {
   status: string;
   progress?: number;
   video_url?: string;
+  audio_url?: string;
   outputs?: CloudMediaTaskOutput[];
   images?: CloudMediaImageItem[];
+  audios?: CloudMediaAudioItem[];
+  result?: { audios?: CloudMediaAudioItem[] };
   data?: CloudMediaImageItem[];
   urls?: string[];
   usage?: Record<string, unknown>;
@@ -144,14 +166,106 @@ function resolveVideoTaskType(rawOther: Record<string, unknown> | undefined): st
   return undefined;
 }
 
+const seedAudioModelId = "seed-audio-1.5";
+
+function isSeedAudioModel(modelId: string): boolean {
+  return modelId.trim().toLowerCase() === seedAudioModelId;
+}
+
+function countPromptChars(prompt: string | undefined): number {
+  return [...(prompt ?? "").trim()].length;
+}
+
+function resolveAudioVoice(request: MediaGenerationRequest, rawOther?: Record<string, unknown>): string | undefined {
+  for (const candidate of [request.voice, rawOther?.voice_id, rawOther?.voiceId, rawOther?.voice]) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
+}
+
+function resolveSeedAudioScenario(
+  request: MediaGenerationRequest,
+  rawOther: Record<string, unknown> | undefined,
+  strict: boolean,
+): AudioScenario {
+  const raw = rawOther?.scenario;
+  if (raw !== undefined && raw !== null && raw !== "") {
+    if (typeof raw === "string") {
+      const normalized = raw.trim();
+      if (normalized === "text-reading" || normalized === "omni-dubbing") return normalized;
+    }
+    if (strict) {
+      invalid("Seed Audio 1.5 的场景参数 scenario 仅支持 text-reading（文本朗读）或 omni-dubbing（多模态配音）");
+    }
+  }
+  const hasReferences = Boolean(request.images?.length || request.audios?.length || request.videos?.length);
+  const hasVoiceDesign = Boolean(rawOther?.voiceDesign ?? rawOther?.voice_design);
+  const voiceId = resolveAudioVoice(request, rawOther);
+  const promptChars = countPromptChars(request.prompt);
+  if (hasReferences || hasVoiceDesign || !voiceId || promptChars > 300) {
+    return "omni-dubbing";
+  }
+  return "text-reading";
+}
+
+function validateSeedAudioRequest(request: MediaGenerationRequest): void {
+  const rawOther = getOtherRecord(request);
+  const scenario = resolveSeedAudioScenario(request, rawOther, true);
+  const promptChars = countPromptChars(request.prompt);
+  const voiceId = resolveAudioVoice(request, rawOther);
+  const imageCount = request.images?.length ?? 0;
+  const audioCount = request.audios?.length ?? 0;
+  const videoCount = request.videos?.length ?? 0;
+
+  if (scenario === "text-reading") {
+    if (!voiceId) {
+      invalid("文本朗读（text-reading）场景必须选择音色（voice）");
+    }
+    if (promptChars > 300) {
+      invalid(`文本朗读（text-reading）提示词不能超过 300 字（当前 ${promptChars} 字），如需长文本请切换为多模态配音（omni-dubbing）`);
+    }
+    if (imageCount > 0 || audioCount > 0 || videoCount > 0) {
+      invalid("文本朗读（text-reading）场景不支持参考图片、音频或视频，请移除参考素材或切换为多模态配音（omni-dubbing）");
+    }
+    return;
+  }
+
+  if (promptChars > 10000) {
+    invalid(`多模态配音（omni-dubbing）提示词不能超过 10,000 字（当前 ${promptChars} 字）`);
+  }
+  if (imageCount > 1) {
+    invalid("多模态配音（omni-dubbing）最多支持 1 张参考图片");
+  }
+  if (audioCount > 6) {
+    invalid("多模态配音（omni-dubbing）最多支持 6 条参考音频");
+  }
+  if (videoCount > 1) {
+    invalid("多模态配音（omni-dubbing）最多支持 1 条参考视频");
+  }
+  if (imageCount > 0 && (audioCount > 0 || videoCount > 0)) {
+    invalid("多模态配音（omni-dubbing）中参考图片与参考音频、参考视频互斥，不能同时传入");
+  }
+}
+
+export function validateMediaGenerationRequest(
+  mediaType: "image" | "video" | "audio",
+  request: MediaGenerationRequest,
+): void {
+  if (mediaType === "audio" && isSeedAudioModel(request.modelId)) {
+    validateSeedAudioRequest(request);
+  }
+}
+
 function buildInputMeta(request: MediaGenerationRequest, videoDurations?: number[]) {
   const durations = videoDurations?.filter(item => Number.isFinite(item) && item > 0);
+  const promptLength = countPromptChars(request.prompt);
   return {
     image_count: request.images?.length ?? 0,
     video_count: request.videos?.length ?? 0,
     audio_count: request.audios?.length ?? 0,
     has_first_frame: Boolean(request.firstFrame),
     has_last_frame: Boolean(request.lastFrame),
+    ...(promptLength > 0 ? { prompt_length: promptLength } : {}),
     ...(durations?.length ? { video_durations: durations } : {}),
   };
 }
@@ -225,6 +339,23 @@ function buildParamsPayload(mediaType: "image" | "video" | "audio", request: Med
       ...(request.mode !== undefined ? { mode: request.mode } : {}),
     };
   }
+  if (isSeedAudioModel(request.modelId)) {
+    const scenario = resolveSeedAudioScenario(request, other, false);
+    const voiceId = resolveAudioVoice(request, other);
+    delete other.scenario;
+    delete other.voice;
+    delete other.voice_id;
+    delete other.voiceId;
+    delete other.voiceDesign;
+    delete other.voice_design;
+    delete other.audioMode;
+    delete other.audio_mode;
+    return {
+      ...other,
+      scenario,
+      ...(voiceId ? { voice: voiceId, voice_id: voiceId } : {}),
+    };
+  }
   return {
     ...other,
     ...(request.voice ? { voice: request.voice } : {}),
@@ -247,7 +378,7 @@ export async function getMediaPrice(
 ): Promise<ProviderPrice | null> {
   signal?.throwIfAborted();
   const taskType = mediaType === "video" ? resolveVideoTaskType(getOtherRecord(request)) : undefined;
-  const resolvedVideoDurations = mediaType === "video"
+  const resolvedVideoDurations = (mediaType === "video" || mediaType === "audio") && request.videos?.length
     ? (videoDurations?.length ? videoDurations : await probeVideoDurations(directory, request.videos, signal))
     : undefined;
   try {
@@ -341,7 +472,7 @@ function extractCloudTaskError(task: CloudMediaTaskResponse): string {
 }
 
 function normalizeCloudOutputs(
-  task: Pick<CloudMediaTaskResponse, "outputs" | "video_url" | "images" | "data" | "urls">,
+  task: Pick<CloudMediaTaskResponse, "outputs" | "video_url" | "audio_url" | "images" | "audios" | "result" | "data" | "urls">,
   mediaType: "image" | "video" | "audio",
 ): NonNullable<MediaGenerationCheckpoint["assets"]> {
   const outputs = Array.isArray(task.outputs) ? task.outputs : [];
@@ -402,6 +533,37 @@ function normalizeCloudOutputs(
       mimeType: "video/mp4",
     }];
   }
+  if (mediaType === "audio") {
+    const audioItems = Array.isArray(task.audios) && task.audios.length
+      ? task.audios
+      : Array.isArray(task.result?.audios) && task.result.audios.length
+        ? task.result.audios
+        : [];
+    if (audioItems.length) {
+      return audioItems.map(item => {
+        const url = item.download_url || item.url;
+        if (!url || !/^https?:\/\//i.test(url)) {
+          invalid("云端返回的音频下载地址无效", 502);
+        }
+        return {
+          type: "url" as const,
+          mediaType: "audio",
+          url,
+          mimeType: item.mime_type || "audio/mpeg",
+          ...(item.object_key ? { objectKey: item.object_key } : {}),
+          ...(item.sha256 ? { sha256: item.sha256 } : {}),
+        };
+      });
+    }
+    if (typeof task.audio_url === "string" && /^https?:\/\//i.test(task.audio_url)) {
+      return [{
+        type: "url" as const,
+        mediaType: "audio",
+        url: task.audio_url,
+        mimeType: "audio/mpeg",
+      }];
+    }
+  }
   invalid("云端任务完成但未返回任何生成结果", 502);
 }
 
@@ -433,6 +595,7 @@ async function pollCloudTaskUntilDone(
   remoteTaskId: string,
   mediaType: "image" | "video" | "audio",
   signal?: AbortSignal,
+  onProgress?: (progress: number) => void,
 ): Promise<NonNullable<MediaGenerationCheckpoint["assets"]>> {
   let delayMs = 1500;
   let invalidStatusCount = 0;
@@ -452,7 +615,11 @@ async function pollCloudTaskUntilDone(
       continue;
     }
     invalidStatusCount = 0;
+    if (typeof detail.progress === "number" && Number.isFinite(detail.progress)) {
+      onProgress?.(Math.max(0, Math.min(100, Math.round(detail.progress))));
+    }
     if (status === "succeeded" || status === "completed") {
+      onProgress?.(100);
       getNewYingzoChannel().invalidateSessionCache();
       return normalizeCloudOutputs(detail, mediaType);
     }
@@ -476,7 +643,8 @@ function resolveFileMimeAndExt(
 ): { mimeType: string; ext: string } {
   const candidates = [responseMime, declaredMime, defaultMimeByType[mediaType]];
   for (const raw of candidates) {
-    const clean = (raw ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    const base = (raw ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    const clean = mediaMimeAliases[base] ?? base;
     if (clean.startsWith(`${mediaType}/`) && mediaExtensions[clean]) {
       return { mimeType: clean, ext: mediaExtensions[clean]! };
     }
@@ -562,8 +730,9 @@ async function executeMedia(
         remoteTaskId = recoveredId;
         await task.save({ providerData: { remoteTaskId, clientTaskId } });
       }
-      assets = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal);
+      assets = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task.onProgress);
     } else {
+      validateMediaGenerationRequest(mediaType, request);
       // 校验视频引用顺序（完全不依赖第三方供应商白名单，直接透传）
       const referenceOrder = mediaType === "video" ? request.referenceOrder : undefined;
       if (referenceOrder) {
@@ -580,7 +749,7 @@ async function executeMedia(
       }
 
       // 轻量探测参考视频时长（与 /v1/media/quote 保持一致，异常或无 ffprobe 时优雅跳过不阻断）
-      const videoDurations = mediaType === "video" && request.videos?.length
+      const videoDurations = (mediaType === "video" || mediaType === "audio") && request.videos?.length
         ? await probeVideoDurations(directory, request.videos, signal)
         : undefined;
 
@@ -642,9 +811,13 @@ async function executeMedia(
       await task?.save({ providerData: { remoteTaskId, clientTaskId } });
       const initialStatus = (submittedTask.status || "").toLowerCase();
       if (initialStatus === "succeeded" || initialStatus === "completed") {
+        task?.onProgress?.(100);
         assets = normalizeCloudOutputs(submittedTask, mediaType);
       } else {
-        assets = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal);
+        if (typeof submittedTask.progress === "number" && Number.isFinite(submittedTask.progress)) {
+          task?.onProgress?.(Math.max(0, Math.min(100, Math.round(submittedTask.progress))));
+        }
+        assets = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task?.onProgress);
       }
     }
 
