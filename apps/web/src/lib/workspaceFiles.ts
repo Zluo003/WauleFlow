@@ -8,6 +8,75 @@ type WorkspaceEntry = { name: string; path: string; type: "file" | "directory" }
 export type TextSnapshot = { text: string; revision: string; encoding: "utf-8" | "utf-8-bom" | "utf-16le" | "utf-16be" };
 const client = axios.create({ baseURL: "/api/workspaces/files", headers: { "x-wauleflow-workspace": "1" } });
 registerApiLanguage(client);
+const busyRetryDelaysMs = [80, 160, 320, 640];
+
+function parseErrorPayload(raw: unknown): { message?: string; data?: { code?: string } } | undefined {
+  if (!raw) return undefined;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+    try {
+      const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      const parsed = JSON.parse(new TextDecoder().decode(bytes));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+    } catch { return undefined; }
+  }
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+    } catch { return undefined; }
+  }
+  return typeof raw === "object" && !Array.isArray(raw) ? raw as { message?: string; data?: { code?: string } } : undefined;
+}
+
+client.interceptors.response.use(undefined, error => {
+  if (axios.isAxiosError(error) && error.response) {
+    const payload = parseErrorPayload(error.response.data);
+    if (payload) {
+      // 将 ArrayBuffer / JSON 字符串响应体还原为对象，同时保留完整 AxiosError 与 code，避免调用方只看到 "Request failed with status code 4xx"。
+      if (typeof error.response.data !== "object" || error.response.data instanceof ArrayBuffer || ArrayBuffer.isView(error.response.data)) {
+        error.response.data = payload;
+      }
+      if (typeof payload.message === "string" && payload.message.trim()) {
+        error.message = payload.message;
+      }
+    }
+  }
+  return Promise.reject(error);
+});
+
+function isBusyLockError(error: unknown) {
+  if (!axios.isAxiosError(error) || error.response?.status !== 409) return false;
+  const payload = parseErrorPayload(error.response.data);
+  return payload?.data?.code === "EBUSY";
+}
+
+function waitRetryDelay(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+// ACT: 仅针对服务端明确返回 409 EBUSY（并发瞬态文件锁）执行有限退避重试；
+// EEXIST（exclusive 同名自动编号）、ESTALE（版本冲突）、ELASTCANVAS 及其他错误一律立即原样抛出。
+async function retryOnBusy<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await action();
+    } catch (error) {
+      if (!isBusyLockError(error) || attempt >= busyRetryDelaysMs.length) throw error;
+      await waitRetryDelay(busyRetryDelaysMs[attempt]!, signal);
+    }
+  }
+}
 const fileUrls = new Map<string, { directory: string; path: string; url: Promise<string>; users: number }>();
 // ACT: Linux 桌面的 WebKitGTK 按 Range 读取 blob 音视频会错位，并可能导致主进程崩溃，因此改用服务端签名的 HTTP 直连；图片等仍使用 blob。
 const linkedMedia = actualPlatform.isLocalDesktop && !actualPlatform.isWindows && !actualPlatform.isMac;
@@ -120,17 +189,17 @@ export default function useWorkspaceFiles(directory?: MaybeRefOrGetter<string | 
 
   async function writeTextSnapshot(path: string, text: string, snapshot: Pick<TextSnapshot, "revision" | "encoding">) {
     const directory = getDirectory();
-    const { data } = await client.put<{ data: { revision: string } }>("/write", text, {
+    const { data } = await retryOnBusy(() => client.put<{ data: { revision: string } }>("/write", text, {
       params: { directory, path, expectedRevision: snapshot.revision, encoding: snapshot.encoding },
       headers: { "Content-Type": "application/octet-stream" },
-    });
+    }));
     invalidateUrls(directory, path);
     return data.data.revision;
   }
 
   async function write(path: string, content: string | Blob | ArrayBuffer, exclusive = false, signal?: AbortSignal) {
     const directory = getDirectory();
-    await client.put("/write", content, { params: { directory, path, exclusive }, signal, headers: { "Content-Type": "application/octet-stream" } });
+    await retryOnBusy(() => client.put("/write", content, { params: { directory, path, exclusive }, signal, headers: { "Content-Type": "application/octet-stream" } }), signal);
     invalidateUrls(directory, path);
   }
 
@@ -140,14 +209,14 @@ export default function useWorkspaceFiles(directory?: MaybeRefOrGetter<string | 
 
   async function rename(path: string, target: string) {
     const directory = getDirectory();
-    await client.post("/rename", { directory, path, target });
+    await retryOnBusy(() => client.post("/rename", { directory, path, target }));
     invalidateUrls(directory, path);
     invalidateUrls(directory, target);
   }
 
   async function copy(path: string, target: string) {
     const directory = getDirectory();
-    await client.post("/copy", { directory, path, target });
+    await retryOnBusy(() => client.post("/copy", { directory, path, target }));
     invalidateUrls(directory, target);
   }
 
@@ -159,12 +228,12 @@ export default function useWorkspaceFiles(directory?: MaybeRefOrGetter<string | 
 
   async function remove(path: string, recursive = false) {
     const directory = getDirectory();
-    await client.delete("/remove", { data: { directory, path, recursive } });
+    await retryOnBusy(() => client.delete("/remove", { data: { directory, path, recursive } }));
     invalidateUrls(directory, path);
   }
 
   async function mkdir(path: string) {
-    await client.post("/mkdir", { directory: getDirectory(), path });
+    await retryOnBusy(() => client.post("/mkdir", { directory: getDirectory(), path }));
   }
 
   // ACT: 当前目录逐次读取；跨 await 或防抖的操作传入目录字符串，固定本次目标。

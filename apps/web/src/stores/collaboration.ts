@@ -4,7 +4,7 @@ import { t, translate } from "@wauleflow/i18n/vue";
 import http from "@/lib/http";
 import { accountSession, isLoggedIn, pendingInvitationsCount, refreshAccountSession } from "@/stores/accountSession";
 
-export type PeerTransportMode = "auto" | "lanOnly" | "wanOnly";
+export type PeerTransportMode = "auto";
 export type PeerReceivePolicy = "ask" | "autoAccept" | "teamOnly";
 
 export interface TrustedPeerDevice {
@@ -454,7 +454,7 @@ export async function refreshCollabConfig(signal?: AbortSignal) {
       collabConfig.value = {
         ...collabConfig.value,
         ...(typeof nextConfig.enabled === "boolean" ? { enabled: nextConfig.enabled } : {}),
-        ...(nextConfig.mode ? { mode: nextConfig.mode } : {}),
+        mode: "auto",
         ...(typeof nextConfig.peerPort === "number" ? { peerPort: nextConfig.peerPort } : {}),
         ...(nextConfig.receivePolicy ? { receivePolicy: nextConfig.receivePolicy } : {}),
         ...(Array.isArray(nextConfig.trustedDevices) ? { trustedDevices: nextConfig.trustedDevices } : {}),
@@ -466,20 +466,19 @@ export async function refreshCollabConfig(signal?: AbortSignal) {
 }
 
 export async function saveCollabConfig(patch: Partial<PeerCollabConfig>) {
-  const payload: PeerCollabConfig = { ...collabConfig.value, ...patch };
+  const payload: PeerCollabConfig = { ...collabConfig.value, ...patch, mode: "auto" };
   const result = await http<{ config?: Partial<PeerCollabConfig> } & Partial<PeerCollabConfig>>({
     method: "PUT",
     url: "/api/peers/saveConfig",
     data: {
       enabled: payload.enabled,
-      mode: payload.mode,
       peerPort: payload.peerPort,
       receivePolicy: payload.receivePolicy,
       trustedDevices: payload.trustedDevices,
     },
   });
   const saved = result?.config ?? result;
-  collabConfig.value = { ...payload, ...(saved ?? {}) };
+  collabConfig.value = { ...payload, ...(saved ?? {}), mode: "auto" };
   return collabConfig.value;
 }
 

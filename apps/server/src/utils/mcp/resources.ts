@@ -1,14 +1,40 @@
 import { loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 import type { McpOptions } from "@wauleflow/mcp";
+import skillGuide from "@wauleflow/mcp/skill" with { type: "text" };
 import { readFile } from "@wauleflow/file";
 import { file } from "@wauleflow/file/bun";
 import { resolve } from "node:path";
+import { isMemoryEnabled, readDocument } from "@/utils/personalization";
 import * as skillFile from "@/utils/skills/files";
+
+const guideUri = "wauleflow://guide/wauleflow";
+const memoryUri = "wauleflow://personalization/memory";
+const agentsUri = "wauleflow://personalization/agents";
 
 export const skillResources: NonNullable<McpOptions["resources"]> = {
   async list(signal) {
+    signal.throwIfAborted();
+    const resources = [
+      {
+        uri: guideUri,
+        name: "wauleflow/SKILL.md",
+        description: "WauleFlow MCP 完整使用指南与最佳实践（与设置中导出的 SKILL.md 同步）",
+        mimeType: "text/markdown",
+      },
+      {
+        uri: agentsUri,
+        name: "personalization/AGENTS.md",
+        description: "WauleFlow 全局个性化指令（AGENTS.md）",
+        mimeType: "text/markdown",
+      },
+      ...(isMemoryEnabled() ? [{
+        uri: memoryUri,
+        name: "personalization/memory.md",
+        description: "WauleFlow 跨工作区长期记忆（memory.md）",
+        mimeType: "text/markdown",
+      }] : []),
+    ];
     const { skills } = loadSkillsFromDir({ dir: skillFile.directory(), source: "user" });
-    const resources = [];
     for (const skill of skills) {
       signal.throwIfAborted();
       if (!skillFile.isEnabled(skill.name)) continue;
@@ -27,6 +53,18 @@ export const skillResources: NonNullable<McpOptions["resources"]> = {
   },
   async read(uri, signal) {
     signal.throwIfAborted();
+    if (uri === guideUri) {
+      return { contents: [{ uri, mimeType: "text/markdown", text: skillGuide }] };
+    }
+    if (uri === memoryUri) {
+      if (!isMemoryEnabled()) throw Object.assign(new Error("本地记忆已关闭"), { status: 404 });
+      const { content } = await readDocument("memory");
+      return { contents: [{ uri, mimeType: "text/markdown", text: content }] };
+    }
+    if (uri === agentsUri) {
+      const { content } = await readDocument("agents");
+      return { contents: [{ uri, mimeType: "text/markdown", text: content }] };
+    }
     const match = /^wauleflow:\/\/skills\/([^/]+)\/(.+)$/.exec(uri);
     if (!match) throw Object.assign(new Error("技能资源地址无效"), { status: 400 });
     const name = decodeURIComponent(match[1]!);

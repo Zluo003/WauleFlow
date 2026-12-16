@@ -25,3 +25,25 @@ export const sandboxRequestSchema = z.object({
 }).strict();
 
 export type SandboxRequest = z.infer<typeof sandboxRequestSchema>;
+
+function isBlankValue(value: unknown) {
+  return value === null || (typeof value === "string" && !value.trim());
+}
+
+export function prepareSandboxArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  if (args.timeoutMs === 0 || isBlankValue(args.timeoutMs)) delete args.timeoutMs;
+  for (const key of ["files", "imports", "exports"] as const) {
+    if (isBlankValue(args[key])) delete args[key];
+  }
+  if (Array.isArray(args.exports)) {
+    args.exports = args.exports.map(item => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const record = { ...(item as Record<string, unknown>) };
+      if (isBlankValue(record.overwrite)) delete record.overwrite;
+      return record;
+    });
+  }
+  return args;
+}

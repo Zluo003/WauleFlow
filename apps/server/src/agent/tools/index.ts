@@ -21,6 +21,7 @@ import { listNodeServerTools, loadNodeServerTool } from "@/utils/plugins/nodes";
 import { createPluginModelContext } from "@/utils/plugins/modelContext";
 import { createSkillContext } from "@/agent/skills";
 import { createAssetContext } from "@/agent/assets";
+import { sanitizeToolArguments, wrapToolArguments } from "./sanitizeToolArguments";
 import { readDocument } from "@/utils/documents";
 import { createMcpAgentTools } from "@/utils/mcp/servers";
 import { fetchCloudJson } from "@/utils/auth";
@@ -111,7 +112,7 @@ export function createAgentToolContext(cwd: string, config: Record<string, unkno
     cwd, config, files, resolvePath, writeFile: files.writeFile, canvas, question,
     requireDirectModelAccess: () => { throw Object.assign(new Error("当前版本仅支持通过云端统一网关调用模型"), { status: 403 }); },
     model: createPluginModelContext(),
-    skills: workspaceAvailable ? createSkillContext(cwd) : undefined, assets: workspaceAvailable ? createAssetContext(cwd) : undefined,
+    skills: workspaceAvailable ? createSkillContext(cwd) : undefined, assets: createAssetContext(cwd, workspaceAvailable),
     browser: createBrowserContext(cwd),
     // ACT: OHOS 使用禁用 WASM 的嵌入式 Node，无法启动当前沙盒子进程。
     sandbox: workspaceAvailable && getRuntimePlatform().os !== "ohos" ? createSandboxContext({ files, resolvePath }) : undefined,
@@ -196,7 +197,7 @@ export async function createAgentTools(cwd: string, canvas?: CanvasContext, ques
       const duplicate = `${tool.name} ("${owner}", "${label}")`;
       if (owner) throw new Error(t`工具名称重复：${duplicate}`);
       names.set(tool.name, label);
-      tools.push({ ...tool, promptGuidelines: [...(prompt ? [prompt] : []), ...(tool.promptGuidelines ?? [])] });
+      tools.push(wrapToolArguments({ ...tool, promptGuidelines: [...(prompt ? [prompt] : []), ...(tool.promptGuidelines ?? [])] }));
     }
   }
   // 第三方插件的原始异常（如 Invalid URL）不带来源，补上插件名称再抛出，便于用户定位后禁用或修复。
@@ -226,3 +227,5 @@ export async function createAgentTools(cwd: string, canvas?: CanvasContext, ques
   if (includeMcp) appendTools(await createMcpAgentTools(), "", "MCP");
   return tools;
 }
+
+export { sanitizeToolArguments, wrapToolArguments };

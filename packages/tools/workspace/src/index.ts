@@ -5,24 +5,57 @@ import { createSearchTools } from "./search";
 const configSchema = z.object({ readOnly: z.boolean().default(false) }).strict();
 const downloadImageSchema = z.object({ url: z.string().trim().min(1).max(8192).describe("公开 HTTP(S) 图片直链") }).strict();
 
+function isEmptyPlaceholder(value: unknown) {
+  return value === null || (typeof value === "string" && !value.trim());
+}
+
+function wrapPrepareArguments(tool: ToolDefinition, prepare: (input: unknown) => unknown): ToolDefinition {
+  const previous = tool.prepareArguments;
+  return {
+    ...tool,
+    prepareArguments: args => {
+      const prepared = previous ? previous(args) : args;
+      return prepare(prepared);
+    },
+  };
+}
+
+function prepareReadArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  // ACT: 严格 JSON Schema 模型常对可选分页参数填 0/null/""，直接进入 SDK read 会导致 limit=0 返回空正文。
+  if (args.offset === 0 || isEmptyPlaceholder(args.offset)) delete args.offset;
+  if (args.limit === 0 || isEmptyPlaceholder(args.limit)) delete args.limit;
+  return args;
+}
+
+function prepareLsArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  if (isEmptyPlaceholder(args.path)) delete args.path;
+  // ACT: 严格模型传入 limit=0 时 SDK ls 会误判为空目录。
+  if (args.limit === 0 || isEmptyPlaceholder(args.limit)) delete args.limit;
+  return args;
+}
+
 const plugin: ToolPlugin = {
   validateConfig: config => configSchema.parse(config),
   createTools({ cwd, config, files, resolvePath, sdk }) {
     const { readOnly } = configSchema.parse(config);
     const tools: ToolDefinition[] = [
-      sdk.defineTool(sdk.createReadToolDefinition(cwd, { operations: {
+      wrapPrepareArguments(sdk.defineTool(sdk.createReadToolDefinition(cwd, { operations: {
         readFile: path => files.readFile(path, true),
         access: path => files.access(path, true),
         detectImageMimeType: path => files.detectImageMimeType(path, true),
-      } })),
-      sdk.defineTool(sdk.createLsToolDefinition(cwd, { operations: {
+      } })), prepareReadArguments),
+      wrapPrepareArguments(sdk.defineTool(sdk.createLsToolDefinition(cwd, { operations: {
         exists: async path => {
           try { await files.access(path, true); return true; }
           catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
         },
         stat: path => files.stat(path, true),
         readdir: path => files.readdir(path, true),
-      } })),
+      } })), prepareLsArguments),
       ...createSearchTools({ cwd, files, resolvePath }),
     ];
     if (!readOnly) {

@@ -28,6 +28,57 @@ const processSchema = z.strictObject({
   }).default({ method: "run", args: [] }).describe("最后执行的方法，默认 run；也可 save、screenshots、concat 或查询编码器、格式、滤镜等"),
 });
 
+function isBlankValue(value: unknown) {
+  return value === null || (typeof value === "string" && !value.trim());
+}
+
+function prepareProbeArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  if (isBlankValue(args.options)) delete args.options;
+  return args;
+}
+
+function prepareStepUndefinedArgs(item: unknown): unknown {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+  const record = { ...(item as Record<string, unknown>) };
+  if (isBlankValue(record.undefinedArgs)) delete record.undefinedArgs;
+  return record;
+}
+
+function prepareProcessArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  if (isBlankValue(args.options)) {
+    delete args.options;
+  } else if (args.options && typeof args.options === "object" && !Array.isArray(args.options)) {
+    const options = { ...(args.options as Record<string, unknown>) };
+    // ACT: 严格 JSON Schema 模型常给 options 填 ""/0 占位；options.cwd="" 会导致 fluent 路径校验失败，timeout/niceness=0 亦无设置必要。
+    if (isBlankValue(options.source)) delete options.source;
+    if (isBlankValue(options.cwd)) delete options.cwd;
+    for (const key of ["niceness", "priority", "stdoutLines", "timeout"] as const) {
+      if (options[key] === 0 || isBlankValue(options[key])) delete options[key];
+    }
+    if (Object.keys(options).length) args.options = options;
+    else delete args.options;
+  }
+  if (isBlankValue(args.steps)) delete args.steps;
+  else if (Array.isArray(args.steps)) args.steps = args.steps.map(prepareStepUndefinedArgs);
+  if (isBlankValue(args.operation)) {
+    delete args.operation;
+  } else if (args.operation && typeof args.operation === "object" && !Array.isArray(args.operation)) {
+    const operation = { ...(args.operation as Record<string, unknown>) };
+    if (isBlankValue(operation.undefinedArgs)) delete operation.undefinedArgs;
+    if (operation.args === null) operation.args = [];
+    if (isBlankValue(operation.method) && (!Array.isArray(operation.args) || operation.args.length === 0)) {
+      delete args.operation;
+    } else {
+      args.operation = operation;
+    }
+  }
+  return args;
+}
+
 const plugin: ToolPlugin = {
   validateConfig: config => configSchema.parse(config),
   createTools(context) {
@@ -52,7 +103,7 @@ const plugin: ToolPlugin = {
       }, signal ?? new AbortController().signal);
       signal?.throwIfAborted();
       if (error) throw error;
-      return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details };
+      return { content: [{ type: "text" as const, text: JSON.stringify(details ?? null) }], details };
     }
 
     return [{
@@ -60,8 +111,9 @@ const plugin: ToolPlugin = {
       label: "查询媒体信息",
       description: "使用本机 FFprobe 读取工作区媒体的格式、时长、尺寸、帧率和音轨等信息，支持原生探测选项。",
       parameters: z.toJSONSchema(probeSchema, { io: "input", target: "draft-07" }),
+      prepareArguments: prepareProbeArguments,
       execute(_id, params, signal) {
-        const { path, options } = probeSchema.parse(params);
+        const { path, options } = probeSchema.parse(prepareProbeArguments(params));
         return execute({ steps: [{ method: "input", args: [path] }], operation: { method: "ffprobe", args: [{ options: options ?? [], json: true }] } }, signal);
       },
     }, {
@@ -75,9 +127,10 @@ const plugin: ToolPlugin = {
         "除非用户要求覆盖，否则使用新文件名；所有显式路径及参数、滤镜和媒体清单中引用的文件都应位于当前工作区。",
       ],
       parameters: z.toJSONSchema(processSchema, { io: "input", target: "draft-07" }),
+      prepareArguments: prepareProcessArguments,
       executionMode: "sequential",
       execute(_id, params, signal) {
-        return execute(processSchema.parse(params), signal);
+        return execute(processSchema.parse(prepareProcessArguments(params)), signal);
       },
     }];
   },

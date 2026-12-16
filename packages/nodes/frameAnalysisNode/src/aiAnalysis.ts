@@ -189,7 +189,7 @@ ${JSON.stringify(observations)}`;
   };
   await workspace.writeJson(annotated.manifest, { version: 1, source, previousManifest, ...annotated }, true);
   if (signal.aborted) {
-    await workspace.remove(annotated.manifest);
+    await workspace.remove(annotated.manifest).catch(() => {});
     signal.throwIfAborted();
   }
   onProgress(98, "更新镜头描述");

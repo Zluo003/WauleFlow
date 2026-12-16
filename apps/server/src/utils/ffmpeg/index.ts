@@ -1,11 +1,92 @@
 import { t, translateError, translateMessage } from "@/lib/i18n";
-import { dirname, join } from "node:path";
-import { build, createFfmpeg, downloadSources, executeFfmpegInWorker, getToolStatus, installFfmpeg, target } from "@wauleflow/ffmpeg";
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { access, constants, stat } from "@wauleflow/file";
+import { build, createFfmpeg, downloadSources, executeFfmpegInWorker, getToolStatus, installFfmpeg, readVersionInWorker, target } from "@wauleflow/ffmpeg";
 import type { BrowserFfmpegRequest, DownloadState, FfmpegMode, FfmpegRemoteEvent, SourceId } from "@wauleflow/ffmpeg";
 import conf from "@/utils/conf";
 import { getRuntimePlatform } from "@/lib/platform";
 
 const directory = join(dirname(conf.path), "ffmpeg", target);
+let cachedLoginShellPath: Promise<string> | undefined;
+
+function readEnvValue(key: string) {
+  if (process.platform !== "win32") return process.env[key];
+  const upper = key.toUpperCase();
+  const entry = Object.entries(process.env).find(([name]) => name.toUpperCase() === upper);
+  return entry?.[1];
+}
+
+function resolveLoginShellPath() {
+  if (process.platform === "win32") return Promise.resolve("");
+  // ACT: 桌面 GUI 应用启动时 PATH 通常仅含 /usr/bin:/bin，缓存一次登录 shell PATH 以发现 Homebrew 等用户安装的 FFmpeg。
+  cachedLoginShellPath ??= new Promise<string>(resolvePath => {
+    const shell = process.env.SHELL?.trim() || (process.platform === "darwin" ? "/bin/zsh" : "/bin/sh");
+    execFile(shell, ["-lc", 'printf "%s" "$PATH"'], {
+      encoding: "utf8",
+      timeout: 2000,
+      maxBuffer: 64 * 1024,
+      windowsHide: true,
+    }, (error, stdout) => {
+      if (error || !stdout) return resolvePath("");
+      const lines = stdout.trim().split(/\r?\n/);
+      resolvePath(lines.at(-1)?.trim() ?? "");
+    });
+  });
+  return cachedLoginShellPath;
+}
+
+async function findSystemExecutable(name: "ffmpeg" | "ffprobe") {
+  const executable = process.platform === "win32" ? `${name}.exe` : name;
+  const searchDirs: string[] = [];
+  const envPath = readEnvValue("PATH") ?? "";
+  if (envPath) searchDirs.push(...envPath.split(delimiter).filter(Boolean));
+  if (process.platform === "win32") {
+    const localAppData = readEnvValue("LOCALAPPDATA");
+    const programData = readEnvValue("ProgramData");
+    if (localAppData) searchDirs.push(join(localAppData, "Microsoft", "WinGet", "Links"));
+    if (programData) searchDirs.push(join(programData, "chocolatey", "bin"));
+    searchDirs.push(join(homedir(), "scoop", "shims"), "C:\\ffmpeg\\bin");
+  } else {
+    const loginPath = await resolveLoginShellPath();
+    if (loginPath) searchDirs.push(...loginPath.split(delimiter).filter(part => part.startsWith("/")));
+    searchDirs.push(
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      join(homedir(), ".local", "bin"),
+      "/opt/local/bin",
+      "/usr/bin",
+      "/bin",
+    );
+  }
+  const mode = process.platform === "win32" ? constants.F_OK : constants.X_OK;
+  for (const dir of new Set(searchDirs)) {
+    const candidate = join(dir, executable);
+    try {
+      if (!(await stat(candidate)).isFile()) continue;
+      await access(candidate, mode);
+      return candidate;
+    } catch {
+      // 尝试下一个候选目录。
+    }
+  }
+  return null;
+}
+
+async function resolveFallbackSystemTool<T extends { path: string | null; origin: "download" | "system" | null; version: string | null; error: string | null }>(
+  name: "ffmpeg" | "ffprobe",
+  current: T,
+) {
+  if (current.path) return current;
+  const found = await findSystemExecutable(name);
+  if (!found) return current;
+  try {
+    return { path: found, origin: "system" as const, version: await readVersionInWorker(found, name), error: null };
+  } catch (error) {
+    return { path: found, origin: "system" as const, version: null, error: translateError(error) };
+  }
+}
 let download: DownloadState = { phase: "idle", received: 0 };
 let downloadError: unknown;
 // ACT: 沿用 server 单进程模型，每次只下载一套程序；不持久化运行中的任务。
@@ -73,7 +154,13 @@ export async function getStatus() {
   const value = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
   const mode: FfmpegMode = value.mode === "download" || value.mode === "system" ? value.mode : "auto";
   const source = downloadSources.find(item => item.id === value.source)?.id ?? "npmmirror";
-  const tools = await getToolStatus(directory, mode, translateError);
+  const rawTools = await getToolStatus(directory, mode, translateError);
+  const tools = mode === "download"
+    ? rawTools
+    : {
+      ffmpeg: await resolveFallbackSystemTool("ffmpeg", rawTools.ffmpeg),
+      ffprobe: await resolveFallbackSystemTool("ffprobe", rawTools.ffprobe),
+    };
   return {
     platform: getRuntimePlatform().os,
     arch: process.arch,

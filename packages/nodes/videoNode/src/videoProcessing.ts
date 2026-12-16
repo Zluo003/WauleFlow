@@ -39,11 +39,15 @@ export async function processVideo(ffmpeg: BrowserFfmpegFactory, source: string,
   if (!Number.isFinite(duration) || duration <= 0) throw new Error("无法读取有效的视频时长");
   if (needsAudio && !media.streams.some(stream => stream.codec_type === "audio")) throw new Error("该视频没有音轨");
   if (options.action === "trim" && (!Number.isFinite(options.start) || !Number.isFinite(options.end)
-    || options.start! < 0 || options.end! <= options.start! || options.end! > duration)) {
+    || options.start! < 0 || options.end! <= options.start! || options.end! > duration + 0.05)) {
+    throw new Error("截取范围须满足 0 ≤ 开始时间 < 结束时间 ≤ 视频时长");
+  }
+  const trimEnd = options.action === "trim" ? Math.min(options.end!, duration) : undefined;
+  if (options.action === "trim" && trimEnd! <= options.start!) {
     throw new Error("截取范围须满足 0 ≤ 开始时间 < 结束时间 ≤ 视频时长");
   }
   if (options.stretchTo !== undefined && (options.action !== "trim" || !Number.isFinite(options.stretchTo) || options.stretchTo <= 0)) throw new Error("拉伸时长须为正数且只用于截取");
-  const speed = options.stretchTo ? (options.end! - options.start!) / options.stretchTo : 1;
+  const speed = options.stretchTo ? (trimEnd! - options.start!) / options.stretchTo : 1;
 
   const command = ffmpeg(source);
   if (options.action === "trim") command.seekInput(options.start!);
@@ -57,7 +61,7 @@ export async function processVideo(ffmpeg: BrowserFfmpegFactory, source: string,
       .videoFilters([...(speed === 1 ? [] : [`setpts=(PTS-STARTPTS)/${speed}`]), "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
       .outputOptions("-map", `0:${video.index}`, "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart");
     if (options.action === "separate") command.noAudio();
-    else command.duration((options.end! - options.start!) / speed).audioCodec("aac").audioBitrate(192).outputOptions("-map", "0:a:0?");
+    else command.duration((trimEnd! - options.start!) / speed).audioCodec("aac").audioBitrate(192).outputOptions("-map", "0:a:0?");
     if (speed !== 1 && media.streams.some(stream => stream.codec_type === "audio")) command.audioFilters(tempo(speed));
   }
   await runCommand(command, signal);

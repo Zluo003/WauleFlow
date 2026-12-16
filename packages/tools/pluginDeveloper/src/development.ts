@@ -7,7 +7,7 @@ import { z } from "zod";
 import nodeGuide from "@wauleflow/nodes-scaffold/readme.md" with { type: "text" };
 import toolGuide from "@wauleflow/tools-scaffold/readme.md" with { type: "text" };
 import instructions from "../readme.md" with { type: "text" };
-import { pluginDevelopmentSchema, pluginManifestSchema, type PluginManifest, type PluginUploadDraft, type PluginDevelopmentHost } from "./runtime";
+import { pluginDevelopmentSchema, pluginManifestSchema, preparePluginDevelopmentArguments, type PluginManifest, type PluginUploadDraft, type PluginDevelopmentHost } from "./runtime";
 import { ensureSdk } from "./sdk";
 import { ensureBundledSdk } from "./bundledSdk";
 
@@ -27,7 +27,7 @@ async function readBounded(path: string, limit: number) {
 
 export async function develop(directory: string, input: unknown, host: PluginDevelopmentHost, signal?: AbortSignal) {
   const { resolveWorkspacePath, lockWorkspaceFiles, installNode, installTool, parsePluginVersion } = host;
-  const request = pluginDevelopmentSchema.parse(input);
+  const request = pluginDevelopmentSchema.parse(preparePluginDevelopmentArguments(input));
   signal?.throwIfAborted();
   if (request.action === "guide") {
     return {
@@ -130,20 +130,35 @@ async function compileProject(projectFile: (path: string) => Promise<string>, ma
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }
 
+function readEnvValue(key: string) {
+  if (process.platform !== "win32") return process.env[key];
+  const upper = key.toUpperCase();
+  const entry = Object.entries(process.env).find(([name]) => name.toUpperCase() === upper);
+  return entry?.[1];
+}
+
 function runBuild(sdkDirectory: string, request: { root: string; outDir: string; manifest: PluginManifest }, signal?: AbortSignal) {
   return new Promise<void>((resolveBuild, reject) => {
     let inputError: Error | undefined;
     // ACT: 独立进程用于超时和取消，不作为操作系统安全沙箱；构建只加载开发套件的固定配置。
     const child = execFile(process.execPath, ["--no-install", "--no-macros", "--no-env-file", join(sdkDirectory, "pluginBuild.js")], {
       cwd: sdkDirectory, windowsHide: true, encoding: "utf8", signal, killSignal: "SIGKILL", timeout: 90000, maxBuffer: 1024 * 1024,
-      env: { NODE_ENV: "production", PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR },
+      env: {
+        NODE_ENV: "production",
+        PATH: readEnvValue("PATH"),
+        SystemRoot: readEnvValue("SystemRoot"),
+        TEMP: readEnvValue("TEMP"),
+        TMP: readEnvValue("TMP"),
+        TMPDIR: readEnvValue("TMPDIR"),
+      },
     }, (error, stdout, stderr) => {
       if (signal?.aborted) reject(signal.reason);
-      else if (error || inputError) {
+      else if (error?.killed && !inputError && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        reject(new Error("插件构建超时（90 秒），编译进程已终止", { cause: error }));
+      } else if (error || inputError) {
         const failure = new Error(`插件构建失败：${stderr.trim() || stdout.trim() || (error ?? inputError)!.message}`);
         reject(error?.code === 75 ? Object.assign(failure, { code: "SDK_DEPENDENCY_MISSING" }) : failure);
-      }
-      else resolveBuild();
+      } else resolveBuild();
     });
     child.stdin!.on("error", error => { inputError = error; child.kill("SIGKILL"); });
     child.stdin!.end(JSON.stringify(request));

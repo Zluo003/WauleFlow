@@ -162,6 +162,7 @@ const plugin: ToolPlugin = {
       description: "需要用户补充信息或作出选择时调用。单个选择题使用 options（界面自带自行填写/补充输入框），多个问题使用 fields。结果包含 answer，多问题还包含 values；用户跳过整组提问时返回 skipped: true。",
       promptSnippet: "一次询问一个或多个问题；用户可以回答或跳过，跳过不代表阶段确认通过。",
       parameters: z.toJSONSchema(questionSchema, { io: "input", target: "draft-07" }),
+      prepareArguments: normalizeQuestionParams,
       executionMode: "sequential",
       async execute(id, params, signal) {
         const result = await question.ask(id, questionSchema.parse(normalizeQuestionParams(params)), signal);

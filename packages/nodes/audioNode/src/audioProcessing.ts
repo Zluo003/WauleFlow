@@ -103,7 +103,7 @@ export async function processAudio(ffmpeg: BrowserFfmpegFactory, source: string,
   const duration = audioDuration(media);
   if (options.action === "audioClip" && (!Array.isArray(options.segments) || options.segments.length === 0
     || options.segments.some(segment => !segment || !Number.isFinite(segment.start) || !Number.isFinite(segment.end)
-      || segment.start < 0 || segment.end <= segment.start || segment.end > duration))) {
+      || segment.start < 0 || segment.end <= segment.start || segment.end > duration + 0.05 || Math.min(segment.end, duration) <= segment.start))) {
     throw new Error("每个片段须满足 0 ≤ 开始时间 < 结束时间 ≤ 音频时长");
   }
 
@@ -112,9 +112,10 @@ export async function processAudio(ffmpeg: BrowserFfmpegFactory, source: string,
   if (options.action === "audioSpeed") {
     command.audioFilters(tempoFilter(options.speed)).outputOptions("-map", "0:a:0");
   } else {
-    const filters = options.segments.map((segment, index) =>
+    const clampedSegments = options.segments.map(segment => ({ start: segment.start, end: Math.min(segment.end, duration) }));
+    const filters = clampedSegments.map((segment, index) =>
       `[0:a:0]atrim=start=${segment.start}:end=${segment.end},asetpts=PTS-STARTPTS[part${index}]`);
-    filters.push(`${options.segments.map((_segment, index) => `[part${index}]`).join("")}concat=n=${options.segments.length}:v=0:a=1[result]`);
+    filters.push(`${clampedSegments.map((_segment, index) => `[part${index}]`).join("")}concat=n=${clampedSegments.length}:v=0:a=1[result]`);
     command.complexFilter(filters).outputOptions("-map", "[result]");
   }
   await runCommand(command, signal);

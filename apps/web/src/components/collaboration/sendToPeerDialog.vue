@@ -14,7 +14,7 @@
       </div>
 
       <div class="peerToolbar">
-        <span class="modeBadge">当前通道模式：{{ modeText }}</span>
+        <span class="modeBadge">自动（LAN 优先）</span>
         <el-button size="small" text :icon="IconRefresh" :loading="loading" @click="loadPeers">刷新用户列表</el-button>
       </div>
 
@@ -114,7 +114,7 @@ import { ElMessage } from "element-plus";
 import { IconCheck, IconRefresh, IconSend } from "@tabler/icons-vue";
 import { t, translate } from "@wauleflow/i18n/vue";
 import http from "@/lib/http";
-import { collabConfig, collabContacts, refreshPeers, type CollabContact } from "@/stores/collaboration";
+import { collabContacts, refreshPeers, type CollabContact } from "@/stores/collaboration";
 import userAvatar from "./userAvatar.vue";
 
 export interface SendPeerPayloadItem {
@@ -136,12 +136,6 @@ const errorMessage = ref("");
 const note = ref("");
 const selectedUserIds = ref(new Set<number>());
 let pollTimer: ReturnType<typeof setInterval> | undefined;
-
-const modeText = computed(() => collabConfig.value.mode === "lanOnly"
-  ? translate("仅局域网（LAN）")
-  : collabConfig.value.mode === "wanOnly"
-    ? translate("仅跨网（WAN）")
-    : translate("自动（LAN 优先）"));
 
 const onlineUsers = computed(() => collabContacts.value.filter(user => user.online));
 const offlineUsers = computed(() => collabContacts.value.filter(user => !user.online));

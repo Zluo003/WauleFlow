@@ -403,7 +403,9 @@ async function createInpaint(input: InpaintDraftInput, signal: AbortSignal) {
     requestSignal.throwIfAborted();
     // ACT: 编辑素材放入子目录，避免混入只扫描节点目录顶层的生成历史。
     const directory = `assets/${nodeId}/inpaint`;
-    await workspace.mkdir(directory);
+    await workspace.mkdir(directory).catch((error: { response?: { data?: { data?: { code?: string } } } }) => {
+      if (error.response?.data?.data?.code !== "EEXIST") throw error;
+    });
     const paths = [original, guide, mask].map(path => `${directory}/${path.split("/").at(-1)}`);
     for (const [index, path] of [original, guide, mask].entries()) {
       requestSignal.throwIfAborted();
@@ -649,7 +651,9 @@ async function inpaintProgrammatic(options: {
     const mask = await uploadNodeFile(workspace, nodeId, await toFile(maskCanvas));
     requestSignal.throwIfAborted();
     const directory = `assets/${nodeId}/inpaint`;
-    await workspace.mkdir(directory);
+    await workspace.mkdir(directory).catch((error: { response?: { data?: { data?: { code?: string } } } }) => {
+      if (error.response?.data?.data?.code !== "EEXIST") throw error;
+    });
     const paths = [original, guide, mask].map(path => `${directory}/${path.split("/").at(-1)}`);
     for (const [index, path] of [original, guide, mask].entries()) {
       requestSignal.throwIfAborted();
@@ -688,10 +692,20 @@ async function inpaintProgrammatic(options: {
     const shouldGenerate = options.autoGenerate !== false;
     if (shouldGenerate) {
       const createdNode = findNode(result.nodeId);
+      const waitTool = async (toolName: string) => {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          for (const _entry of getNodeTools().list([result.nodeId], [toolName])) return;
+          requestSignal.throwIfAborted();
+          await new Promise<void>(resolve => setTimeout(resolve, 40));
+        }
+      };
+      await waitTool("node:getConfig");
       await getNodeTools().call({ nodeId: result.nodeId, name: "node:getConfig", args: {} }, requestSignal);
       if (!createdNode || findNode(result.nodeId) !== createdNode || !getEdges.value.some(edge => edge.id === result.edgeId && edge.source === node.id && edge.sourceHandle === "image" && edge.target === result.nodeId && edge.targetHandle === "in")) {
         throw new Error("重绘节点或原图连接已变化，请在新节点中检查后生成");
       }
+      await waitTool("node:generateImage");
       await getNodeTools().call({ nodeId: result.nodeId, name: "node:generateImage", args: {} }, requestSignal);
     }
     return { ...result, status: shouldGenerate ? "generating" : "created" };

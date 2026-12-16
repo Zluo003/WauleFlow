@@ -45,7 +45,10 @@ export function stopMcpRuntime() {
     const current = runtime;
     runtime = undefined;
     removeRuntime(current?.file);
-    await closeMcpServers();
+    await Promise.allSettled([
+      closeMcpServers(),
+      import("@/utils/mcp/tools").then(module => module.disposeAllMcpSessions()),
+    ]);
     if (!current?.server) return;
     await new Promise<void>(resolve => {
       current.server!.close(() => resolve());

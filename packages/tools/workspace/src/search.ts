@@ -41,8 +41,26 @@ function createGlobMatcher(pattern: string) {
   return RE2JS.compile(`${expression}$`);
 }
 
+function isBlankValue(value: unknown) {
+  return value === null || (typeof value === "string" && !value.trim());
+}
+
+function prepareSearchArguments(name: "grep" | "find", input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  if (isBlankValue(args.path)) delete args.path;
+  if (args.limit === 0 || isBlankValue(args.limit)) delete args.limit;
+  if (name === "grep") {
+    if (isBlankValue(args.glob)) delete args.glob;
+    if (isBlankValue(args.context)) delete args.context;
+    if (isBlankValue(args.ignoreCase)) delete args.ignoreCase;
+    if (isBlankValue(args.literal)) delete args.literal;
+  }
+  return args;
+}
+
 export function createSearchTools({ cwd, files, resolvePath }: Pick<ToolContext, "cwd" | "files" | "resolvePath">): ToolDefinition[] {
-  return ["grep", "find"].map(name => ({
+  return (["grep", "find"] as const).map(name => ({
     name,
     label: name === "grep" ? "搜索文件内容" : "查找文件",
     description: name === "grep"
@@ -51,9 +69,11 @@ export function createSearchTools({ cwd, files, resolvePath }: Pick<ToolContext,
     promptSnippet: name === "grep" ? "搜索工作区文本内容。" : "按 glob 查找工作区文件。",
     promptGuidelines: ["grep/find 仅搜索当前工作区，不读取全局技能目录；达到结果、遍历或容量限制会明确提示，必要时缩小 path 或 glob。"],
     parameters: z.toJSONSchema(name === "grep" ? grepSchema : findSchema, { io: "input", target: "draft-07" }),
+    prepareArguments: args => prepareSearchArguments(name, args),
     async execute(_id, params, signal) {
-      const grep = name === "grep" ? grepSchema.parse(params) : undefined;
-      const request = grep ?? findSchema.parse(params);
+      const prepared = prepareSearchArguments(name, params);
+      const grep = name === "grep" ? grepSchema.parse(prepared) : undefined;
+      const request = grep ?? findSchema.parse(prepared);
       const timeoutSignal = AbortSignal.timeout(30000);
       signal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
       signal?.throwIfAborted();

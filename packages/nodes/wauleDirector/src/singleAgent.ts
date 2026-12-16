@@ -26,8 +26,8 @@ type InstalledTool = { name: string; enabled: boolean; loadError?: string };
 const hostToolExcluded = new Set(["wauleDirector", "canvas", "browser", "pluginDeveloper"]);
 let hostToolCache: { at: number; names: Promise<string[]> } | undefined;
 /** 宿主已启用、能在临时对话里用的工具插件名（askUser、workspace、webSearch、skillOperator……），一分钟内复用。 */
-export function readHostToolNames(signal: AbortSignal): Promise<string[]> {
-  if (!hostToolCache || Date.now() - hostToolCache.at > 60000) {
+export function readHostToolNames(signal: AbortSignal, force = false): Promise<string[]> {
+  if (force || !hostToolCache || Date.now() - hostToolCache.at > 60000) {
     const names = readInstalledTools(AbortSignal.timeout(15000)).then(({ tools }) => tools.flatMap(tool => tool && typeof tool.name === "string" && tool.enabled === true && !tool.loadError && !hostToolExcluded.has(tool.name) ? [tool.name] : []));
     hostToolCache = { at: Date.now(), names };
     names.catch(() => { if (hostToolCache?.names === names) hostToolCache = undefined; });
@@ -190,7 +190,7 @@ export async function runHolodeckAgent(input: {
     setTime: "调整世界时间", setWeather: "调整混合天气",
     worldRead: "读取世界", worldPropose: "校验场景修订", worldObserve: "查看真实场景", worldCheck: "核对空间与演绎",
     worldPerform: "安排个体动线与事件", worldAnimate: "编排主体动画", worldEditAnimation: "修改已有动画片段", worldPerformanceRemove: "移除主体轨道",
-    worldRehearse: "预演场景动作",
+    worldRehearse: "预演场景动作", worldCameras: "编排机位与分镜",
     stageRead: "看舞台", stageAct: "安排表演", stageShots: "摆镜头",
     worldSubmit: "提交并查看场景", batch: "批量执行",
     listAssets: "检索素材", listAssetVariants: "查看素材款式", inspectScene: "读取草稿", createModel: "生成基础模型", buildRoomShell: "搭建空间壳体", useSetTemplate: "铺整套景",
@@ -259,6 +259,7 @@ export async function runHolodeckAgent(input: {
         else if (captureCache?.hit === true) summaries.push("复用已生成视图");
       } catch { /* 非JSON工具文字保留在宿主记录中，不当作结构化诊断。 */ }
     }
+    if (status === "error" && !summaries.length && resultText) summaries.push(resultText.slice(0, 2000));
     toolStatuses.set(id, status);
     input.onProgress?.({ type: "tool", id, name, label, status, ...(summaries.length ? { detail: [...new Set(summaries)].join("；") } : {}), ...(resultText ? { result: resultText } : {}) });
   }
@@ -273,15 +274,54 @@ export async function runHolodeckAgent(input: {
       directory: input.directory, systemPrompt: input.systemPrompt + referenceImageInstruction,
       tools: [...hostTools, ...(lifeOnly ? [] : [{ plugin: "wauleDirector", names: ["kilnPrepare", "kilnTool", "kilnExport"] }]), ...input.tools.map(({ name, description, parameters }) => ({ name, description, parameters, executionMode: "sequential" }))],
     }, AbortSignal.timeout(20000));
-    const missingNodeService = (error: unknown) => error instanceof Error && "path" in error && error.path === "create" && "status" in error && error.status === 400 && "rawMessage" in error && error.rawMessage === "工具插件 wauleDirector 未安装或未启用";
-    // 宿主工具插件没接上（刚被停用、载入失败、和场景工具重名）：去掉它们重建，场景工具照常用，不让整轮失败。
+    const missingNodeService = (error: unknown) => {
+      if (!(error instanceof Error) || !("path" in error) || error.path !== "create" || !("status" in error) || error.status !== 400) return false;
+      const raw = "rawMessage" in error && typeof error.rawMessage === "string" ? error.rawMessage : error.message;
+      return /\bwauleDirector\b/.test(raw) && !/重名|重复|duplicate/i.test(raw);
+    };
+    const isNodeServiceError = (error: unknown) => {
+      if (!(error instanceof Error) || !("path" in error) || error.path !== "create") return false;
+      const raw = "rawMessage" in error && typeof error.rawMessage === "string" ? error.rawMessage : error.message;
+      return /\bwauleDirector\b/.test(raw) && !hostTools.some(toolName => new RegExp(`\\b${toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(raw));
+    };
+    const findFaultyHostTool = (error: unknown, candidates: readonly string[]) => {
+      const raw = error instanceof Error && "rawMessage" in error && typeof error.rawMessage === "string"
+        ? error.rawMessage
+        : error instanceof Error ? error.message : "";
+      if (!raw) return undefined;
+      return candidates.find(toolName => new RegExp(`(?:^|[^A-Za-z0-9_])${toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^A-Za-z0-9_])`).test(raw));
+    };
+    // 宿主工具插件异常（刚被停用、载入失败、和场景工具重名）：先清缓存并尽量只剔除故障插件，不连坐 askUser/assetOperator 等正常工具；仍失败再降级为仅场景工具。
     const openSession = async () => {
-      try { return await createSession(); }
-      catch (error) {
-        if (!hostTools.length || signal.aborted || missingNodeService(error)) throw error;
-        updateStatus(`宿主工具没有接上，本轮只用场景工具：${error instanceof Error ? error.message.slice(0, 300) : "创建会话失败"}`, true);
-        hostTools = [];
-        return await createSession();
+      let refreshed = false;
+      const dropped: string[] = [];
+      for (;;) {
+        try { return await createSession(); }
+        catch (error) {
+          if (!hostTools.length || signal.aborted || missingNodeService(error) || isNodeServiceError(error)) throw error;
+          hostToolCache = undefined;
+          const faulty = findFaultyHostTool(error, hostTools);
+          if (faulty) {
+            hostTools = hostTools.filter(toolName => toolName !== faulty);
+            dropped.push(faulty);
+            updateStatus(`宿主工具「${faulty}」未能接上，已跳过并继续：${error instanceof Error ? error.message.slice(0, 240) : "加载失败"}`, true);
+            continue;
+          }
+          if (!refreshed) {
+            refreshed = true;
+            const latest = await readHostToolNames(signal, true).catch(() => null);
+            if (latest) {
+              const nextTools = latest.filter(toolName => !dropped.includes(toolName));
+              if (nextTools.length !== hostTools.length || nextTools.some((toolName, index) => toolName !== hostTools[index])) {
+                hostTools = nextTools;
+                continue;
+              }
+            }
+          }
+          updateStatus(`宿主工具没有接上，本轮只用场景工具：${error instanceof Error ? error.message.slice(0, 300) : "创建会话失败"}`, true);
+          hostTools = [];
+          return await createSession();
+        }
       }
     };
     // 建模工具随宿主内置安装；被卸载或停用时提示到插件市场处理，不再由节点自行安装。
@@ -420,15 +460,16 @@ export async function runHolodeckAgent(input: {
       if (event.type === "clientTool") {
         if (typeof event.callId !== "string" || typeof event.name !== "string") throw new Error("收到无效的世界工具调用");
         const id = typeof event.toolCallId === "string" ? event.toolCallId : event.callId;
-        const label = toolLabel(event.name, event.args);
+        const normalizedArgs = event.args === undefined || event.args === null ? {} : event.args;
+        const label = toolLabel(event.name, normalizedArgs);
         try {
           const tool = tools.get(event.name);
-          if (!tool || typeof event.callId !== "string" || !event.args || typeof event.args !== "object" || Array.isArray(event.args)) throw new Error("收到未注册或参数无效的世界工具调用");
+          if (!tool || typeof normalizedArgs !== "object" || Array.isArray(normalizedArgs)) throw new Error("收到未注册或参数无效的世界工具调用");
           toolLabels.set(id, label);
           toolStatuses.set(id, "running");
           updateStatus(label);
-          input.onProgress?.({ type: "tool", id, name: event.name, label, status: "running", args: event.args });
-          const result = toToolResult(await tool.execute(event.args, signal));
+          input.onProgress?.({ type: "tool", id, name: event.name, label, status: "running", args: normalizedArgs });
+          const result = toToolResult(await tool.execute(normalizedArgs as Record<string, unknown>, signal));
           signal.throwIfAborted();
           publishResult(id, event.name, result);
           const deliverReferences = legacyReferenceImages && !referenceImagesDelivered && event.name === "worldRead";
@@ -443,7 +484,7 @@ export async function runHolodeckAgent(input: {
           signal.throwIfAborted();
           const message = error instanceof Error ? error.message.slice(0, 20000) : "世界工具执行失败";
           toolStatuses.set(id, "error");
-          input.onProgress?.({ type: "tool", id, name: event.name, label, status: "error", detail: message.slice(0, 2000), args: event.args });
+          input.onProgress?.({ type: "tool", id, name: event.name, label, status: "error", detail: message.slice(0, 2000), result: message.slice(0, 12000), args: normalizedArgs });
           const steering = takeSteering();
           await post("toolResult", { sessionId, callId: event.callId, error: steering ? `${message}\n\n${steering}` : message }, signal);
         }

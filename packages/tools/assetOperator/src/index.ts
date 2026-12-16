@@ -1,17 +1,17 @@
 import { z } from "zod";
 import type { ToolPlugin } from "@wauleflow/tools-scaffold/runtime";
-import { assetRequestSchema } from "./runtime";
+import { assetRequestSchema, parseAssetRequest, prepareAssetRequest } from "./runtime";
 
 const configSchema = z.object({ readOnly: z.boolean().default(false) }).strict();
 
 const plugin: ToolPlugin = {
-  validateConfig: config => configSchema.parse(config),
+  validateConfig: config => configSchema.parse(config ?? {}),
   createTools({ config, assets }) {
-    const { readOnly } = configSchema.parse(config);
+    const { readOnly } = configSchema.parse(config ?? {});
     return [{
       name: "assetOperator",
       label: "全局资产管理",
-      description: `统一管理全局素材库：list 分页查询；read 读取文本、支持的图片和文档（Office、OpenDocument、RTF、EPUB、CSV、PDF 转为 Markdown，offset/limit 对应解析后的行，扫描 PDF 需先 OCR），其他格式返回文件信息，均返回 revision；create 新建文件且不覆盖；update 用完整文本或工作区文件替换已有素材；mkdir 新建文件夹；move 移动或重命名且不覆盖；delete 删除文件或文件夹（连同其中内容递归删除）；import 将素材复制到当前工作区且不覆盖。path 始终为全局素材库内的相对路径，sourcePath 为当前工作区内的相对路径。${readOnly ? "当前为只读模式，仅允许 list、read、import，import 只写工作区副本。" : "修改文件须先 read 并使用其 revision。"}`,
+      description: `统一管理全局素材库：list 分页查询；read 读取文本、支持的图片和文档（Office、OpenDocument、RTF、EPUB、CSV、PDF 转为 Markdown，offset/limit 对应解析后的行，扫描 PDF 需先 OCR），其他格式返回文件信息，均返回 revision；create 新建文件且不覆盖（自动创建缺失父目录）；update 用完整文本或工作区文件替换已有素材；mkdir 新建文件夹（支持多级目录且已存在时不报错）；move 移动或重命名且不覆盖（自动创建缺失父目录）；delete 删除文件或文件夹（连同其中内容递归删除）；import 将素材复制到当前工作区且不覆盖（自动创建缺失父目录）。path 始终为全局素材库内的相对路径，sourcePath 为当前工作区内的相对路径。${readOnly ? "当前为只读模式，仅允许 list、read、import，import 只写工作区副本。" : "修改文件须先 read 并使用其 revision。"}`,
       promptSnippet: "查询和维护全局素材，将生成结果归档，或将已有素材导入当前工作区。",
       promptGuidelines: [
         "全局素材库与当前工作区 assets 文件夹属于不同范围。使用 assetOperator 管理全局素材，不通过工作区 write、edit 或其他文件入口绕过路径、配置与冲突检查。",
@@ -23,10 +23,15 @@ const plugin: ToolPlugin = {
       ],
       parameters: z.toJSONSchema(assetRequestSchema, { io: "input", target: "draft-07" }),
       executionMode: "sequential",
+      prepareArguments: args => prepareAssetRequest(args) as Record<string, unknown>,
       async execute(id, params, signal, onUpdate, executionContext) {
-        const request = assetRequestSchema.parse(params);
-        if (readOnly && !["list", "read", "import"].includes(request.action)) throw new Error("全局资产管理处于只读模式，仅允许查询、读取或导入工作区副本");
-        if (!assets) throw new Error("当前宿主不支持全局资产管理工具，请升级 WauleFlow");
+        const request = parseAssetRequest(params);
+        if (readOnly && !["list", "read", "import"].includes(request.action)) {
+          throw new Error("全局资产管理处于只读模式，仅允许查询、读取或导入工作区副本");
+        }
+        if (!assets) {
+          throw new Error("当前对话未启用全局资产管理上下文（请先选择工作目录，或升级 WauleFlow）");
+        }
         signal?.throwIfAborted();
         return assets.execute(id, request, signal, onUpdate, executionContext);
       },

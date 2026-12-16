@@ -92,6 +92,6 @@ export async function runImageTool(id: string, context: MediaToolContext): Promi
     return [{ path: output, mimeType: "video/mp4" }];
   } finally {
     frame.width = frame.height = 0;
-    await workspace.remove(temp, true);
+    await workspace.remove(temp, true).catch(() => {});
   }
 }

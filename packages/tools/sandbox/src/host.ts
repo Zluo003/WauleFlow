@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ToolContext } from "@wauleflow/tools-scaffold/runtime";
-import { sandboxRequestSchema } from "./schema";
+import { prepareSandboxArguments, sandboxRequestSchema } from "./schema";
 import type { SandboxProcessRequest, SandboxProcessResult } from "./sandboxProcess";
 
 const maxFileBytes = 16 * 1024 * 1024;
@@ -10,7 +10,7 @@ const maxFileBytes = 16 * 1024 * 1024;
 export function createSandboxContext({ files, resolvePath }: Pick<ToolContext, "files" | "resolvePath">): NonNullable<ToolContext["sandbox"]> {
   return {
     async execute(_id, params, signal) {
-      const request = sandboxRequestSchema.parse(params);
+      const request = sandboxRequestSchema.parse(prepareSandboxArguments(params));
       signal?.throwIfAborted();
       const initialFiles: Record<string, string> = Object.create(null);
       let inputBytes = 0;
@@ -59,7 +59,9 @@ export function createSandboxContext({ files, resolvePath }: Pick<ToolContext, "
         child.stdin!.on("error", error => { inputError = error; child.kill("SIGKILL"); });
         child.stdin!.end(JSON.stringify(processRequest));
       });
-      const result: SandboxProcessResult = JSON.parse(output);
+      let result: SandboxProcessResult;
+      try { result = JSON.parse(output) as SandboxProcessResult; }
+      catch (error) { throw new Error("沙盒进程返回了无效的结果格式", { cause: error }); }
       signal?.throwIfAborted();
       const exported: string[] = [];
       if (result.exitCode === 0) {

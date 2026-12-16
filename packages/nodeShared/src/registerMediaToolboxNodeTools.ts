@@ -79,8 +79,8 @@ export function registerMediaToolboxNodeTools(options: {
       toolId: z.string().trim().min(1).max(64),
       preset: z.string().trim().max(64).optional(),
       values: z.record(z.string().max(64), z.union([z.string().max(4000), z.number().finite()])).optional(),
-      attachments: z.array(z.string().trim().min(1).max(512)).max(32).optional(),
-      extraAttachments: z.array(z.string().trim().min(1).max(512)).max(16).optional(),
+      attachments: z.array(z.string().trim().max(512)).max(32).optional(),
+      extraAttachments: z.array(z.string().trim().max(512)).max(16).optional(),
     }),
     async execute({ toolId, preset, values, attachments, extraAttachments }, { signal }) {
       const available = [...toValue(options.tools)];
@@ -100,10 +100,22 @@ export function registerMediaToolboxNodeTools(options: {
         }
         presetValues = matched.values;
       }
+      // 过滤严格模型填入的空字符串占位附件路径（如 [""]），以及为数字/枚举字段填入的空串占位。
+      const fieldMap = new Map((tool.fields ?? []).map(field => [field.key, field]));
+      const cleanedAttachments = attachments?.filter(item => item.length > 0);
+      const cleanedExtraAttachments = extraAttachments?.filter(item => item.length > 0);
+      const cleanedValues = values ? Object.fromEntries(Object.entries(values).filter(([key, entry]) => {
+        if (entry !== "") return true;
+        const field = fieldMap.get(key);
+        if (!field) return false;
+        if (field.type === "number") return false;
+        if (field.type === "select" && !field.options?.some(option => option.value === "")) return false;
+        return true;
+      })) : undefined;
       const result = await dialog.runProgrammatic(tool, {
-        values: { ...presetValues, ...values },
-        attachments,
-        extraAttachments,
+        values: { ...presetValues, ...cleanedValues },
+        attachments: cleanedAttachments?.length ? cleanedAttachments : undefined,
+        extraAttachments: cleanedExtraAttachments?.length ? cleanedExtraAttachments : undefined,
         signal,
       });
       return { toolId: tool.id, label: translate(tool.label), ...result };

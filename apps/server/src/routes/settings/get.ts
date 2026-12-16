@@ -9,7 +9,8 @@ export default router.get("/", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const settings = u.conf.get("settings", {});
   const removedLegacySettings = u.removeLegacySettings(settings);
-  if (u.cleanNodeMenuSettings(settings) || removedLegacySettings) u.conf.set("settings", settings);
+  const normalizedPeerSync = u.peerSync.normalizePeerSyncSettings(settings);
+  if (u.cleanNodeMenuSettings(settings) || removedLegacySettings || normalizedPeerSync) u.conf.set("settings", settings);
   const {
     customProviders: _customProviders,
     toonflowProvider: _toonflowProvider,

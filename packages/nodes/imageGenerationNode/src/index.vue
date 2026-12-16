@@ -655,7 +655,7 @@ nodeTools.register({
     if (args.ratio !== undefined) data.value.ratio = args.ratio;
     else if (!ratios.includes(data.value.ratio)) data.value.ratio = ratios[0]!;
     data.value.other = other;
-    if (args.prompt !== undefined) {
+    if (args.prompt !== undefined && (args.prompt.trim().length > 0 || !data.value.prompt.trim())) {
       data.value.prompt = args.prompt;
       data.value.promptModel = args.prompt.split("\n").map(text => [{ type: "Write", text }]);
     }
@@ -669,17 +669,20 @@ nodeTools.register({
   description: "选择工作区内已有的图片文件作为此节点的输出，path 使用工作区相对路径",
   parameters: z.strictObject({
     path: z.string().min(1).max(4096),
-    mimeType: z.string().regex(/^image\/[a-zA-Z0-9.+-]+$/),
+    mimeType: z.string().regex(/^image\/[a-zA-Z0-9.+-]+$/).optional(),
   }),
   async execute({ path, mimeType }, { signal }) {
     signal?.throwIfAborted();
     if (toolDialog.value?.busy || generating.value || deleting.value || uploading.value || editor.value?.busy || lighting.value?.generating || multiAngle.value?.generating || panorama.value?.busy) throw new Error("图片处理中，请稍后重试");
+    const normalized = path.trim().replaceAll("\\", "/");
+    const resolvedMime = mimeType ?? getMediaMimeType({ name: normalized, type: "" });
+    if (!resolvedMime.startsWith("image/")) throw new Error("无法识别有效的图片 MIME 类型，请显式传入 mimeType（如 image/png）");
     uploading.value = true;
     try {
-      const content = await files.getWorkspaceFiles().read(path);
+      const content = await files.getWorkspaceFiles().read(normalized);
       signal?.throwIfAborted();
       if (!content.byteLength) throw new Error("图片不能为空");
-      outputs.value.image = { dataType: "IMAGE", value: { url: path, mimeType } };
+      outputs.value.image = { dataType: "IMAGE", value: { url: normalized, mimeType: resolvedMime } };
       return outputs.value.image;
     } finally {
       uploading.value = false;

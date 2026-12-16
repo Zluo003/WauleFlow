@@ -1,10 +1,10 @@
 import { access, constants, stat } from "@wauleflow/file";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { ChildProcess } from "node:child_process";
 import puppeteer, { type Browser, type BrowserContext, type CDPSession, type ElementHandle, type KeyInput, type Page, type Protocol, type SerializedAXNode } from "puppeteer-core";
 import type { ToolDefinition } from "@wauleflow/tools-scaffold/runtime";
-import { browserActionSchema, browserConfigSchema, browserInputSchema, type BrowserAction, type BrowserSessionState, type BrowserStreamEvent } from "./protocol";
+import { browserActionSchema, browserConfigSchema, browserInputSchema, prepareBrowserActionArguments, type BrowserAction, type BrowserSessionState, type BrowserStreamEvent } from "./protocol";
 
 type ToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
 type ToolUpdate = Parameters<ToolDefinition["execute"]>[3];
@@ -49,7 +49,18 @@ async function findExecutables(configured: string) {
   // Electrobun 启动器修改环境变量后，Bun Worker 按原始大小写保存 Windows 环境变量。
   const env = process.platform === "win32"
     ? Object.fromEntries(Object.entries(process.env).map(([key, value]) => [key.toUpperCase(), value])) : process.env;
-  const candidates = configured ? [configured] : process.platform === "win32"
+  const configuredCandidates: string[] = [];
+  if (configured) {
+    configuredCandidates.push(configured);
+    if (process.platform === "darwin") {
+      const normalized = configured.replace(/\/+$/, "");
+      if (normalized.endsWith(".app")) {
+        configuredCandidates.push(join(normalized, "Contents", "MacOS", basename(normalized, ".app")));
+      }
+    }
+  }
+  const linuxRoots = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean), "/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"];
+  const candidates = configured ? configuredCandidates : process.platform === "win32"
     ? [env["PROGRAMFILES(X86)"], env.PROGRAMFILES, env.LOCALAPPDATA].filter(Boolean).flatMap(root => [
       join(root!, "Microsoft", "Edge", "Application", "msedge.exe"),
       join(root!, "Google", "Chrome", "Application", "chrome.exe"),
@@ -61,7 +72,7 @@ async function findExecutables(configured: string) {
         join(root, "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"),
         join(root, "Chromium.app", "Contents", "MacOS", "Chromium"),
       ])
-      : (process.env.PATH ?? "").split(delimiter).filter(Boolean).flatMap(root => ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable"].map(name => join(root, name)));
+      : [...new Set(linuxRoots)].flatMap(root => ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable"].map(name => join(root, name)));
   const executables: string[] = [];
   for (const path of new Set(candidates)) {
     try {
@@ -479,7 +490,12 @@ export function createBrowserRuntime() {
       const handle = session.refs.get(action.ref);
       if (!handle || !await handle.evaluate(element => element.isConnected)) throw new Error("元素引用已失效，请重新读取 snapshot 后操作");
       const href = await handle.evaluate(element => element.closest("a[href]")?.getAttribute("href"));
-      if (href && !isWebUrl(new URL(href, tab.page.url()).href)) throw new Error("不能打开非 HTTP/HTTPS 链接");
+      if (href) {
+        let resolvedHref = "";
+        try { resolvedHref = new URL(href, tab.page.url()).href; }
+        catch { /* 无效或无法基于当前页解析的链接按非 HTTP/HTTPS 拦截。 */ }
+        if (!resolvedHref || !isWebUrl(resolvedHref)) throw new Error("不能打开非 HTTP/HTTPS 链接");
+      }
       signal.throwIfAborted();
       if (action.action === "click") await handle.asLocator().click({ signal });
       else if (action.action === "hover") await handle.asLocator().hover({ signal });
@@ -519,7 +535,7 @@ export function createBrowserRuntime() {
 
   return {
     async execute(cwd: string, ownerSessionId: string, args: Record<string, unknown>, config: Record<string, unknown>, signal?: AbortSignal, onUpdate?: ToolUpdate): Promise<ToolResult> {
-      const action = browserActionSchema.parse(args);
+      const action = browserActionSchema.parse(prepareBrowserActionArguments(args));
       const settings = browserConfigSchema.parse(config);
       if (shuttingDown) throw new Error("浏览器运行时正在关闭");
       if (!ownerSessionId) throw new Error("浏览器操作缺少 Agent 会话身份");

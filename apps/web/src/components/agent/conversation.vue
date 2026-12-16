@@ -648,6 +648,28 @@ async function uploadAttachments(attachments: AgentAttachment[], directory: stri
   }
 }
 
+function readCanvasErrorMessage(error: unknown) {
+  const responseData = (error as { response?: { data?: unknown } })?.response?.data;
+  if (responseData instanceof ArrayBuffer || ArrayBuffer.isView(responseData)) {
+    try {
+      const bytes = responseData instanceof ArrayBuffer
+        ? new Uint8Array(responseData)
+        : new Uint8Array(responseData.buffer, responseData.byteOffset, responseData.byteLength);
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { message?: unknown };
+      if (typeof parsed?.message === "string" && parsed.message.trim()) return parsed.message;
+    } catch { /* 非 JSON 响应体 */ }
+  } else if (typeof responseData === "string") {
+    try {
+      const parsed = JSON.parse(responseData) as { message?: unknown };
+      if (typeof parsed?.message === "string" && parsed.message.trim()) return parsed.message;
+    } catch { /* 非 JSON 字符串 */ }
+  } else if (responseData && typeof responseData === "object") {
+    const message = (responseData as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
+  }
+  return error instanceof Error && error.message ? error.message : translate("画布操作失败");
+}
+
 async function sendCanvasResult(event: Extract<AgentEvent, { type: "canvasCall" }>, canvasContext: CanvasContext | undefined, signal: AbortSignal) {
   let body: string;
   try {
@@ -658,7 +680,7 @@ async function sendCanvasResult(event: Extract<AgentEvent, { type: "canvasCall" 
   } catch (error) {
     body = JSON.stringify({
       directory, callId: event.callId,
-      error: (error instanceof Error && error.message ? error.message : translate("画布操作失败")).slice(0, 8000),
+      error: readCanvasErrorMessage(error).slice(0, 8000),
       unavailable: (error as { code?: string })?.code === "CANVAS_UNAVAILABLE",
       workspaceUnavailable: (error as { code?: string })?.code === "WORKSPACE_UNAVAILABLE",
     });

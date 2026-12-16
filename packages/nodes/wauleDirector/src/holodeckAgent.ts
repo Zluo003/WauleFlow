@@ -95,16 +95,90 @@ const animationEditInstruction = "继续修改已有动画时，先worldRead({se
 // 模型单次输出（含思考）有上限：一次写太长会被截断，整轮作废或要接着生成。
 const outputBudgetInstruction = "快和省往返：每多一条回复就多等一次模型。同类多件用数组一次传（removeObject的ids、updateObject/addAsset/replaceAsset的items、worldPerformanceRemove的ids、worldAnimate的tracks），不要逐件调用；几件互不依赖的操作在同一条回复里一起发出，或用batch合成一次调用；只有要用到前一步结果（新物体id、查到的assetId）时才分两条回复。每条回复（含思考）都受模型单次输出长度上限约束：思考和文字保持简短，不在正文里贴JSON、源码或逐项清单；一条回复的工具参数合计控制在约6000字以内，源码、大批坐标、关键帧拆成几次。工具返回“hit the output token limit / 被截断，没有执行”时，说明那条回复太长：把同样的内容拆成2到3次更小的调用，不要原样重发。全部完成后只用一两句话总结。";
 const seatedPerformanceInstruction = "原地坐进已有车辆、坐骑或座椅摆拍时，已有riggedPerson可沿用自己的轨道id并设置controller='object'，在同一轨用attach保持相对目标的位置、pose播放真实坐姿；不强迫人物导航穿过封闭车门，不新增人物，不改编辑初态。先readModelParts({id:目标物体id})读取真实座垫/靠背position、rotation、scale及effectiveContentTransform；模型根局部点=(定义局部点+offset)*scale。attach.targetId为真实目标id，position是目标根局部的人物根位置，不是座垫中心或髋骨位置，rotation依据真实座椅朝向与人物正面+Z计算，不能按车型猜坐标。无bone的乘坐attach与pose可按start同时开始，无需trigger；pose优先用动作库真实cc0SitIdle，也可用motion做本轮必要的坐姿/交谈骨骼覆盖。pose源区间结束后保持末姿态并继续附着随车，不必为延长乘坐重复复制坐姿片段；用户明确需要持续肢体表演时才另行编排。坐姿骨点反馈位于人物根局部，须结合人物缩放、attach变换与座垫上表面对齐髋部，不把参考平面y=0当车厢地板。预演后结合attachments.hipsTargetLocal及人物骨点，对照实际座垫、地板和车顶；脚穿地板时优先少量腿部motion覆盖以调整屈膝或伸腿，不抬人浮离座位、不缩小人体或改车。没有足够空间时如实说明适配限制，不能仅凭completed声称坐姿接触正确。选中车时仅可新增/修改直接attach到这辆车的已有骨骼人物轨，保留车本身和其他人物已有演绎；选中人时只改此人即可。若没有独立座垫或内饰，仍可按用户要求参考已有车厢部件位置摆入人物并播放坐姿，说明内饰缺失和位置待微调，不以缺座垫或进门不可达拒绝原地摆拍；不能虚称已验证座椅接触，也不补造内饰或替换车辆。";
-/** 宿主只对顶层工具参数做类型转换；batch里的参数自己转：纯数字字符串→数字，"true"/"false"→布尔。 */
-function looseArgs(value: unknown): unknown {
-  if (typeof value === "string") {
-    const text = value.trim();
-    return /^-?\d+(?:\.\d+)?$/.test(text) ? Number(text) : text === "true" ? true : text === "false" ? false : value;
+const pickNonEmpty = (item: Record<string, unknown>, ...keys: string[]) => {
+  for (const key of keys) {
+    const value = item[key];
+    if (typeof value === "string" && value.trim()) return value;
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
   }
-  if (Array.isArray(value)) return value.map(looseArgs);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, looseArgs(item)]));
+  return undefined;
+};
+
+function normalizeStageActArgs(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.actions)) return value;
+  return {
+    ...record,
+    actions: record.actions.map(entry => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+      const item = entry as Record<string, unknown>;
+      const who = pickNonEmpty(item, "who", "name", "actor", "character", "role", "subject");
+      const verb = pickNonEmpty(item, "do", "action", "verb", "act", "type", "motion");
+      if (who === item.who && verb === item.do) return item;
+      return { ...item, ...(who !== undefined ? { who } : {}), ...(verb !== undefined ? { do: verb } : {}) };
+    }),
+  };
+}
+
+function normalizeWorldProposeArgs(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (record.useCurrentDraft === true && record.document && typeof record.document === "object" && !Array.isArray(record.document) && Object.keys(record.document).length === 0) {
+    const { document: _ignored, ...rest } = record;
+    return rest;
+  }
   return value;
 }
+
+function normalizeKilnSha256(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const stripped = value.trim().replace(/^sha256:/i, "").toLowerCase();
+  return /^[a-f\d]{64}$/.test(stripped) ? stripped : value;
+}
+
+function normalizeWorldImportAssetArgs(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (!record.kiln || typeof record.kiln !== "object" || Array.isArray(record.kiln)) return value;
+  const kiln = record.kiln as Record<string, unknown>;
+  return {
+    ...record,
+    kiln: {
+      ...kiln,
+      ...(kiln.revisionId !== undefined ? { revisionId: normalizeKilnSha256(kiln.revisionId) } : {}),
+      ...(kiln.glbSha256 !== undefined ? { glbSha256: normalizeKilnSha256(kiln.glbSha256) } : {}),
+    },
+  };
+}
+
+function normalizeWorldCamerasArgs(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.folders) || record.folders.length > 0) return value;
+  // ACT: 严格模式模型改画幅/加机位时常把未使用的所有可选数组都填成 []，若 folders:[] 伴随其他有效操作与其他空占位同时出现，不误清时间轴分组；
+  // 单独调用 worldCameras({folders:[]}) 或无占位字段时照常清空分组。
+  const hasOtherAction = (Array.isArray(record.upsert) && record.upsert.length > 0)
+    || (Array.isArray(record.remove) && record.remove.length > 0)
+    || (Array.isArray(record.moves) && record.moves.length > 0)
+    || (typeof record.format === "string" && record.format.trim().length > 0)
+    || (!!record.coverage && typeof record.coverage === "object" && !Array.isArray(record.coverage) && Object.keys(record.coverage).length > 0);
+  const hasOtherPlaceholders = Object.entries(record).some(([key, item]) => key !== "folders" && (
+    item === null || item === "" || (Array.isArray(item) && item.length === 0)
+  ));
+  if (hasOtherAction && hasOtherPlaceholders) {
+    const { folders: _ignored, ...rest } = record;
+    return rest;
+  }
+  return value;
+}
+
+export const holodeckPreprocessors: Partial<Record<keyof typeof holodeckSchemas, (value: unknown) => unknown>> = {
+  stageAct: normalizeStageActArgs,
+  worldPropose: normalizeWorldProposeArgs,
+  worldImportAsset: normalizeWorldImportAssetArgs,
+  worldCameras: normalizeWorldCamerasArgs,
+};
 const encode = new TextEncoder();
 const lifeStatusSchema = z.object({
   pedestrians: z.number().int().nonnegative(), vehicles: z.number().int().nonnegative(), roads: z.number().nonnegative(), animals: z.number().int().nonnegative().optional(),
@@ -223,7 +297,7 @@ export const holodeckSchemas = {
     auto: z.looseObject({
       who: z.array(z.string().trim().min(1).max(80)).max(20).optional().describe("要拍的人名：两人=对话正反打，3到6人=群戏，一人=围着他拍，不填=自动挑走动的人"),
       script: z.string().trim().max(6000).optional().describe("台词，每行“角色：台词”；按台词切到说话的人"),
-      pace: z.union([z.number(), z.string().trim().max(10)]).optional().describe("节奏：快/正常/慢，或0.6–1.6"),
+      pace: z.union([z.number().finite().min(0.4).max(2.5), z.string().trim().max(10)]).optional().describe("节奏：快/正常/慢，或0.6–1.6"),
       seconds: z.number().min(2).max(maxFilmSeconds).optional().describe("成片精确总时长秒（2–60秒；用户指定多少秒就填多少秒，不填按表演时长）"),
     }).optional().describe("一键分镜"),
     shots: z.array(stageShotSchema).max(40).optional().describe("逐个摆镜头，按顺序接在成片后面"),
@@ -515,7 +589,13 @@ export function createHolodeckDraft(options: DraftOptions) {
     previewDraft();
   }
 
-  function tool<Schema extends z.ZodType>(name: string, description: string, schema: Schema, execute: (args: z.output<Schema>, signal?: AbortSignal) => unknown | Promise<unknown>): NodeAiTool {
+  function tool<Schema extends z.ZodType>(
+    name: string,
+    description: string,
+    schema: Schema,
+    execute: (args: z.output<Schema>, signal?: AbortSignal) => unknown | Promise<unknown>,
+    preprocess?: (value: unknown) => unknown,
+  ): NodeAiTool {
     return {
       name, description, parameters: z.toJSONSchema(schema, { io: "input" }),
       async execute(value, signal) {
@@ -523,7 +603,7 @@ export function createHolodeckDraft(options: DraftOptions) {
         if (jsonBytes(value) > maxSnapshotBytes + 1024) throw new Error("工具参数超过世界提案大小限制");
         previewDepth++;
         try {
-          const result = await execute(parseToolArgs(name, schema, value), signal);
+          const result = await execute(parseToolArgs(name, schema, preprocess ? preprocess(value) : value), signal);
           signal?.throwIfAborted();
           return result;
         } finally {
@@ -944,7 +1024,7 @@ export function createHolodeckDraft(options: DraftOptions) {
     const shotsDuration = getCamerasDuration(cameras);
     const seconds = Math.min(maxFilmSeconds, shotsDuration > 0 ? shotsDuration : minFilmSeconds);
     return { revision: revision(), cameras: cameras.map(camera => ({ id: camera.id, name: camera.name, shots: (camera.shots ?? []).map(shot => ({ id: shot.id, start: shot.start, end: shot.end, path: shot.path?.length ?? 0, track: shot.track?.objectId ?? (shot.track ? "point" : undefined) })) })), program: numberedProgram(cameras, seconds, draft.objects, getRouteAxes(draft)), ...(nextView ? { viewSynced: true, view: nextView } : {}), applied: false, ...(castNames.length ? { castCreated: castNames, castNote: "按台词新建了这些骨骼人物并站好位，需要调整站位用updateObject" } : {}) };
-  });
+  }, normalizeWorldCamerasArgs);
 
   // ---------- 导演工具：弱模型也能用的演绎与镜头“技能” ----------
   function programRows() {
@@ -1048,7 +1128,7 @@ export function createHolodeckDraft(options: DraftOptions) {
       } catch (error) { signal?.throwIfAborted(); rehearsal = "预演没有跑完：" + (error instanceof Error ? error.message : String(error)).slice(0, 300); }
     }
     return { ok: true, ...report, performanceSeconds: result.seconds, ...(rehearsal ? { rehearsal } : {}), next: (draft.cameras?.length ? "已有镜头可能没覆盖新的表演：需要时用stageShots重新分镜（auto）或接着加镜头（shots）。" : "要拍成片就调用stageShots（最省事：auto一键分镜）。") + "要改某人的动作，再对这个人调用一次stageAct。" };
-  });
+  }, normalizeStageActArgs);
   // 兜底：本轮安排了表演却没摆镜头、场景里也没有镜头时，交付前按刚才的表演自动一键分镜（有台词按台词切），弱模型忘了第二步也有成片可看。
   let stageActUsed = false, stageShotsUsed = false, autoCoverageNote = "";
   const stagedActors: string[] = [], stagedLines: { who: string; line: string }[] = [];
@@ -1146,7 +1226,7 @@ export function createHolodeckDraft(options: DraftOptions) {
     checkedRevision = "";
     observedLifeStatus = undefined;
     return { baseRevision, revision: revision(), staged: true, applied: false, changed: JSON.stringify(draft) !== original, summary: args.summary, next: "worldObserve, then worldCheck" };
-  });
+  }, normalizeWorldProposeArgs);
 
   const worldObserve = tool("worldObserve", "加载当前已暂存提案并取得真实3D视口截图和观察信息。等待全部模型载入；失败、取消或草稿变化不能记为已观察。不把生成成功冒充画面已经采用。", holodeckSchemas.worldObserve, async (_args, signal) => {
     if (proposedRevision !== revision()) throw new Error("请先worldPropose当前完整草稿，再观察该提案");
@@ -1244,7 +1324,7 @@ export function createHolodeckDraft(options: DraftOptions) {
     catalogVersion++;
     assetReadCache = undefined;
     return { revision: revision(), assetId: asset.id, objectId: object.id, path: asset.path, kiln: asset.kiln, validated: true, applied: false };
-  });
+  }, normalizeWorldImportAssetArgs);
 
   const helperNames: readonly string[] = lifeOnly ? ["readModelParts", "listAssets", "addAsset", "updateObject", "removeObject"] : mode === "model" ? ["inspectScene", "readModelParts", "updateModelParts", "listAssets", "addAsset", "createModel"] : sceneToolNames;
   const helperTemplate = createAiSceneDraft({ document: draft, assets: [...assets.values()], readonlyCatalog: true, mode, selectedId: modelObjectId ?? selected?.id, anchor });
@@ -1272,7 +1352,7 @@ export function createHolodeckDraft(options: DraftOptions) {
       signal?.throwIfAborted();
       requireCurrent(current);
       if (def.name === "listAssetVariants" && args && typeof args === "object" && "assetId" in args && typeof args.assetId === "string") {
-        const main = assets.get(args.assetId);
+        const main = assets.get(args.assetId.trim());
         if (main) for (const asset of getAssetDerivatives(main)) {
           if (!assets.has(asset.id)) assets.set(asset.id, clone(asset));
           originalAssetIds.add(asset.id);
@@ -1304,23 +1384,16 @@ export function createHolodeckDraft(options: DraftOptions) {
     const results: { tool: string; ok: boolean; result?: unknown; error?: string; skipped?: true }[] = [];
     const images: unknown[] = [];
     for (const [index, call] of calls.entries()) {
-      const name = String(call.tool ?? call.name ?? "");
+      const name = String(call.tool || call.name || "").trim();
       let args: unknown = call.args ?? call.arguments ?? call.input ?? call.params ?? call.parameters ?? {};
       if (typeof args === "string") try { args = JSON.parse(args); } catch { /* 交给工具报参数错误 */ }
       try {
         const target = batchTargets.get(name);
         if (!target) throw new Error(`本轮没有工具“${name}”，可用：${[...batchTargets.keys()].join("、")}`);
-        let value: unknown;
-        // 参数不是对象（模型漏写、写成数组）就按空参数交给工具，让它报出具体缺哪些字段。
+        // 参数不是对象（模型漏写、写成数组）就按空参数交给工具，让它报出具体缺哪些字段；
+        // 类型转换与可选占位清洗已由 parseToolArgs 按目标工具 schema 精准执行，不再无差别转换数字字符串 ID。
         const record = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as Record<string, unknown>;
-        try { value = await target.execute(record, signal); }
-        catch (error) {
-          // 批量里的参数没经过宿主的类型转换："2"→2、"true"→true 后再试一次。
-          signal?.throwIfAborted();
-          const loose = looseArgs(record) as Record<string, unknown>;
-          if (!(error instanceof Error) || !/参数不符合要求/.test(error.message) || JSON.stringify(loose) === JSON.stringify(record)) throw error;
-          value = await target.execute(loose, signal);
-        }
+        let value: unknown = await target.execute(record, signal);
         signal?.throwIfAborted();
         if (value && typeof value === "object" && "content" in value && Array.isArray(value.content)) {
           const blocks = value.content as { type: string; text?: unknown }[];

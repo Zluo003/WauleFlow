@@ -126,6 +126,62 @@ export const batchStepSchema = z.discriminatedUnion("op", [
 ]);
 export type BatchCanvasStep = z.output<typeof batchStepSchema>;
 
+const batchStepAllowedKeys = new Map<string, Set<string>>(
+  batchStepSchema.options.map(option => [option.shape.op.value, new Set(Object.keys(option.shape))]),
+);
+
+function isBlank(value: unknown) {
+  return value === null || (typeof value === "string" && !value.trim());
+}
+
+function isEmptyPlaceholder(value: unknown) {
+  if (value === undefined || isBlank(value) || value === 0 || value === false) return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length === 0;
+  return false;
+}
+
+function deleteIfBlank(target: Record<string, unknown>, keys: readonly string[]) {
+  for (const key of keys) {
+    if (key in target && isBlank(target[key])) delete target[key];
+  }
+}
+
+function deleteIfZeroOrBlank(target: Record<string, unknown>, keys: readonly string[]) {
+  for (const key of keys) {
+    if (key in target && (target[key] === 0 || isBlank(target[key]))) delete target[key];
+  }
+}
+
+function deleteIfEmptyArrayOrBlank(target: Record<string, unknown>, keys: readonly string[]) {
+  for (const key of keys) {
+    if (!(key in target)) continue;
+    const value = target[key];
+    if (isBlank(value) || (Array.isArray(value) && value.length === 0)) delete target[key];
+  }
+}
+
+function prepareBatchStep(step: unknown): unknown {
+  if (!step || typeof step !== "object" || Array.isArray(step)) return step;
+  const record = { ...(step as Record<string, unknown>) };
+  const op = typeof record.op === "string" ? record.op : undefined;
+  const allowed = op ? batchStepAllowedKeys.get(op) : undefined;
+  if (allowed) {
+    for (const key of Object.keys(record)) {
+      if (!allowed.has(key) && isEmptyPlaceholder(record[key])) delete record[key];
+    }
+  }
+  if (op === "addNode") {
+    deleteIfBlank(record, ["alias", "label"]);
+  } else if (op === "groupNodes") {
+    deleteIfBlank(record, ["alias", "label", "color"]);
+    deleteIfZeroOrBlank(record, ["opacity"]);
+  } else if (op === "nodeTools") {
+    if (record.args === null || record.args === undefined) record.args = {};
+  }
+  return record;
+}
+
 export const canvasSchemas = {
   getCanvas: z.strictObject({
     canvasId,
@@ -258,6 +314,99 @@ export type CanvasOperationName = keyof typeof canvasSchemas;
 export type CanvasRequest = {
   [Name in CanvasOperationName]: { name: Name; args: z.output<(typeof canvasSchemas)[Name]> };
 }[CanvasOperationName];
+
+export function prepareCanvasArguments(name: CanvasOperationName, input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  switch (name) {
+    case "getCanvas":
+      deleteIfBlank(args, ["canvasId", "cursor"]);
+      deleteIfEmptyArrayOrBlank(args, ["include"]);
+      deleteIfZeroOrBlank(args, ["limit"]);
+      break;
+    case "findCanvasNodes":
+      deleteIfBlank(args, ["canvasId", "query", "cursor", "selectedOnly"]);
+      deleteIfEmptyArrayOrBlank(args, ["types"]);
+      deleteIfZeroOrBlank(args, ["limit"]);
+      break;
+    case "getCanvasNodes":
+      deleteIfBlank(args, ["canvasId", "cursor", "valueOffset", "textOffset"]);
+      deleteIfEmptyArrayOrBlank(args, ["fields", "dataKeys", "path"]);
+      deleteIfZeroOrBlank(args, ["valueLimit", "textLimit"]);
+      break;
+    case "getCanvasEdges":
+      deleteIfBlank(args, ["canvasId", "direction", "cursor"]);
+      deleteIfEmptyArrayOrBlank(args, ["nodeIds"]);
+      deleteIfZeroOrBlank(args, ["limit"]);
+      break;
+    case "getNodeTools":
+      deleteIfBlank(args, ["canvasId", "cursor"]);
+      deleteIfEmptyArrayOrBlank(args, ["names"]);
+      deleteIfZeroOrBlank(args, ["limit"]);
+      break;
+    case "addCanvas":
+      deleteIfBlank(args, ["name"]);
+      break;
+    case "switchCanvas":
+      break;
+    case "renameCanvas":
+    case "deleteNodes":
+    case "moveNodes":
+    case "renameNodes":
+    case "connectNodes":
+    case "deleteEdges":
+    case "selectNodes":
+    case "arrangeCanvas":
+    case "ungroupNodes":
+    case "arrangeNodes":
+    case "resizeNodes":
+    case "canvasHistory":
+      deleteIfBlank(args, ["canvasId"]);
+      break;
+    case "addNode":
+    case "mergeGroups":
+      deleteIfBlank(args, ["canvasId", "label"]);
+      break;
+    case "fitCanvas":
+      deleteIfBlank(args, ["canvasId"]);
+      deleteIfEmptyArrayOrBlank(args, ["nodeIds"]);
+      break;
+    case "nodeTools":
+      deleteIfBlank(args, ["canvasId"]);
+      if (args.args === null || args.args === undefined) args.args = {};
+      break;
+    case "batchCanvas":
+      deleteIfBlank(args, ["canvasId", "fitView"]);
+      if (Array.isArray(args.steps)) args.steps = args.steps.map(prepareBatchStep);
+      break;
+    case "duplicateNodes":
+      deleteIfBlank(args, ["canvasId", "withEdges", "offset"]);
+      break;
+    case "groupNodes":
+      deleteIfBlank(args, ["canvasId", "label", "color"]);
+      deleteIfZeroOrBlank(args, ["opacity"]);
+      break;
+    case "setGroupStyle":
+      deleteIfBlank(args, ["canvasId", "label", "color"]);
+      deleteIfZeroOrBlank(args, ["opacity", "width", "height"]);
+      break;
+    case "saveNodesToAssets":
+      deleteIfBlank(args, ["canvasId", "folder"]);
+      break;
+    case "importToCanvas":
+      deleteIfBlank(args, ["canvasId"]);
+      if (Array.isArray(args.items)) {
+        args.items = args.items.map(item => {
+          if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+          const record = { ...(item as Record<string, unknown>) };
+          deleteIfBlank(record, ["sourceKind", "label", "position"]);
+          return record;
+        });
+      }
+      break;
+  }
+  return args;
+}
 
 export const canvasOperations = [
   { name: "getCanvas", label: "画布概览", description: "读取目标画布的 ID、节点数、连线数、选中数量和视口，不返回全部节点、连线或函数。include 按需选择 canvases（画布列表）或 nodeTypes（availableNodeTypes），二者共用 cursor/limit 分页。若本轮初始快照已包含所需信息则无需调用。所有读取工具每次最多 64 KiB，返回 hasMore/nextCursor；继续分页须保留原参数，仅替换 cursor。canvasId 可选，指定后读取该画布而不切换界面；省略时使用本轮绑定的画布。不要直接修改画布 JSON。", parameters: canvasSchemas.getCanvas },

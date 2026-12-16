@@ -1,11 +1,11 @@
 import { dirname, join } from "node:path";
 import { mkdir, rm } from "@wauleflow/file";
-import { t } from "@/lib/i18n";
+import { t, translateError } from "@/lib/i18n";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { QuestionContext } from "@wauleflow/tools-scaffold/runtime";
-import { createAgentToolContext } from "@/agent/tools";
+import { createAgentToolContext, wrapToolArguments } from "@/agent/tools";
 import { createAgentModel } from "@/agent/runtime/model";
 import { configureAgentRequests } from "@/agent/runtime/requests";
 import { getToolResultText } from "@/agent/runtime/sessions";
@@ -81,7 +81,7 @@ async function waitForResume(active: RunState) {
 }
 
 function createClientTool(session: SingleSession, descriptor: SingleAgentToolDescriptor): ToolDefinition {
-  return {
+  return wrapToolArguments({
     ...descriptor,
     label: descriptor.label || descriptor.name,
     executionMode: descriptor.executionMode ?? "sequential",
@@ -103,7 +103,7 @@ function createClientTool(session: SingleSession, descriptor: SingleAgentToolDes
         active.send({ type: "clientTool", callId, toolCallId, name: descriptor.name, args: args as Record<string, unknown> });
       });
     },
-  };
+  });
 }
 
 export async function create(options: {
@@ -129,42 +129,77 @@ export async function create(options: {
     const context = createAgentToolContext(cwd, {}, undefined, question, session.workspaceAvailable);
     const available = new Map((await listTools()).map(tool => [tool.name, tool]));
     let nodeServices: Awaited<ReturnType<typeof listNodeServerTools>> | undefined;
-    // 记录工具来源，重名时报出两个插件。
-    const names = new Map<string, string>();
-    for (const reference of options.tools) {
-      signal?.throwIfAborted();
-      let definitions: ToolDefinition[];
+    const loadReferenceTools = async (reference: SingleAgentToolReference | SingleAgentToolDescriptor): Promise<{ label: string; definitions: ToolDefinition[] }> => {
       const label = typeof reference === "string" ? reference : "node" in reference ? reference.node : "plugin" in reference ? reference.plugin : "client";
-      if (typeof reference !== "string" && "name" in reference) definitions = [createClientTool(session, reference)];
+      if (typeof reference !== "string" && "name" in reference) return { label, definitions: [createClientTool(session, reference)] };
+      const pluginName = typeof reference === "string" ? reference : "node" in reference ? reference.node : reference.plugin;
+      let loaded: Awaited<ReturnType<typeof loadNodeServerTool>>;
+      if ((typeof reference !== "string" && "node" in reference)
+        || (typeof reference === "string" && (nodeServices ??= await listNodeServerTools()).some(service => service.name === pluginName))) loaded = await loadNodeServerTool(pluginName);
       else {
-        const pluginName = typeof reference === "string" ? reference : "node" in reference ? reference.node : reference.plugin;
-        let loaded: Awaited<ReturnType<typeof loadNodeServerTool>>;
-        if ((typeof reference !== "string" && "node" in reference)
-          || (typeof reference === "string" && (nodeServices ??= await listNodeServerTools()).some(service => service.name === pluginName))) loaded = await loadNodeServerTool(pluginName);
-        else {
-          const info = available.get(pluginName);
-          if (!info?.enabled) throw Object.assign(new Error(t`工具插件 ${pluginName} 未安装或未启用`), { status: 400 });
-          if (info.loadError) throw new Error(info.loadError);
-          const tool = await loadTool(pluginName);
-          loaded = { ...tool, config: validateToolConfig(tool.plugin, info.config) };
-        }
-        const { plugin, metadata } = loaded;
-        definitions = await plugin.createTools({ ...context, config: loaded.config });
-        const selected = typeof reference === "string" ? undefined : reference.names;
-        if (selected?.some(name => !definitions.some(tool => tool.name === name))) throw Object.assign(new Error(t`插件 ${pluginName} 未提供所选工具`), { status: 400 });
-        definitions = definitions.filter(tool => !selected || selected.includes(tool.name)).map(tool => ({
-          ...tool, promptGuidelines: [...(metadata.prompt ? [metadata.prompt] : []), ...(tool.promptGuidelines ?? [])],
-        }));
+        const info = available.get(pluginName);
+        if (!info?.enabled) throw Object.assign(new Error(t`工具插件 ${pluginName} 未安装或未启用`), { status: 400 });
+        if (info.loadError) throw new Error(info.loadError);
+        const tool = await loadTool(pluginName);
+        loaded = { ...tool, config: validateToolConfig(tool.plugin, info.config) };
       }
+      const { plugin, metadata } = loaded;
+      let definitions = await plugin.createTools({ ...context, config: loaded.config });
+      const selected = typeof reference === "string" ? undefined : reference.names;
+      if (selected?.some(name => !definitions.some(tool => tool.name === name))) throw Object.assign(new Error(t`插件 ${pluginName} 未提供所选工具`), { status: 400 });
+      definitions = definitions.filter(tool => !selected || selected.includes(tool.name)).map(tool => ({
+        ...tool, promptGuidelines: [...(metadata.prompt ? [metadata.prompt] : []), ...(tool.promptGuidelines ?? [])],
+      }));
+      return { label, definitions };
+    };
+    // 记录工具来源，重名时报出两个插件；先加载显式插件/节点与前端工具，再隔离加载可选宿主工具字符串，避免单个宿主工具故障连坐其余正常工具。
+    const names = new Map<string, string>();
+    const slots: ToolDefinition[][] = options.tools.map(() => []);
+    for (let index = 0; index < options.tools.length; index++) {
+      const reference = options.tools[index]!;
+      if (typeof reference === "string") continue;
+      signal?.throwIfAborted();
+      const { label, definitions } = await loadReferenceTools(reference);
       for (const tool of definitions) {
         if (!tool.name || typeof tool.execute !== "function") throw new Error("插件返回了无效的工具");
         const owner = names.get(tool.name);
         const duplicate = `${tool.name} ("${owner}", "${label}")`;
         if (owner) throw Object.assign(new Error(t`工具名称重复：${duplicate}`), { status: 400 });
         names.set(tool.name, label);
-        session.tools.push(tool);
+        slots[index]!.push(wrapToolArguments(tool));
       }
     }
+    let lastSkippedHostToolError: unknown;
+    for (let index = 0; index < options.tools.length; index++) {
+      const reference = options.tools[index]!;
+      if (typeof reference !== "string") continue;
+      signal?.throwIfAborted();
+      try {
+        const { label, definitions } = await loadReferenceTools(reference);
+        for (const tool of definitions) {
+          if (!tool.name || typeof tool.execute !== "function") {
+            lastSkippedHostToolError = new Error("插件返回了无效的工具");
+            console.warn(`[singleAgent:${id}] 跳过宿主工具插件 "${label}" 返回的无效工具`);
+            continue;
+          }
+          const owner = names.get(tool.name);
+          if (owner) {
+            const duplicate = `${tool.name} ("${owner}", "${label}")`;
+            lastSkippedHostToolError = Object.assign(new Error(t`工具名称重复：${duplicate}`), { status: 400 });
+            console.warn(`[singleAgent:${id}] 跳过重名宿主工具：${duplicate}`);
+            continue;
+          }
+          names.set(tool.name, label);
+          slots[index]!.push(wrapToolArguments(tool));
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        lastSkippedHostToolError = error;
+        console.warn(`[singleAgent:${id}] 跳过加载失败的宿主工具 "${reference}"：${translateError(error)}`);
+      }
+    }
+    for (const group of slots) session.tools.push(...group);
+    if (options.tools.length > 0 && session.tools.length === 0 && lastSkippedHostToolError) throw lastSkippedHostToolError;
     signal?.throwIfAborted();
     return { sessionId: id };
   } catch (error) {

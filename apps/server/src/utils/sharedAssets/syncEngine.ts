@@ -73,15 +73,12 @@ type RelayWaiter = {
 };
 
 let lanBlobFetcher: LanBlobFetchCallback | null = null;
-let currentSyncModeGetter: () => "auto" | "lanOnly" | "wanOnly" = () => "auto";
 const relayWaiters = new Map<string, RelayWaiter[]>();
 
 export function configureSharedAssetsTransport(options: {
   tryFetchBlobViaLan: LanBlobFetchCallback;
-  getSyncMode: () => "auto" | "lanOnly" | "wanOnly";
 }) {
   lanBlobFetcher = options.tryFetchBlobViaLan;
-  currentSyncModeGetter = options.getSyncMode;
 }
 
 export function notifyRelayReady(payload: { library_id?: string | number; item_id?: string | number; sha256?: string; download_url?: string }) {
@@ -1375,19 +1372,15 @@ export async function ensureSharedItemLocalFile(
 
   const lib = await getStoredLibrary(libraryId);
   const pinned = Boolean(lib?.pinned);
-  const mode = currentSyncModeGetter();
   const targetCasPath = getCasBlobPath(item.sha256);
 
-  // 3. LAN 优先直传（0 OSS 流量）
-  if (mode !== "wanOnly" && lanBlobFetcher) {
+  // 3. LAN 优先直传（0 OSS 流量），不可达时自动回落 WAN
+  if (lanBlobFetcher) {
     const viaLan = await lanBlobFetcher(libraryId, item.sha256, targetCasPath, signal).catch(() => null);
     if (viaLan) {
       await registerCasBlob(item.sha256, viaLan.sizeBytes, pinned);
       await markItemSourceState(item.id, "cached");
       return { filePath: targetCasPath, item: { ...item, sourceState: "cached" }, via: "lan" };
-    }
-    if (mode === "lanOnly") {
-      throw Object.assign(new Error("当前设置为「仅局域网直传」，源设备不在同局域网或不可达"), { status: 503, code: "LAN_UNREACHABLE" });
     }
   }
 

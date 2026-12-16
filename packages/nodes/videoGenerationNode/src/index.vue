@@ -1016,7 +1016,7 @@ nodeTools.register({
     signal?.throwIfAborted();
     const { prompt: promptValue, ...configPatch } = args;
     const configResult = await applyVideoConfig(configPatch, signal, true);
-    if (promptValue !== undefined) {
+    if (promptValue !== undefined && (promptValue.trim().length > 0 || !data.value.prompt.trim())) {
       data.value.prompt = promptValue;
       data.value.promptModel = promptValue.split("\n").map((text) => [{ type: "Write", text }]);
     }
@@ -1066,6 +1066,8 @@ nodeTools.register({
   async execute({ clips }, { signal }) {
     signal?.throwIfAborted();
     if (!data.value.retake) throw new Error("当前节点未处于片段重拍模式");
+    await nextTick();
+    signal?.throwIfAborted();
     if (sourceFile.value) await ensureSourceDuration(signal);
     signal?.throwIfAborted();
     if (clips === undefined) return serializeRetakeClips();

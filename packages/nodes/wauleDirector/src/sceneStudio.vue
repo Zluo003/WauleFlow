@@ -4084,7 +4084,19 @@ function receiveAiProgress(event: CreationProgress) {
   // 引导交给模型的那一刻立刻拆分回复：先把攒着的进度落到前一段，后面的进展进新的一段。
   if (event.type === "steered") { flushAiProgress(); splitForSteering(event.ids); return; }
   const key = event.type === "tool" || event.type === "text" || event.type === "thinking" || event.type === "image" || event.type === "question" ? `${event.type}:${event.id}` : event.type === "status" && event.warning ? `warning:${event.message}` : event.type;
-  pendingAiProgress.set(key, event);
+  const previous = pendingAiProgress.get(key);
+  if (event.type === "tool" && previous?.type === "tool") {
+    pendingAiProgress.set(key, {
+      ...previous,
+      ...event,
+      label: event.label || previous.label,
+      args: event.args !== undefined ? event.args : previous.args,
+      detail: event.detail !== undefined ? event.detail : event.status === "success" ? undefined : previous.detail,
+      result: event.result !== undefined ? event.result : previous.result,
+    });
+  } else {
+    pendingAiProgress.set(key, event);
+  }
   aiProgressFrame ||= requestAnimationFrame(flushAiProgress);
 }
 function clearAiTimers() {

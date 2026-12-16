@@ -21,6 +21,18 @@ export const pluginDevelopmentSchema = z.strictObject({
 }).refine(input => input.action === "guide" ? !!input.type && !input.path : !!input.path && !input.type,
   "guide 只需 type，其他操作只需项目目录 path");
 
+function isBlankValue(value: unknown) {
+  return value === null || (typeof value === "string" && !value.trim());
+}
+
+export function preparePluginDevelopmentArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  if (isBlankValue(args.type)) delete args.type;
+  if (isBlankValue(args.path)) delete args.path;
+  return args;
+}
+
 export const pluginManifestSchema = z.strictObject({
   type: z.enum(["node", "tool"]),
   name: z.string().max(96).regex(/^[a-z][a-zA-Z0-9]*$/),

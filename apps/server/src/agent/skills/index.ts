@@ -1,6 +1,6 @@
 import { t } from "@/lib/i18n";
 import { existsSync, lstat, mkdir, mkdtemp, readdir, readFile, readFileSync, realpath, rename, rm, stat, writeFile } from "@wauleflow/file";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadSkills, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { SkillContext, SkillInstallRequest, SkillInstallResult, SkillLocation, SkillPatchEdit, SkillPatchResult, SkillScope } from "@wauleflow/tools-scaffold/runtime";
 import conf from "@/utils/conf";
@@ -229,7 +229,14 @@ async function loadInstallSourceFiles(cwd: string, source: string, signal?: Abor
     return { files: new Map<string, Uint8Array>([["SKILL.md", bytes]]), sourceHint: fileName };
   }
   const workspaceRoot = await realpath(cwd);
-  const { path: targetPath } = await resolveWorkspacePath(workspaceRoot, trimmed);
+  let relativeSource = trimmed;
+  if (isAbsolute(trimmed)) {
+    const resolved = resolve(trimmed);
+    const rawRoot = resolve(cwd);
+    if (isWithin(workspaceRoot, resolved)) relativeSource = relative(workspaceRoot, resolved);
+    else if (isWithin(rawRoot, resolved)) relativeSource = relative(rawRoot, resolved);
+  }
+  const { path: targetPath } = await resolveWorkspacePath(workspaceRoot, relativeSource);
   const info = await lstat(targetPath);
   if (info.isSymbolicLink()) throw new Error("不支持符号链接路径");
   if (info.isDirectory()) {
@@ -263,7 +270,9 @@ export function createSkillContext(cwd: string): SkillContext {
     if (create && !skill && targetScope === "global" && isBuiltin(request.name)) {
       throw new Error("不能使用与内置技能相同的名称，请更换技能名称");
     }
-    const root = await realpath(targetScope === "workspace" ? cwd : dirname(conf.path));
+    const rootCandidate = targetScope === "workspace" ? cwd : dirname(conf.path);
+    if (create && targetScope === "global") await mkdir(rootCandidate, { recursive: true });
+    const root = await realpath(rootCandidate);
     const { path: scopeDirectory } = await resolveWorkspacePath(root, targetScope === "workspace" ? "skill" : "skills", true);
     const baseDirectory = skill?.baseDir ?? join(scopeDirectory, request.name);
     if (!isWithin(scopeDirectory, baseDirectory)) throw new Error("技能目录超出指定范围");

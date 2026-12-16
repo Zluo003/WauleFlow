@@ -61,7 +61,7 @@ import {
   stopPeerTransferServer,
 } from "./transfer";
 
-export type PeerSyncMode = "auto" | "lanOnly" | "wanOnly";
+export type PeerSyncMode = "auto";
 export type PeerReceivePolicy = "ask" | "autoAccept" | "teamOnly";
 
 export type TrustedPeerDevice = {
@@ -123,9 +123,17 @@ const defaultPeerConfig: PeerSyncConfig = {
 const inboxEventClients = new Set<Response>();
 let initialized = false;
 
+export function normalizePeerSyncSettings(settings: Record<string, unknown>): boolean {
+  const peerSync = settings.peerSync;
+  if (!peerSync || typeof peerSync !== "object" || Array.isArray(peerSync)) return false;
+  const record = peerSync as Record<string, unknown>;
+  if (record.mode === "auto") return false;
+  record.mode = "auto";
+  return true;
+}
+
 export function getPeerSyncConfig(): PeerSyncConfig {
   const saved = conf.get("settings", {}).peerSync as Partial<PeerSyncConfig> | undefined;
-  const mode: PeerSyncMode = saved?.mode === "lanOnly" || saved?.mode === "wanOnly" ? saved.mode : "auto";
   const receivePolicy: PeerReceivePolicy = saved?.receivePolicy === "autoAccept" || saved?.receivePolicy === "teamOnly"
     ? saved.receivePolicy
     : "ask";
@@ -138,18 +146,18 @@ export function getPeerSyncConfig(): PeerSyncConfig {
     : [];
   return {
     enabled: saved?.enabled !== false,
-    mode,
+    mode: "auto",
     peerPort,
     receivePolicy,
     trustedDevices,
   };
 }
 
-export async function savePeerSyncConfig(patch: Partial<PeerSyncConfig>): Promise<PeerSyncConfig> {
+export async function savePeerSyncConfig(patch: Partial<Omit<PeerSyncConfig, "mode">> & { mode?: unknown }): Promise<PeerSyncConfig> {
   const current = getPeerSyncConfig();
   const next: PeerSyncConfig = {
     enabled: typeof patch.enabled === "boolean" ? patch.enabled : current.enabled,
-    mode: patch.mode === "auto" || patch.mode === "lanOnly" || patch.mode === "wanOnly" ? patch.mode : current.mode,
+    mode: "auto",
     peerPort: typeof patch.peerPort === "number" && Number.isInteger(patch.peerPort) && patch.peerPort >= 1024 && patch.peerPort <= 65535
       ? patch.peerPort
       : current.peerPort,
@@ -200,7 +208,7 @@ async function tryFetchBlobViaLan(
   signal?: AbortSignal,
 ) {
   const config = getPeerSyncConfig();
-  if (!config.enabled || config.mode === "wanOnly") return null;
+  if (!config.enabled) return null;
   const lanPeers = listDiscoveredLanPeers();
   const session = await getStoredSession();
   const cloudPeers = await fetchCloudOnlinePeers(signal).catch(() => []);
@@ -268,18 +276,12 @@ export async function applyPeerRuntimeState(): Promise<void> {
   }
 
   let activePort = config.peerPort;
-  if (config.mode !== "wanOnly") {
-    try {
-      activePort = await startPeerTransferServer(config.peerPort);
-    } catch (error) {
-      console.warn(`协作局域网服务端口 ${config.peerPort} 启动失败：`, error);
-    }
-    await startLanDiscovery({ peerPort: activePort, userId: session.userId });
-  } else {
-    stopLanDiscovery();
-    await stopPeerTransferServer();
+  try {
+    activePort = await startPeerTransferServer(config.peerPort);
+  } catch (error) {
+    console.warn(`协作局域网服务端口 ${config.peerPort} 启动失败：`, error);
   }
-
+  await startLanDiscovery({ peerPort: activePort, userId: session.userId });
   startCloudSignal(activePort);
 }
 
@@ -320,7 +322,6 @@ export async function initializePeerSyncRuntime(): Promise<void> {
 
   configureSharedAssetsTransport({
     tryFetchBlobViaLan,
-    getSyncMode: () => getPeerSyncConfig().mode,
   });
 
   onCloudSignalEvent(event => {
@@ -460,7 +461,7 @@ export async function listMergedPeers(signal?: AbortSignal): Promise<{
   const config = getPeerSyncConfig();
   const session = await getStoredSession();
   const trustedSet = new Set(config.trustedDevices.map(item => item.deviceId));
-  const lanList = config.mode === "wanOnly" ? [] : listDiscoveredLanPeers();
+  const lanList = listDiscoveredLanPeers();
   const { peers: cloudList, contacts: cloudContacts } = await fetchCloudCollabPresence(signal).catch(() => ({ peers: [], contacts: [] }));
 
   const mergedMap = new Map<string, MergedPeerInfo>();
@@ -536,32 +537,30 @@ export async function listMergedPeers(signal?: AbortSignal): Promise<{
   }));
 
   // 2. 主动探测云端在线设备上报的私网地址，避免局域网重连后因广播包尚未到达而滞留为 WAN 在线
-  if (config.mode !== "wanOnly") {
-    const localIpSet = new Set(getLocalPrivateIpv4Addresses());
-    await Promise.all([...mergedMap.values()].map(async peer => {
-      if (peer.channel === "lan" || !peer.online) return;
-      const hint = cloudLanAddrsByDevice.get(peer.deviceId);
-      if (!hint) return;
-      for (const addr of hint.addrs) {
-        if (!isPrivateLanIpv4(addr) || localIpSet.has(addr)) continue;
-        const probe = await probeLanPeer(addr, hint.port, 600);
-        if (!probe.reachable) continue;
-        if (probe.deviceId && probe.deviceId !== peer.deviceId) continue;
-        if (probe.userId !== undefined && peer.userId && probe.userId !== peer.userId) {
-          // 目标设备已切换账号，绝不视为原团队成员在线
-          peer.online = false;
-          peer.channel = "offline";
-          peer.lanIp = undefined;
-          break;
-        }
-        peer.channel = "lan";
-        peer.lanIp = addr;
-        peer.peerPort = hint.port;
-        peer.rttMs = probe.rttMs;
+  const localIpSet = new Set(getLocalPrivateIpv4Addresses());
+  await Promise.all([...mergedMap.values()].map(async peer => {
+    if (peer.channel === "lan" || !peer.online) return;
+    const hint = cloudLanAddrsByDevice.get(peer.deviceId);
+    if (!hint) return;
+    for (const addr of hint.addrs) {
+      if (!isPrivateLanIpv4(addr) || localIpSet.has(addr)) continue;
+      const probe = await probeLanPeer(addr, hint.port, 600);
+      if (!probe.reachable) continue;
+      if (probe.deviceId && probe.deviceId !== peer.deviceId) continue;
+      if (probe.userId !== undefined && peer.userId && probe.userId !== peer.userId) {
+        // 目标设备已切换账号，绝不视为原团队成员在线
+        peer.online = false;
+        peer.channel = "offline";
+        peer.lanIp = undefined;
         break;
       }
-    }));
-  }
+      peer.channel = "lan";
+      peer.lanIp = addr;
+      peer.peerPort = hint.port;
+      peer.rttMs = probe.rttMs;
+      break;
+    }
+  }));
 
   const all = [...mergedMap.values()].sort((a, b) => {
     const score = (p: MergedPeerInfo) => (p.channel === "lan" ? 2 : p.channel === "wan" ? 1 : 0);
@@ -709,7 +708,6 @@ export async function sendFileToPeer(params: {
   note?: string;
   signal?: AbortSignal;
 }): Promise<{ channel: "lan" | "wan"; deliveryId: string }> {
-  const config = getPeerSyncConfig();
   const realFile = await realpath(params.sourcePath);
   const info = await lstat(realFile);
   if (!info.isFile() || info.isSymbolicLink()) {
@@ -719,8 +717,8 @@ export async function sendFileToPeer(params: {
   const mimeType = params.mimeType?.trim() || inferMimeFromFilename(filename);
   const hashes = await computeFileHashes(realFile, params.signal);
 
-  // 1. 局域网优先直投（auto / lanOnly）：支持按设备或按用户自动查找局域网可达设备
-  if (config.mode !== "wanOnly" && (params.targetDeviceId || params.targetUserId)) {
+  // 1. 局域网优先直投：支持按设备或按用户自动查找局域网可达设备，失败后平滑回落 WAN 中转
+  if (params.targetDeviceId || params.targetUserId) {
     const discovered = listDiscoveredLanPeers();
     const candidates: { deviceId: string; userId?: number; ip: string; peerPort: number }[] = [];
     const seenCandidate = new Set<string>();
@@ -787,15 +785,10 @@ export async function sendFileToPeer(params: {
         const status = typeof error === "object" && error !== null && "status" in error
           ? Number((error as { status?: unknown }).status)
           : 0;
-        if (config.mode === "lanOnly" || status === 403) throw error;
-        // auto 模式 LAN 失败平滑降级 WAN OSS 中转
+        if (status === 403) throw error;
+        // LAN 直传失败平滑回落 WAN OSS 中转
       }
     }
-    if (config.mode === "lanOnly") {
-      throw Object.assign(new Error("当前设置为「仅局域网直传」，目标用户不在同局域网或当前离线；如需向离线用户发送请切换为「自动」或「仅跨网」"), { status: 503, code: "LAN_UNREACHABLE" });
-    }
-  } else if (config.mode === "lanOnly") {
-    throw Object.assign(new Error("当前设置为「仅局域网直传」，请选择局域网在线用户"), { status: 400 });
   }
 
   // 2. WAN 模式：100% 本地流式直传 OSS transit/relay/，再调纯 JSON /api/v1/collab/push

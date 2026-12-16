@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ToolPlugin } from "@wauleflow/tools-scaffold/runtime";
-import { sandboxRequestSchema } from "./schema";
+import { prepareSandboxArguments, sandboxRequestSchema } from "./schema";
 
 const configSchema = z.object({}).strict();
 
@@ -21,10 +21,11 @@ const plugin: ToolPlugin = {
         "JavaScript 使用 QuickJS，Python 仅提供随附标准库；不支持完整 Node.js、pip、本机程序或联网。遇到缺失依赖应说明限制，不将沙盒成功运行等同于完整技能验证。",
       ],
       parameters: z.toJSONSchema(sandboxRequestSchema, { io: "input", target: "draft-07" }),
+      prepareArguments: prepareSandboxArguments,
       executionMode: "sequential",
       execute(id, params, signal, onUpdate, context) {
         signal?.throwIfAborted();
-        return sandbox.execute(id, sandboxRequestSchema.parse(params), signal, onUpdate, context);
+        return sandbox.execute(id, sandboxRequestSchema.parse(prepareSandboxArguments(params)), signal, onUpdate, context);
       },
     }];
   },

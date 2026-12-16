@@ -83,7 +83,7 @@ import {
   pendingInvitationsCount,
   refreshAccountSession,
 } from "@/stores/accountSession";
-import { collabConfig, onlinePeerCount } from "@/stores/collaboration";
+import { onlinePeerCount } from "@/stores/collaboration";
 import { desktopUpdateAction, desktopUpdateSnapshot, hasDesktopUpdate } from "@/stores/desktopUpdate";
 
 defineProps<{ collapsed: boolean }>();
@@ -102,17 +102,12 @@ const balanceCaption = computed(() => {
 const balanceLabelTitle = computed(() => `${balanceCaption.value}：${formatMoney(displayAvailableBalance.value)}`);
 const accountDisplayTitle = computed(() => `${displayAccountName.value || accountSession.value.email} · ${balanceLabelTitle.value}`);
 
-const collabModeText = computed(() => {
-  const mode = collabConfig.value.mode;
-  if (mode === "lanOnly") return translate("仅局域网");
-  if (mode === "wanOnly") return translate("仅跨网");
-  return translate("自动协作");
-});
+const collabModeText = computed(() => translate("自动协作"));
 const collabStatusLabel = computed(() => onlinePeerCount.value > 0
   ? t`${collabModeText.value} · ${onlinePeerCount.value} 在线`
   : collabModeText.value);
 const collabSummaryTitle = computed(() => `${collabStatusLabel.value}（点击配置多设备协作与网络）`);
-const collabModeClass = computed(() => onlinePeerCount.value > 0 ? "online" : collabConfig.value.mode === "lanOnly" ? "lan" : "idle");
+const collabModeClass = computed(() => (onlinePeerCount.value > 0 ? "online" : "idle"));
 
 const updateDownloading = computed(() => desktopUpdateAction.value === "download"
   || (!!desktopUpdateSnapshot.value?.updating && !desktopUpdateSnapshot.value.updateReady));
@@ -187,7 +182,6 @@ onBeforeUnmount(() => {
       background: var(--el-text-color-placeholder);
 
       &.online { background: var(--el-color-success); }
-      &.lan { background: var(--el-color-primary); }
     }
 
     .pillText {

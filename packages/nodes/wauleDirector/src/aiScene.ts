@@ -299,7 +299,8 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
   }).refine(args => !!args.items?.length || args.id !== undefined, "单件给id，多件给items"), ({ items, ...single }) => {
     const objects = [...draft.objects];
     // 外层字段（不含id）是每一项的默认值；外层还给了id、items里又没有这件，就当多出来的一项。单件写法和items混着传也照做。
-    const { id: singleId, ...shared } = single;
+    const { id: singleId, ...rawShared } = single;
+    const shared = Object.fromEntries(Object.entries(rawShared).filter(([, value]) => value !== undefined)) as Partial<z.output<typeof updateItem>>;
     const list = items ? items.map(item => ({ ...shared, ...item })) : [];
     if (singleId !== undefined && !list.some(item => item.id === singleId)) list.unshift({ ...shared, id: singleId });
     const results = list.map(({ id, ...changes }) => {

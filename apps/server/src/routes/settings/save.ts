@@ -32,6 +32,7 @@ export default router.put("/", validateFields({ expectedRevision: z.number().int
     for (const field of forbiddenSettingFields) delete sanitized[field];
     u.removeLegacySettings(sanitized);
     u.cleanNodeMenuSettings(sanitized);
+    u.peerSync.normalizePeerSyncSettings(sanitized);
     u.conf.set("settings", sanitized);
     await u.mcpRuntime.reloadMcpRuntime();
     return {

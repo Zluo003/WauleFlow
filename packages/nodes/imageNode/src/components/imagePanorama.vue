@@ -114,10 +114,20 @@ async function generateProgrammatic(options?: {
     const shouldGenerate = options?.autoGenerate !== false;
     if (shouldGenerate) {
       const createdNode = findNode(nodeId);
+      const waitTool = async (toolName: string) => {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          for (const _entry of getNodeTools().list([nodeId], [toolName])) return;
+          options?.signal?.throwIfAborted();
+          await new Promise<void>(resolve => setTimeout(resolve, 40));
+        }
+      };
+      await waitTool("node:getConfig");
       await getNodeTools().call({ nodeId, name: "node:getConfig", args: {} }, options?.signal);
       if (!createdNode || findNode(nodeId) !== createdNode || !getEdges.value.some(edge => edge.id === edgeId && edge.source === id && edge.sourceHandle === "image" && edge.target === nodeId && edge.targetHandle === "in")) {
         throw new Error("新节点或原图连接已变化，请在新节点中检查后生成");
       }
+      await waitTool("node:generateImage");
       await getNodeTools().call({ nodeId, name: "node:generateImage", args: {} }, options?.signal);
     }
     return { nodeId, edgeId, mode: nextMode, ratio, status: shouldGenerate ? "generating" : "created" };

@@ -45,11 +45,11 @@ export function useMcpControl() {
   const workspaceStore = useWorkspaceStore();
   const calls = new Map<string, AbortController>();
   const readSettings = () => JSON.parse(JSON.stringify(settings.value, (key, value) => {
-    // 自定义鉴权头没有固定名称，保留头名并隐藏所有非空值。
-    if (key === "headers" && value && typeof value === "object" && !Array.isArray(value)) {
+    // 自定义鉴权头与环境变量没有固定名称，保留键名并隐藏所有非空值。
+    if ((key === "headers" || key === "env") && value && typeof value === "object" && !Array.isArray(value)) {
       return Object.fromEntries(Object.entries(value).map(([name, header]) => [name, header ? "[REDACTED]" : header]));
     }
-    return /(?:api.?key|token|password|secret)$/i.test(key) && value ? "[REDACTED]" : value;
+    return /(?:api.?key|access.?token|refresh.?token|token|password|secret|authorization)$/i.test(key) && value ? "[REDACTED]" : value;
   }));
   const getState = () => ({
     directory: null, canvasId: null, panel: router.currentRoute.value.path.slice(1), tools: [] as NodeToolInfo[],

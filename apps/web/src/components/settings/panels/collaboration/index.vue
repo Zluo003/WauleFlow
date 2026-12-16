@@ -5,15 +5,11 @@
     <section class="settingCard" aria-labelledby="transportModeTitle">
       <div class="cardHeader">
         <div>
-          <h3 id="transportModeTitle">传输与发现模式</h3>
-          <p class="cardDesc">控制多设备内容投送与共享素材库的路由策略；同局域网直传零云端流量消耗。</p>
+          <h3 id="transportModeTitle">传输与发现</h3>
+          <p class="cardDesc">默认自动局域网优先直连（零云端流量），跨网或不可达时自动回落云端中继。</p>
         </div>
-        <el-tag size="small" :type="form.mode === 'lanOnly' ? 'success' : form.mode === 'wanOnly' ? 'primary' : 'info'">
-          {{ modeSummary }}
-        </el-tag>
+        <el-tag size="small" type="info">自动（LAN 优先）</el-tag>
       </div>
-
-      <el-segmented v-model="form.mode" :options="modeOptions" :disabled="saving" block aria-label="协作传输模式" @change="persistConfig" />
 
       <div class="settingRow">
         <div class="rowInfo">
@@ -178,11 +174,6 @@ function startPeerPolling() {
 }
 
 const form = reactive<PeerCollabConfig>({ ...collabConfig.value });
-const modeOptions = [
-  { label: "自动（LAN 优先）", value: "auto" },
-  { label: "仅局域网（LAN）", value: "lanOnly" },
-  { label: "仅跨网（WAN）", value: "wanOnly" },
-];
 const loading = ref(false);
 const peersLoading = ref(false);
 const cacheLoading = ref(false);
@@ -190,12 +181,6 @@ const saving = ref(false);
 const clearing = ref(false);
 const errorMessage = ref("");
 const cacheStats = ref<SharedCacheStats>();
-
-const modeSummary = computed(() => form.mode === "lanOnly"
-  ? translate("离线内网直连")
-  : form.mode === "wanOnly"
-    ? translate("云端加速中转")
-    : translate("局域网优先 · 自动回落"));
 
 const cacheUsagePercent = computed(() => {
   const stats = cacheStats.value;

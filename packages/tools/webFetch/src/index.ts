@@ -9,7 +9,9 @@ const configSchema = z.object({
 const fetchSchema = z.object({ url: z.string().trim().min(1).max(8192).describe("公开 HTTP(S) 网页地址") }).strict();
 
 function parseUrl(value: string, base?: URL) {
-  const url = new URL(value, base);
+  let url: URL;
+  try { url = new URL(value, base); }
+  catch { throw new Error("网页地址格式无效，请提供完整的 HTTP(S) 网页地址"); }
   if (!["http:", "https:"].includes(url.protocol)) throw new Error("仅支持 HTTP(S) 网页地址");
   if (url.username || url.password) throw new Error("网页地址不能包含用户名或密码");
   url.hash = "";
@@ -104,7 +106,14 @@ const plugin: ToolPlugin = {
       async execute(_id, params, signal) {
         const { url } = fetchSchema.parse(params);
         const timeout = AbortSignal.timeout(config.timeoutMs);
-        const result = await fetchText(url, signal ? AbortSignal.any([signal, timeout]) : timeout);
+        let result: Awaited<ReturnType<typeof fetchText>>;
+        try {
+          result = await fetchText(url, signal ? AbortSignal.any([signal, timeout]) : timeout);
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (timeout.aborted) throw new Error("读取网页超时，请稍后重试", { cause: error });
+          throw error;
+        }
         const text = result.html ? htmlText(result.content) : result.content;
         const truncated = result.truncated || text.length > config.maxChars;
         return {

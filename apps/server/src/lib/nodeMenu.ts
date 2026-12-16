@@ -14,6 +14,13 @@ export type StoredNodeMenuItem = string | { type: string; alias?: string; hidden
   hidden?: true;
 };
 
+// 图片、视频、音频为空媒体承载节点，统一经由「上传」/拖拽/粘贴/素材库或工具输出创建，不进入新建节点菜单。
+export const excludedNodeMenuTypes: ReadonlySet<string> = new Set([
+  "remote-imageNode",
+  "remote-videoNode",
+  "remote-audioNode",
+]);
+
 export function normalizeNodeMenu(value: unknown): NodeMenuItem[] {
   if (!Array.isArray(value)) return [];
   const result: NodeMenuItem[] = [];
@@ -30,6 +37,7 @@ export function normalizeNodeMenu(value: unknown): NodeMenuItem[] {
     if (typeof item.type === "string" && item.type.trim()) {
       const rawType = item.type.trim();
       const type = rawType === "remote-yingMap" || rawType === "remote-trumanMap" ? "remote-wauleDirector" : rawType;
+      if (excludedNodeMenuTypes.has(type)) continue;
       const id = `node:${type}`;
       if (ids.has(id)) continue;
       ids.add(id);
@@ -65,11 +73,17 @@ export function resolveNodeMenu(saved: NodeMenuItem[], nodes: { type: string; la
     }
   }
   updateLabels(items);
-  const order: Record<string, number> = { "remote-textNode": 0, "remote-imageNode": 1, "remote-videoNode": 2, "remote-audioNode": 3 };
+  const order: Record<string, number> = {
+    "remote-imageGenerationNode": 0,
+    "remote-videoGenerationNode": 1,
+    "remote-audioGenerationNode": 2,
+    "remote-textNode": 3,
+    "remote-wauleDirector": 4,
+  };
   // 逐帧拉片主要从视频节点工具栏创建，默认不进添加菜单；已保存的菜单配置仍以用户设置为准。
   const hiddenByDefault = new Set(["remote-frameAnalysisNode"]);
-  for (const node of [...nodes].sort((left, right) => (order[left.type] ?? 4) - (order[right.type] ?? 4) || left.type.localeCompare(right.type))) {
-    if (existing.has(node.type)) continue;
+  for (const node of [...nodes].sort((left, right) => (order[left.type] ?? 5) - (order[right.type] ?? 5) || left.type.localeCompare(right.type))) {
+    if (excludedNodeMenuTypes.has(node.type) || existing.has(node.type)) continue;
     existing.add(node.type);
     items.push({ id: `node:${node.type}`, type: node.type, label: node.label, hidden: hiddenByDefault.has(node.type) });
   }
@@ -79,7 +93,7 @@ export function resolveNodeMenu(saved: NodeMenuItem[], nodes: { type: string; la
 export function filterNodeMenu(items: NodeMenuItem[], nodeTypes: ReadonlySet<string>): NodeMenuItem[] {
   return items.flatMap((item): NodeMenuItem[] => {
     if (item.hidden) return [];
-    if (item.type) return nodeTypes.has(item.type) ? [{ ...item }] : [];
+    if (item.type) return !excludedNodeMenuTypes.has(item.type) && nodeTypes.has(item.type) ? [{ ...item }] : [];
     const children = filterNodeMenu(item.children ?? [], nodeTypes);
     return children.length ? [{ ...item, children }] : [];
   });

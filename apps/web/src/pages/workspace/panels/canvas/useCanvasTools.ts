@@ -1,7 +1,7 @@
 import { nextTick, watch, type Ref } from "vue";
 import axios from "axios";
 import { getRectOfNodes, useVueFlow, type GraphNode, type Node, type XYPosition } from "@vue-flow/core";
-import { getAssetOutputs, uploadNodeFile, useNodeEvent, useNodeToolsContext, validateConnection, type NodeOutput } from "@wauleflow/nodes-scaffold/runtime";
+import { getAssetOutputs, sanitizeNodeToolArgs, uploadNodeFile, useNodeEvent, useNodeToolsContext, validateConnection, z, type NodeOutput } from "@wauleflow/nodes-scaffold/runtime";
 import { canvasSchemas, isNodeToolAllowed, type BatchCanvasStep, type CanvasContext, type CanvasToolCall } from "@wauleflow/tool-canvas/runtime";
 import { asrRequestSchema } from "@wauleflow/tools-scaffold/runtime";
 import { isBrowserAudioAsrSupported, transcribeBrowserAudio } from "@wauleflow/asr";
@@ -21,6 +21,77 @@ interface AssetEntry {
   path: string;
   type: "file" | "directory";
   children?: AssetEntry[];
+}
+
+const canvasJsonSchemaCache = new Map<string, Record<string, unknown>>();
+
+function getCanvasToolJsonSchema(name: string): Record<string, unknown> | undefined {
+  if (!Object.hasOwn(canvasSchemas, name)) return undefined;
+  let cached = canvasJsonSchemaCache.get(name);
+  if (!cached) {
+    const schema = canvasSchemas[name as keyof typeof canvasSchemas];
+    cached = z.toJSONSchema(schema, { io: "input", target: "draft-07" }) as Record<string, unknown>;
+    canvasJsonSchemaCache.set(name, cached);
+  }
+  return cached;
+}
+
+function normalizeCanvasCallArgs(name: string, rawArgs: unknown): Record<string, unknown> {
+  const base = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+  const schema = getCanvasToolJsonSchema(name);
+  const sanitized = schema ? sanitizeNodeToolArgs(schema, base) : base;
+  const result = sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)
+    ? sanitized as Record<string, unknown>
+    : {};
+  if (name === "nodeTools" && (result.args === null || result.args === undefined)) {
+    result.args = {};
+  } else if (name === "batchCanvas" && Array.isArray(result.steps)) {
+    result.steps = result.steps.map(step => {
+      if (step && typeof step === "object" && !Array.isArray(step) && (step as Record<string, unknown>).op === "nodeTools") {
+        const record = step as Record<string, unknown>;
+        if (record.args === null || record.args === undefined) return { ...record, args: {} };
+      }
+      return step;
+    });
+  }
+  return result;
+}
+
+function readStyleObject(style: unknown): Record<string, string> {
+  return style && typeof style === "object" && !Array.isArray(style) ? { ...(style as Record<string, string>) } : {};
+}
+
+function extractAxiosErrorMessage(error: unknown): string | undefined {
+  if (!axios.isAxiosError(error)) return undefined;
+  const raw = error.response?.data;
+  if (!raw) return undefined;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+    try {
+      const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { message?: unknown };
+      if (typeof parsed?.message === "string" && parsed.message.trim()) return parsed.message;
+    } catch { /* 非 JSON 二进制错误体 */ }
+    return undefined;
+  }
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw) as { message?: unknown };
+      if (typeof parsed?.message === "string" && parsed.message.trim()) return parsed.message;
+    } catch { /* 普通文本响应 */ }
+    return raw.trim() || undefined;
+  }
+  const message = (raw as { message?: unknown }).message;
+  return typeof message === "string" && message.trim() ? message : undefined;
+}
+
+function formatCanvasError(error: unknown, fallback = "画布操作失败"): string {
+  const apiMessage = extractAxiosErrorMessage(error);
+  if (apiMessage) return apiMessage;
+  if (error instanceof z.ZodError) {
+    const details = error.issues.slice(0, 6).map(issue => `${issue.path.length ? `${issue.path.join(".")}：` : ""}${issue.message}`).join("；");
+    return details ? `参数校验失败：${details}` : "参数校验失败";
+  }
+  return error instanceof Error && error.message ? error.message : fallback;
 }
 
 function outputExtension(output: NodeOutput) {
@@ -198,28 +269,30 @@ export function useCanvasTools(options: {
         try {
           workspaceSignal.throwIfAborted();
           signal?.throwIfAborted();
-          if (request.name !== "switchCanvas" && Object.hasOwn(canvasSchemas, request.name) && request.args.canvasId !== undefined) {
-            const { canvasId: targetId, ...args } = request.args;
+          const normalizedArgs = normalizeCanvasCallArgs(request.name, request.args);
+          const normalizedRequest: CanvasToolCall = { name: request.name, args: normalizedArgs };
+          if (normalizedRequest.name !== "switchCanvas" && Object.hasOwn(canvasSchemas, normalizedRequest.name) && normalizedRequest.args.canvasId !== undefined) {
+            const { canvasId: targetId, ...args } = normalizedRequest.args;
             if (typeof targetId !== "string" || !targetId || targetId.length > 256) throw new Error("画布 ID 无效");
             const targetSignal = AbortSignal.any([workspaceSignal, ...(signal ? [signal] : [])]);
             const target = await options.resolveCanvasContext?.(targetId, targetSignal);
             targetSignal.throwIfAborted();
             if (!target) throw new Error("目标画布不可用");
-            return await target.call({ name: request.name, args }, targetSignal);
+            return await target.call({ name: normalizedRequest.name, args }, targetSignal);
           }
-          if (redirected) return await redirected.call(request, signal);
+          if (redirected) return await redirected.call(normalizedRequest, signal);
           canvasSignal.throwIfAborted();
           // ACT: 转写按音频时长运行，复用 ASR 的停滞与收尾超时，不套用画布操作的总时限。
-          callSignal = AbortSignal.any([workspaceSignal, ...(changesCanvas ? [] : [canvasSignal]), ...(request.name === "transcribeAudio" ? [] : [AbortSignal.timeout(request.name === "developPlugin" ? 360000 : 120000)]), ...(signal ? [signal] : [])]);
+          callSignal = AbortSignal.any([workspaceSignal, ...(changesCanvas ? [] : [canvasSignal]), ...(normalizedRequest.name === "transcribeAudio" ? [] : [AbortSignal.timeout(normalizedRequest.name === "developPlugin" ? 360000 : 120000)]), ...(signal ? [signal] : [])]);
           callSignal.throwIfAborted();
           const executionSignal = callSignal;
           const pending = callQueue.then(async () => {
             executionSignal.throwIfAborted();
             canvasSignal.throwIfAborted();
             id = options.getCanvasBinding().id;
-            const result = await execute(request, executionSignal, id);
+            const result = await execute(normalizedRequest, executionSignal, id);
             executionSignal.throwIfAborted();
-            if (!isCanvasRead(request.name) && !["selectNodes", "transcribeAudio", "developPlugin", "saveNodesToAssets"].includes(request.name)) await options.flushSave();
+            if (!isCanvasRead(normalizedRequest.name) && !["selectNodes", "transcribeAudio", "developPlugin", "saveNodesToAssets"].includes(normalizedRequest.name)) await options.flushSave();
             executionSignal.throwIfAborted();
             return result;
           });
@@ -253,9 +326,11 @@ export function useCanvasTools(options: {
           if (workspaceSignal.aborted) throw Object.assign(new Error("工作区已关闭或切换，本轮画布操作已停止"), { code: "WORKSPACE_UNAVAILABLE" });
           if (signal?.aborted) throw signal.reason;
           if (canvasSignal.aborted || callSignal?.aborted) {
-            throw Object.assign(new Error(error instanceof Error ? error.message : "画布已不可用，请重新发送消息"), { code: "CANVAS_UNAVAILABLE" });
+            throw Object.assign(new Error(formatCanvasError(error, "画布已不可用，请重新发送消息")), { code: "CANVAS_UNAVAILABLE" });
           }
-          throw error;
+          const formatted = formatCanvasError(error);
+          if (error instanceof Error && error.message === formatted) throw error;
+          throw new Error(formatted, { cause: error });
         } finally {
           callSignal?.removeEventListener("abort", cancel);
         }
@@ -311,7 +386,7 @@ export function useCanvasTools(options: {
   async function resizeNodesAction(resizes: { nodeId: string; width: number; height: number }[]) {
     const targets = resizes.map(item => ({ item, node: findNode(item.nodeId) }));
     for (const { item, node } of targets) {
-      const style = typeof node.style === "function" ? node.style(node) : node.style;
+      const style = readStyleObject(typeof node.style === "function" ? node.style(node) : node.style);
       flow.updateNode(item.nodeId, {
         style: { ...style, width: `${item.width}px`, height: `${item.height}px` },
       });
@@ -512,7 +587,7 @@ export function useCanvasTools(options: {
     const bounds = measureNodesBounds(groups);
     const parentNode = groups.every(node => node.parentNode === first.parentNode) ? first.parentNode : undefined;
     const parentPosition = flow.findNode(parentNode)?.computedPosition ?? { x: 0, y: 0 };
-    const style = typeof first.style === "function" ? first.style(first) : first.style;
+    const style = readStyleObject(typeof first.style === "function" ? first.style(first) : first.style);
     const merged: GraphNode = {
       ...first,
       parentNode,
@@ -550,7 +625,7 @@ export function useCanvasTools(options: {
     const group = findNode(args.groupId);
     if (group.type !== "canvasGroup") throw new Error(`节点 ${args.groupId} 不是分组节点`);
     const existing = typeof group.style === "function" ? group.style(group) : group.style;
-    const nextStyle: Record<string, string> = { ...(existing as Record<string, string> | undefined) };
+    const nextStyle: Record<string, string> = readStyleObject(existing);
     if (args.color !== undefined) nextStyle["--groupColor"] = args.color;
     if (args.opacity !== undefined) nextStyle["--groupOpacity"] = `${args.opacity}%`;
     if (args.width !== undefined) nextStyle.width = `${args.width}px`;
@@ -603,8 +678,7 @@ export function useCanvasTools(options: {
         const prefix = parts.slice(0, index + 1).join("/");
         await axios.post("/api/assets/mkdir", { path: prefix }, { signal }).catch(error => {
           const code = axios.isAxiosError(error) ? (error.response?.data as { data?: { code?: string } } | undefined)?.data?.code : undefined;
-          const status = axios.isAxiosError(error) ? error.response?.status : undefined;
-          if (code === "EEXIST" || status === 409) return;
+          if (code === "EEXIST") return;
           throw error;
         });
       }
@@ -667,7 +741,7 @@ export function useCanvasTools(options: {
     const baseX = existing.length ? Math.max(...existing.map(node => (Number.isFinite(node.computedPosition?.x) ? node.computedPosition.x : node.position.x) + (node.dimensions.width || 320))) + 80 : 120;
     const baseY = existing.length ? Math.min(...existing.map(node => (Number.isFinite(node.computedPosition?.y) ? node.computedPosition.y : node.position.y))) : 120;
     const createdNodes: Node[] = [];
-    const uploadedPaths: string[] = [];
+    const uploadedNodeIds: string[] = [];
     let committed = false;
 
     try {
@@ -692,6 +766,7 @@ export function useCanvasTools(options: {
         const file = new File([buffer], fileName, { type: contentType });
         const { mimeType, kind, type } = getCanvasFileType(file);
         if (!kind || !type) throw new Error(`${fileName}：该文件类型暂不支持导入画布`);
+        if (kind !== "text" && !buffer.byteLength) throw new Error(`${fileName}：媒体文件不能为空`);
         if (!options.availableNodes.value.some(node => node.type === type)) throw new Error(`${fileName}：请先启用对应的基础节点 ${type}`);
         const id = crypto.randomUUID();
         const position = nodePosition(item.position ?? { x: baseX + (index % 3) * 380, y: baseY + Math.floor(index / 3) * 320 });
@@ -706,7 +781,7 @@ export function useCanvasTools(options: {
           });
         } else {
           const copiedPath = await uploadNodeFile(workspaceFiles, id, file);
-          uploadedPaths.push(copiedPath);
+          uploadedNodeIds.push(id);
           const output: NodeOutput = {
             dataType: kind === "image" ? "IMAGE" : kind === "audio" ? "AUDIO" : "VIDEO",
             value: { url: copiedPath, mimeType },
@@ -728,8 +803,8 @@ export function useCanvasTools(options: {
       const createdIds = createdNodes.map(node => node.id);
       return { nodeIds: createdIds, nodes: createdIds.map(id => nodeInfo(id).node) };
     } finally {
-      if (!committed && uploadedPaths.length) {
-        await Promise.allSettled(uploadedPaths.map(path => workspaceFiles.remove(path)));
+      if (!committed && uploadedNodeIds.length) {
+        await Promise.allSettled(uploadedNodeIds.map(nodeId => workspaceFiles.remove(`assets/${nodeId}`, true)));
       }
     }
   }
@@ -749,71 +824,77 @@ export function useCanvasTools(options: {
     for (const [index, step] of args.steps.entries()) {
       signal.throwIfAborted();
       let result: unknown;
-      switch (step.op) {
-        case "addNode": {
-          const added = await addNodeAction({ type: step.type, position: step.position, label: step.label }, signal);
-          if (step.alias) aliases.set(step.alias, added.node.id);
-          result = added;
-          break;
-        }
-        case "connectNodes": {
-          result = await connectNodesAction(step.connections.map(connection => ({
-            ...connection,
-            source: resolveRef(connection.source),
-            target: resolveRef(connection.target),
-          })));
-          break;
-        }
-        case "moveNodes": {
-          result = await moveNodesAction(step.moves.map(move => ({ ...move, nodeId: resolveRef(move.nodeId) })));
-          break;
-        }
-        case "renameNodes": {
-          result = await renameNodesAction(step.renames.map(rename => ({ ...rename, nodeId: resolveRef(rename.nodeId) })));
-          break;
-        }
-        case "resizeNodes": {
-          result = await resizeNodesAction(step.resizes.map(resize => ({ ...resize, nodeId: resolveRef(resize.nodeId) })));
-          break;
-        }
-        case "deleteNodes": {
-          result = await deleteNodesAction(step.nodeIds.map(resolveRef), signal);
-          break;
-        }
-        case "deleteEdges": {
-          result = await deleteEdgesAction(step.edgeIds);
-          break;
-        }
-        case "groupNodes": {
-          const grouped = await groupNodesAction({
-            nodeIds: step.nodeIds.map(resolveRef),
-            label: step.label,
-            color: step.color,
-            opacity: step.opacity,
-          }, signal);
-          if (step.alias) aliases.set(step.alias, grouped.groupId);
-          result = grouped;
-          break;
-        }
-        case "ungroupNodes": {
-          result = await ungroupNodesAction(step.groupIds.map(resolveRef), signal);
-          break;
-        }
-        case "arrangeNodes": {
-          result = await arrangeNodesAction(step.nodeIds.map(resolveRef), step.mode, signal);
-          break;
-        }
-        case "nodeTools": {
-          if (!isNodeToolAllowed(step.name, agentNodeToolPermissions.value)) {
-            throw new Error(`Agent 已禁止调用节点函数 ${step.name}，请在顶部节点工具控制中调整权限`);
+      try {
+        switch (step.op) {
+          case "addNode": {
+            const added = await addNodeAction({ type: step.type, position: step.position, label: step.label }, signal);
+            if (step.alias) aliases.set(step.alias, added.node.id);
+            result = added;
+            break;
           }
-          const targetId = resolveRef(step.nodeId);
-          findNode(targetId);
-          await nextTick();
-          await waitForNodeToolRegistration(targetId, step.name, signal);
-          result = await getNodeTools().call({ nodeId: targetId, name: step.name, args: step.args }, signal);
-          break;
+          case "connectNodes": {
+            result = await connectNodesAction(step.connections.map(connection => ({
+              ...connection,
+              source: resolveRef(connection.source),
+              target: resolveRef(connection.target),
+            })));
+            break;
+          }
+          case "moveNodes": {
+            result = await moveNodesAction(step.moves.map(move => ({ ...move, nodeId: resolveRef(move.nodeId) })));
+            break;
+          }
+          case "renameNodes": {
+            result = await renameNodesAction(step.renames.map(rename => ({ ...rename, nodeId: resolveRef(rename.nodeId) })));
+            break;
+          }
+          case "resizeNodes": {
+            result = await resizeNodesAction(step.resizes.map(resize => ({ ...resize, nodeId: resolveRef(resize.nodeId) })));
+            break;
+          }
+          case "deleteNodes": {
+            result = await deleteNodesAction(step.nodeIds.map(resolveRef), signal);
+            break;
+          }
+          case "deleteEdges": {
+            result = await deleteEdgesAction(step.edgeIds);
+            break;
+          }
+          case "groupNodes": {
+            const grouped = await groupNodesAction({
+              nodeIds: step.nodeIds.map(resolveRef),
+              label: step.label,
+              color: step.color,
+              opacity: step.opacity,
+            }, signal);
+            if (step.alias) aliases.set(step.alias, grouped.groupId);
+            result = grouped;
+            break;
+          }
+          case "ungroupNodes": {
+            result = await ungroupNodesAction(step.groupIds.map(resolveRef), signal);
+            break;
+          }
+          case "arrangeNodes": {
+            result = await arrangeNodesAction(step.nodeIds.map(resolveRef), step.mode, signal);
+            break;
+          }
+          case "nodeTools": {
+            if (!isNodeToolAllowed(step.name, agentNodeToolPermissions.value)) {
+              throw new Error(`Agent 已禁止调用节点函数 ${step.name}，请在顶部节点工具控制中调整权限`);
+            }
+            const targetId = resolveRef(step.nodeId);
+            findNode(targetId);
+            await nextTick();
+            await waitForNodeToolRegistration(targetId, step.name, signal);
+            result = await getNodeTools().call({ nodeId: targetId, name: step.name, args: step.args }, signal);
+            break;
+          }
         }
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const createdSummary = aliases.size ? `（此前已创建节点：${JSON.stringify(Object.fromEntries(aliases))}）` : "";
+        throw new Error(`batchCanvas 第 ${index + 1} 步（${step.op}）失败：${formatCanvasError(error)}${createdSummary}`, { cause: error });
       }
       stepResults.push({ index, op: step.op, result });
     }
@@ -928,14 +1009,15 @@ export function useCanvasTools(options: {
       }
       case "fitCanvas": {
         const { nodeIds } = canvasSchemas.fitCanvas.parse(request.args);
-        nodeIds?.forEach(findNode);
+        const explicitNodeIds = nodeIds?.length ? nodeIds : undefined;
+        explicitNodeIds?.forEach(findNode);
         await nextTick();
         signal.throwIfAborted();
-        const targetIds = nodeIds ?? options.nodes.value.map(node => node.id);
+        const targetIds = explicitNodeIds ?? options.nodes.value.map(node => node.id);
         flow.updateNodeInternals(targetIds);
         const fitted = await flow.fitView({ nodes: targetIds, padding: 0.2, duration: 0 });
         signal.throwIfAborted();
-        return { fitted, nodeIds: nodeIds?.slice(0, 100), nodeCount: targetIds.length, truncated: (nodeIds?.length ?? 0) > 100, viewport: { ...flow.viewport.value } };
+        return { fitted, nodeIds: explicitNodeIds?.slice(0, 100), nodeCount: targetIds.length, truncated: (explicitNodeIds?.length ?? 0) > 100, viewport: { ...flow.viewport.value } };
       }
       case "duplicateNodes": {
         const args = canvasSchemas.duplicateNodes.parse(request.args);
@@ -981,6 +1063,9 @@ export function useCanvasTools(options: {
       case "nodeTools": {
         const args = canvasSchemas.nodeTools.parse(request.args);
         if (!isNodeToolAllowed(args.name, agentNodeToolPermissions.value)) throw new Error(`Agent 已禁止调用节点函数 ${args.name}，请在顶部节点工具控制中调整权限`);
+        findNode(args.nodeId);
+        await nextTick();
+        await waitForNodeToolRegistration(args.nodeId, args.name, signal);
         return getNodeTools().call(args, signal);
       }
       default: throw new Error(`未知画布操作：${request.name}`);

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ToolPlugin } from "@wauleflow/tools-scaffold/runtime";
-import { canvasOperations } from "./runtime";
+import { canvasOperations, prepareCanvasArguments } from "./runtime";
 
 const sequentialOperations = new Set(["addCanvas", "switchCanvas", "renameCanvas", "batchCanvas", "canvasHistory"]);
 
@@ -29,9 +29,10 @@ const plugin: ToolPlugin = {
       promptSnippet: "通过 canvasId 操作指定画布，优先直用初始快照/预载函数与 batchCanvas；不要直接修改画布 JSON。",
       promptGuidelines,
       parameters: z.toJSONSchema(operation.parameters, { io: "input", target: "draft-07" }),
+      prepareArguments: args => prepareCanvasArguments(operation.name, args),
       executionMode: sequentialOperations.has(operation.name) ? "sequential" : "parallel",
       async execute(_id, params, signal) {
-        const result = await canvas.call({ name: operation.name, args: operation.parameters.parse(params) }, signal);
+        const result = await canvas.call({ name: operation.name, args: operation.parameters.parse(prepareCanvasArguments(operation.name, params)) }, signal);
         return { content: [{ type: "text", text: JSON.stringify(result ?? null) }], details: result };
       },
     }));

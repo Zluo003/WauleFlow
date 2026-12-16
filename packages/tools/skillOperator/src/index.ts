@@ -13,6 +13,58 @@ const patchEditSchema = z.object({
   replaceAll: z.boolean().optional().describe("是否替换全部匹配项，默认 false（要求唯一匹配）"),
 }).strict();
 
+function isBlankString(value: unknown) {
+  return typeof value === "string" && !value.trim();
+}
+
+function normalizePatchEdits(raw: unknown): unknown {
+  let value = raw;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    try { value = JSON.parse(trimmed); }
+    catch { return raw; }
+  }
+  if (value && typeof value === "object" && !Array.isArray(value) && ("oldText" in value || "newText" in value)) {
+    value = [value];
+  }
+  if (!Array.isArray(value)) return value;
+  return value.map(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const record = { ...(item as Record<string, unknown>) };
+    if (record.replaceAll === null || isBlankString(record.replaceAll)) delete record.replaceAll;
+    return record;
+  });
+}
+
+function prepareSkillOperatorArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  const action = typeof args.action === "string" ? args.action : undefined;
+  for (const key of ["name", "displayName", "source", "scope", "path"] as const) {
+    if (args[key] === null || isBlankString(args[key])) delete args[key];
+  }
+  for (const key of ["offset", "limit"] as const) {
+    if (args[key] === null || isBlankString(args[key]) || args[key] === 0) delete args[key];
+  }
+  if (args.overwrite === null || isBlankString(args.overwrite) || (action && action !== "install" && args.overwrite === false)) {
+    delete args.overwrite;
+  }
+  if (args.content === null || (action && action !== "create" && action !== "update" && args.content === "")) {
+    delete args.content;
+  }
+  if (args.edits === null || isBlankString(args.edits)) {
+    delete args.edits;
+  } else if (action && action !== "patch" && Array.isArray(args.edits) && args.edits.length === 0) {
+    delete args.edits;
+  } else if (action === "patch" && args.edits !== undefined) {
+    const normalized = normalizePatchEdits(args.edits);
+    if (normalized === undefined) delete args.edits;
+    else args.edits = normalized;
+  }
+  return args;
+}
+
 const plugin: ToolPlugin = {
   validateConfig: config => configSchema.parse(config),
   createTools({ config, skills }) {
@@ -54,9 +106,10 @@ const plugin: ToolPlugin = {
         "已在当前上下文完整读取且适用的技能可以复用。简短说明采用的技能，遵循其阶段和用户要求；只有目录或旧对话摘要不算读取正文，文件不可读时说明缺项，不假称已读取。",
       ] : ["Skill 操作器的正文读取权限已关闭；list 仅提供目录，不代表已经读取或采用技能。"],
       parameters: z.toJSONSchema(requestSchema, { io: "input", target: "draft-07" }),
+      prepareArguments: prepareSkillOperatorArguments,
       executionMode: "sequential",
       async execute(_id, params, signal) {
-        const parsed = requestSchema.parse(params);
+        const parsed = requestSchema.parse(prepareSkillOperatorArguments(params));
         const action = parsed.action;
         const name = parsed.name?.trim() || undefined;
         const displayName = parsed.displayName?.trim() || undefined;

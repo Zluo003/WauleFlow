@@ -33,6 +33,37 @@ export const browserActionSchema = z.discriminatedUnion("action", [
 
 export type BrowserAction = z.infer<typeof browserActionSchema>;
 export type BrowserConfig = z.infer<typeof browserConfigSchema>;
+
+const actionAllowedKeys = new Map<string, Set<string>>(
+  browserActionSchema.options.map(option => [option.shape.action.value, new Set(Object.keys(option.shape))]),
+);
+
+function isBlankValue(value: unknown) {
+  return value === null || (typeof value === "string" && !value.trim());
+}
+
+function isUnusedActionPlaceholder(value: unknown) {
+  return value === undefined || isBlankValue(value) || value === 0 || value === false
+    || (Array.isArray(value) && value.length === 0);
+}
+
+export function prepareBrowserActionArguments(input: unknown): unknown {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const args = { ...(input as Record<string, unknown>) };
+  const action = typeof args.action === "string" ? args.action : undefined;
+  const allowed = action ? actionAllowedKeys.get(action) : undefined;
+  if (allowed) {
+    for (const key of Object.keys(args)) {
+      if (!allowed.has(key) && isUnusedActionPlaceholder(args[key])) delete args[key];
+    }
+  }
+  if ("browserSessionId" in args && isBlankValue(args.browserSessionId)) delete args.browserSessionId;
+  if ((action === "open" || action === "newTab") && "url" in args && isBlankValue(args.url)) delete args.url;
+  if (action === "closeTab" && "tabId" in args && isBlankValue(args.tabId)) delete args.tabId;
+  if ((action === "snapshot" || action === "read" || action === "tabs") && "offset" in args && isBlankValue(args.offset)) delete args.offset;
+  if (action === "scroll" && "amount" in args && (args.amount === 0 || isBlankValue(args.amount))) delete args.amount;
+  return args;
+}
 const pointerFields = { x: z.number().min(0).max(100000), y: z.number().min(0).max(100000) };
 const button = z.enum(["left", "right", "middle"]).default("left");
 const clickCount = z.union([z.literal(1), z.literal(2)]).default(1);

@@ -408,7 +408,7 @@ async function enhanceResult(result: AnalysisResult, workspace: WorkspaceFiles, 
       applied = true;
     });
   } finally {
-    if (!applied) await workspace.remove(annotated.manifest);
+    if (!applied) await workspace.remove(annotated.manifest).catch(() => {});
   }
 }
 
@@ -441,7 +441,7 @@ async function executeAiSummary(options: {
     }
   }
   if (!model) throw new Error("请先选择支持图片理解的语言模型");
-  if (options.focus !== undefined) {
+  if (options.focus !== undefined && (options.focus.trim().length > 0 || !settings.focus.trim())) {
     if (options.focus.trim().length > 2000) throw new Error("分析重点最多填写 2000 字");
     settings.focus = options.focus;
     focusModel.value = [[{ type: "Write", text: options.focus }]];
@@ -634,9 +634,14 @@ nodeTools.register({
   parameters: z.strictObject({}),
   async execute(_args, { signal }) {
     signal?.throwIfAborted();
-    await loadModels();
+    await loadModels().catch(error => {
+      if (signal?.aborted) throw error;
+    });
     signal?.throwIfAborted();
-    return getConfig();
+    return {
+      ...getConfig(),
+      ...(modelError.value ? { modelError: modelError.value } : {}),
+    };
   },
 });
 

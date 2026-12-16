@@ -340,9 +340,9 @@ nodeTools.register({
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
-    language: z.string().optional(),
+    language: z.string().min(1).optional(),
     sampleRate: z.number().int().positive().optional(),
-    format: z.string().optional(),
+    format: z.string().min(1).optional(),
     other: z.record(z.string(), z.json()).optional(),
   }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
   execute(args, { signal }) {
@@ -375,9 +375,9 @@ nodeTools.register({
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
-    language: z.string().optional(),
+    language: z.string().min(1).optional(),
     sampleRate: z.number().int().positive().optional(),
-    format: z.string().optional(),
+    format: z.string().min(1).optional(),
     other: z.record(z.string(), z.json()).optional(),
     prompt: z.string().optional(),
   }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
@@ -385,7 +385,7 @@ nodeTools.register({
     signal?.throwIfAborted();
     const { prompt: promptValue, ...configPatch } = args;
     const configResult = await applyAudioConfig(configPatch, signal, true);
-    if (promptValue !== undefined) {
+    if (promptValue !== undefined && (promptValue.trim().length > 0 || !data.value.prompt.trim())) {
       data.value.prompt = promptValue;
       data.value.promptModel = promptValue.split("\n").map(text => [{ type: "Write", text }]);
     }

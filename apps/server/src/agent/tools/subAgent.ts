@@ -6,6 +6,7 @@ import { addUsage, emptyUsage, type SubAgentModel, type SubAgentResult } from "@
 import { createTeamRunner } from "@/agent/teams";
 import { runRemoteTeam } from "@/agent/teams/remote";
 import { listTeams, getRemoteTeam } from "@/utils/teams";
+import { wrapToolArguments } from "./sanitizeToolArguments";
 
 const parameters = z.strictObject({
   tasks: z.array(z.strictObject({
@@ -23,7 +24,7 @@ export async function createSubAgentTool({ cwd, tools, canvas, runTask, ...model
 }): Promise<ToolDefinition> {
   if (tools.some(tool => tool.name === "subAgent")) throw new Error("工具名称 subAgent 已被内置子任务工具占用");
   const teams = (await listTeams()).filter(team => team.enabled && !team.loadError);
-  const subAgentTool: ToolDefinition = {
+  const subAgentTool: ToolDefinition = wrapToolArguments({
     name: "subAgent", label: "子任务与团队",
     description: `并行执行委派任务。省略 team 创建可继续对话的子 Agent，继承宿主工具，包括提问、继续委派、report 上报以及 listAgents/sendAgentMessage 队友通讯；返回 file 可用于后续联系。指定 team 调用已安装团队或外部 A2A。宿主工具：${[...tools.map(tool => tool.name), "subAgent"].join("、")}。团队目录：${JSON.stringify(teams.map(({ name, description, kind }) => ({ name, description, kind })))}。本地团队按清单分工。任务数量、并发数、执行轮次和总时长不设固定上限，可由用户停止。`,
     promptSnippet: "按需使用 subAgent 委派独立工作，或指定已安装 team 调用专用团队。",
@@ -61,7 +62,7 @@ export async function createSubAgentTool({ cwd, tools, canvas, runTask, ...model
       }));
       return { content: content(), details: {}, usage };
     },
-  };
+  });
   const inheritedTools = [...tools, subAgentTool];
   return subAgentTool;
 }

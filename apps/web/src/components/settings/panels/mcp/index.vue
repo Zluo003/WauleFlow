@@ -140,7 +140,7 @@ async function setEnabled(enabled: boolean) {
       const raw = current.mcp;
       const mcp = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
       let token = typeof mcp.token === "string" ? mcp.token : "";
-      if (enabled && !token) token = Array.from(crypto.getRandomValues(new Uint8Array(32)), value => value.toString(16).padStart(2, "0")).join("");
+      if (enabled && token.length < 32) token = Array.from(crypto.getRandomValues(new Uint8Array(32)), value => value.toString(16).padStart(2, "0")).join("");
       return { mcp: { ...mcp, enabled, token } };
     });
     await refreshStatus();
@@ -204,7 +204,7 @@ async function handleSkill(action: "view" | "copy" | "download") {
       await saveFile(readSkill, "SKILL.md");
       return;
     }
-    skillContent.value ||= await (await readSkill()).text();
+    skillContent.value = await (await readSkill()).text();
     if (action === "view") skillVisible.value = true;
     else await copyText(skillContent.value, "Skill");
   } catch (error) {

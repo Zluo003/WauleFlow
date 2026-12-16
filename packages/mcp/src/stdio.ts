@@ -30,7 +30,14 @@ async function main() {
       throw new Error("运行信息文件必须属于当前用户，且仅允许当前用户访问（chmod 600）");
     }
     const runtime = z.object({ pid: z.number().int().positive(), url: z.url(), token: z.string().min(1) }).parse(JSON.parse(await readFile(values.runtime, "utf8")));
-    process.kill(runtime.pid, 0);
+    try {
+      process.kill(runtime.pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        throw new Error("目标 WauleFlow 进程未运行，请先启动 WauleFlow 或重新从设置复制 stdio 配置");
+      }
+      throw error;
+    }
     endpoint = runtime.url;
     token = runtime.token;
   }

@@ -129,9 +129,11 @@ function saveText(value: string) {
       documentState.error = "";
     }
   }).catch(error => {
-    documentState.error = (error as { response?: { data?: { message?: string } } })?.response?.data?.message
-      || (error instanceof Error ? error.message : "文本保存失败");
-    throw error;
+    const response = (error as { response?: { data?: { message?: string; data?: { code?: string } } } })?.response;
+    const message = response?.data?.message || (error instanceof Error ? error.message : "文本保存失败");
+    documentState.error = message;
+    const code = response?.data?.data?.code ?? (error as { code?: string })?.code;
+    throw Object.assign(new Error(message, { cause: error }), code ? { code } : {});
   });
   return textSaving;
 }
@@ -145,11 +147,14 @@ nodeEvent.on("save", async (reason) => {
   do {
     pending = textSaving;
     try { await pending; }
-    catch { await saveText(outputs.value.text.value); }
+    catch (error) {
+      if ((error as { code?: string })?.code === "ESTALE") throw error;
+      await saveText(outputs.value.text.value);
+    }
   } while (pending !== textSaving);
   if (reason === "reload" && generating.value) throw new Error("文本正在生成，请完成后再刷新节点");
 });
-onMounted(() => { if (!task.value) textLoading = loadText(); });
+onMounted(() => { if (!task.value && !textLoading) textLoading = loadText(); });
 watch(task, (current, previous) => { if (!current && previous && data.value.textPath) textLoading = loadText(true); });
 async function loadText(fromDisk = false) {
   textReloading.value = true;
@@ -244,6 +249,8 @@ function loadModels(fresh = false) {
 
 async function ensureTextReady(signal?: AbortSignal) {
   signal?.throwIfAborted();
+  // batchCanvas 新建文本节点后紧接 node:setText 时，可能早于 onMounted 触发，主动启动首次加载避免误报未就绪。
+  if (!textReady.value && !textLoading && !task.value) textLoading = loadText();
   if (!textReady.value && textLoading) await textLoading;
   signal?.throwIfAborted();
   if (!textReady.value) throw new Error(documentState.error || "文本尚未加载");
@@ -420,7 +427,7 @@ nodeTools.register({
   async execute(args, { signal }) {
     signal?.throwIfAborted();
     const configResult = await applyTextModelConfig(args, signal, true);
-    if (args.prompt !== undefined) {
+    if (args.prompt !== undefined && (args.prompt.trim().length > 0 || !prompt.value.trim())) {
       prompt.value = args.prompt;
       promptModel.value = args.prompt.split("\n").map(text => [{ type: "Write", text }]);
     }

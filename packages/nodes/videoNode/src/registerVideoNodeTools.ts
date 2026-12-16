@@ -79,9 +79,19 @@ export function registerVideoNodeTools(options: {
     async execute({ position, timeSeconds }, { signal }) {
       signal?.throwIfAborted();
       options.ensureIdle?.();
-      const player = options.getPlayer();
+      let player = options.getPlayer();
+      if (!player && options.getSource()) {
+        const deadline = Date.now() + 5000;
+        while (!player && Date.now() < deadline) {
+          signal?.throwIfAborted();
+          await new Promise<void>(resolve => setTimeout(resolve, 40));
+          player = options.getPlayer();
+        }
+      }
       if (!player) throw new Error("当前节点没有可截帧的视频或播放器尚未就绪");
-      return player.captureFrameProgrammatic({ position, timeSeconds, signal });
+      // 严格 JSON Schema 模型指定 first/last 时常顺手为可选 timeSeconds 填占位 0，避免把尾帧误截成第 0 秒。
+      const effectiveTimeSeconds = (position === "first" || position === "last") && timeSeconds === 0 ? undefined : timeSeconds;
+      return player.captureFrameProgrammatic({ position, timeSeconds: effectiveTimeSeconds, signal });
     },
   });
 

@@ -188,7 +188,8 @@ export const arrangeAssetsSchema = z.strictObject({
   seed: z.number().int().min(-2147483648).max(2147483647).default(1),
   name: z.string().trim().min(1).max(40).optional(),
 }).superRefine((value, context) => {
-  if (!value.assetIds && !value.bySide) context.addIssue({ code: "custom", path: ["assetIds"], message: "请提供assetIds或bySide" });
+  const hasBySide = !!value.bySide && sideNames.some(side => (value.bySide?.[side]?.length ?? 0) > 0);
+  if (!value.assetIds && !hasBySide) context.addIssue({ code: "custom", path: ["assetIds"], message: "请提供assetIds或bySide" });
   if (value.pattern === "walls" && (!value.center || !value.width || !value.depth)) context.addIssue({ code: "custom", path: ["width"], message: "walls需要center、width、depth" });
   if (value.pattern === "ring" && (!value.center || !value.radius)) context.addIssue({ code: "custom", path: ["radius"], message: "ring需要center和radius" });
   if (value.pattern === "grid" && !value.center) context.addIssue({ code: "custom", path: ["center"], message: "grid需要center" });

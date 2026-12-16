@@ -10,11 +10,11 @@ WauleFlow 的独立 MCP 适配包。宿主提供独立的本机 HTTP 监听端�
 2. 打开 MCP 开关，复制连接地址和客户端配置。
 3. 在外部 Coding 工具中添加 MCP 服务，重新连接后调用 `getAppState`。
 
-开关默认关闭。访问凭证由设置管理；关闭或更换凭证会取消进行中的控制调用。画布、节点、当前文档和切换项目等界面操作需要打开的 WauleFlow 窗口或网页。服务端文件、技能和媒体能力可以在没有前端连接时使用指定的工作区目录；Linux 部署的目录必须位于 `data/workspaces` 内。
+开关默认关闭。访问凭证由设置管理；关闭或更换凭证会取消进行中的控制调用并清理活跃 MCP 会话缓存。画布、节点、当前文档和切换项目等界面操作需要打开的 WauleFlow 窗口或网页。云端模型目录、联网搜索、网页读取、全局素材库、全局技能以及服务端工作区文件、媒体生成、本地 AI 媒体处理与 Kiln 建模能力可以在没有前端连接时直接调用（工作区类操作需显式提供 `target.directory`）；Linux 服务端部署的目录必须位于 `data/workspaces` 内。
 
 本机 MCP 默认地址为 `http://127.0.0.1:10588/mcp`，仅监听本机回环地址。可在 **设置 → MCP** 手动修改首选端口，保存后自动切换 MCP 服务，无需重启 WauleFlow。MCP 端口独立于桌面页面的随机端口，切换只影响 MCP 监听服务。
 
-首选端口已被占用时，实例会向后顺延尝试端口；达到重试上限仍无法监听时报告失败。切换端口时先监听新地址，成功后再关闭旧地址；切换失败时保留原地址，并在设置中显示错误。多开时每个实例使用自己的实际地址，例如 `10588`、`3002`，请从目标实例的设置中复制配置。实际顺延端口不会覆盖保存的首选端口，已有实例也不会因较低端口空闲而自动迁移。共用同一 `data` 目录的实例共用首选端口、MCP 开关和访问凭证；保存新的首选端口后，各实例会自动应用并分别顺延。这些配置不是各窗口独立设置。
+首选端口已被占用时，实例会向后顺延尝试端口；达到重试上限仍无法监听时报告失败。切换端口时先监听新地址，成功后再关闭旧地址；切换失败时保留原地址，并在设置中显示错误。多开时每个实例使用自己的实际地址，例如 `10588`、`10589`，请从目标实例的设置中复制配置。实际顺延端口不会覆盖保存的首选端口，已有实例也不会因较低端口空闲而自动迁移。共用同一 `data` 目录的实例共用首选端口、MCP 开关和访问凭证；保存新的首选端口后，各实例会自动应用并分别顺延。这些配置不是各窗口独立设置。
 
 实际地址改变后，请从目标实例重新复制外部客户端的 HTTP 或 stdio 配置并重新连接。
 
@@ -58,11 +58,9 @@ MCP 凭证只保护 MCP 入口。现有 Web 页面及其接口本身就是管理
 }
 ```
 
-运行信息按实际 MCP 端口保存，例如 `data/mcpRuntime10588.json`、`data/mcpRuntime3002.json`，仅在 MCP 开启时生成。格式为 `{ "pid": 进程ID, "url": "http://127.0.0.1:端口/mcp", "token": "访问凭证" }`，由宿主维护；关闭或退出时只删除仍属于当前进程的文件。只允许连接本机地址；macOS/Linux 上文件必须属于当前用户且权限为 `0600`。
+运行信息按实际 MCP 端口保存，例如 `data/mcpRuntime10588.json`、`data/mcpRuntime10589.json`，仅在 MCP 开启时生成。格式为 `{ "pid": 进程ID, "url": "http://127.0.0.1:端口/mcp", "token": "访问凭证" }`，由宿主维护；关闭或退出时只删除仍属于当前进程的文件。只允许连接本机地址；macOS/Linux 上文件必须属于当前用户且权限为 `0600`。
 
 stdio 配置绑定所选数据目录内的实际端口，不会自动跟随某个窗口。修改首选端口或重启后，如果实际端口改变，需要从目标实例重新复制配置；重启后若仍取得原端口，重新连接 MCP 即可。多开顺序变化后，同一端口可能属于另一实例，连接前应核对目标实例的实际地址，并通过 `getAppState` 确认页面与工作区。各实例的 MCP 会话分别维护。
-
-旧版共用的 `data/mcpRuntime.json` 不再作为运行信息别名维护；升级后请重新复制 stdio 配置。
 
 也可以显式传入 URL，并从环境变量读取访问凭证：
 
@@ -78,28 +76,24 @@ stdio 配置绑定所选数据目录内的实际端口，不会自动跟随某�
 }
 ```
 
-Node.js 需要 20 或更新版本，也支持 Bun。源码开发可使用 `bun packages/mcp/src/stdio.ts`。stdio 的 stdout 只传输 MCP 消息，错误写入 stderr；桥接工具列表与调用，以及资源列表、读取和模板列表，保留取消信号。每次工具调用最长等待 30 分钟，异步生成节点按节点契约返回启动结果。
+Node.js 需要 20 或更新版本，也支持 Bun。源码开发可使用 `bun packages/mcp/src/stdio.ts`。stdio 的 stdout 只传输 MCP 消息，错误写入 stderr；桥接工具列表与调用，以及资源列表、读取和模板列表，保留取消信号。每次工具调用最长等待 30 分钟，异步生成任务按任务契约返回 `taskId`。
 
-## Skill
+## Skill 与 MCP Resources
 
 `skills/wauleflow/SKILL.md` 面向外部 Agent，随包打包到 `build/mcp/skills/wauleflow/SKILL.md`，也可以从设置中导出。将整个 `wauleflow` 目录放进外部工具支持的 Skill 目录。
 
-Skill 介绍实时画布、节点参数、媒体引用与生成结果的操作顺序。连接 MCP 不会自动安装 Skill；不安装 Skill 也能根据工具说明调用。
+此外，以下内容均通过标准 MCP Resources（`resources/list` 与 `resources/read`）实时暴露，无需手动安装 Skill 也可直接读取：
 
-## 全局技能资源
+- `wauleflow://guide/wauleflow`：WauleFlow MCP 完整使用指南（与设置中导出的 `SKILL.md` 同步）
+- `wauleflow://personalization/agents`：全局个性化指令（`AGENTS.md`）
+- `wauleflow://personalization/memory`：跨工作区长期记忆（`memory.md`，开启记忆时可见）
+- `wauleflow://skills/<技能名称编码>/<技能内文件路径分段编码>`：全局 `data/skills` 中已启用技能的主文及附属资料
 
-全局 `data/skills` 中已安装技能的主文和附属文件通过标准 MCP resources 提供给外部 Agent：
-
-1. 调用 `resources/list` 发现文件及其 URI。
-2. 将返回的 URI 传入 `resources/read`，读取所需技能或附属资料。
-
-URI 结构为 `wauleflow://skills/<技能名称编码>/<技能内文件路径分段编码>`。技能名称整体使用 `encodeURIComponent`，文件路径中的每段独立编码并保留 `/` 层级；使用列表返回的 URI 即可，无需猜测磁盘路径。
-
-资源接口和工具共用 MCP 开关及 Bearer 凭证。每次请求读取最新目录或文件，stdio 桥接也会刷新上游资源，不缓存技能内容；不提供资源订阅或变更推送，模板列表为空。资源读取不会执行技能中的脚本，也不会自动安装 Skill 到外部客户端。
+资源接口和工具共用 MCP 开关及 Bearer 凭证。每次请求读取最新内容，stdio 桥接也会刷新上游资源；不提供资源订阅或变更推送，模板列表为空。资源读取不会执行技能中的脚本。
 
 ## 工具约定
 
-`getAppState` 使用 `{}`，先发现连接及工作区。其余业务工具使用以下结构，实际可用字段以 `tools/list` 返回的 JSON Schema 为准：
+`getAppState` 使用 `{}`，先发现连接及工作区。其余业务工具使用以下结构，实际可用字段以 `tools/list` 返回的 JSON Schema 为准；MCP 服务端在参数校验前会自动清洗严格 JSON Schema 模型传入的空占位值（如 `target` 内空字段、可选参数 `null`/`""`/`0` 占位符）：
 
 ```json
 {
@@ -112,23 +106,21 @@ URI 结构为 `wauleflow://skills/<技能名称编码>/<技能内文件路径分
 
 `runAgent` 的 `target.canvasId` 指定本轮初始画布；内置 Agent 可在后续画布工具的 `args.canvasId` 中选择其他画布，界面无需跟随。`getAppState` 中的 `canvasIds` 列出页面已加载的画布，包含后台画布；这些画布同样禁止通过原始文件写入或移动覆盖。
 
-画布工具与内置 Agent 共用已有实现。`getCanvas` 默认返回概览，按需附带分页的画布列表或节点类型；`findCanvasNodes` 筛选定位节点，`getCanvasNodes` 按 ID 和字段读取详情，`getCanvasEdges` 分页查询局部连接，`getNodeTools` 查询目标节点完整函数 schema，再通过 `nodeTools` 调用。每次读取限制为 64 KiB，使用 `hasMore/nextCursor` 续读，空结果也可能仍需扫描；大节点字段可通过 `path` 和 `textOffset/textLimit` 或 `valueOffset/valueLimit` 分段读取。全图任务按批推进并保留摘要和游标，不注入全量节点函数。插件禁用、目标不匹配、连接断开时返回明确错误。
-
-节点/连线查询每页最多扫描 2000 项；`totalNodes/totalEdges` 是画布总量，`selectedOnly` 为现场筛选。名称匹配全文，结果名称预览最多 512 字符。详情和函数查询的节点 ID 不能重复；正偏移要求 `path`，路径最多 64 层、2048 JSON UTF-8 字节，`pathDepthLimit` 表示达到深度限制。整理、适配视口和删除回执中的 ID 最多 100 项，并附实际计数及截断标志；不能因回执缩略重复执行。`nodeTools` 的业务返回值不受五个读取工具的 64 KiB 上限约束。
+画布工具与内置 Agent 共用全部 29 项实现：`getCanvas`、`findCanvasNodes`、`getCanvasNodes`、`getCanvasEdges`、`getNodeTools`、`addCanvas`、`switchCanvas`、`renameCanvas`、`addNode`、`deleteNodes`、`moveNodes`、`renameNodes`、`connectNodes`、`deleteEdges`、`selectNodes`、`arrangeCanvas`、`fitCanvas`、`nodeTools`、`batchCanvas`、`duplicateNodes`、`groupNodes`、`ungroupNodes`、`mergeGroups`、`setGroupStyle`、`arrangeNodes`、`resizeNodes`、`canvasHistory`、`saveNodesToAssets`、`importToCanvas`。其中 `nodeTools` 可动态调用全部 9 个画布节点注册的函数（含图片/视频/音频/文本/生成节点/逐帧拉片节点与白模预演 `wauleDirector` 3D 场景与演绎镜头函数）。
 
 | 能力 | 调用方式 |
 | --- | --- |
-| 应用管理 | `listAppOperations` 使用 `{ "args": {} }` 查询当前 31 项管理操作，或 `{ "args": { "name": "操作名" } }` 查询单项描述和 schema；随后 `appOperation` 使用 `{ "args": { "name": "操作名", "parameters": {} } }` 执行。覆盖插件、技能、媒体供应商、素材库和 Agent 历史；以实际返回的操作列表和 schema 为准。 |
-| 会话管理 | 通过 `appOperation` 调用对应操作，工作目录由 `target.directory` 或指定页面的工作区注入，不在 `parameters` 中另填目录。 |
-| 委托内置 Agent | 按用户请求调用 `runAgent`，`args` 提供 `providerId`、`modelId`、`prompt`，可选 `sessionFile` 继续已有对话；等待本轮完成后返回回复及对话文件。调用会使用配置的模型。 |
-| 文件和媒体传输 | `workspaceFiles` 的 `action` 支持 `list`、`mkdir`、`rename`、`remove`、`readBinary`、`writeBinary`。二进制通过 Base64 传输，解码后不超过 20 MiB；写入默认 `exclusive: true`，不覆盖已有文件。文本读写复用已启用的文件工具。 |
-| 文档编辑 | 先 `getDocument` 取得 `text`，再 `writeDocument` 传入新 `text` 和原文 `expectedText`；原文不匹配时拒绝写入。已打开的画布和文档拒绝通过原始文件操作修改，应使用对应界面工具。 |
+| 状态与界面控制 | `getAppState` 查询页面连接与工作区；`openProject` 打开工作目录；`switchPanel` 切换 `canvas`/`document` 面板；`getSettings`/`updateSettings` 读写页面设置（自动脱敏）。 |
+| 文档编辑 | 先 `openDocument` 打开文件或画布文本节点，再 `getDocument` 取得 `text`，随后 `writeDocument` 传入新 `text` 和原文 `expectedText`；原文不匹配时拒绝写入。打开中的画布与文档拒绝通过原始文件操作修改。 |
+| 模型目录与直接媒体生成 | `listModels` 查询云端网关可用文本/图片/视频/音频模型；`getMediaPrice` 预估报价；`generateMedia` 直接生图/生视频/生音频并保存到工作区（支持同步等待或 `async: true`/`taskId` 异步任务）；`mediaTask` 查询/恢复/取消异步任务；`transcribeAudio` 云端语音转写。 |
+| 本机 AI 媒体处理与 FFmpeg | `processLocalMedia` 直接对工作区图片/视频/音频运行本机 AI 工具箱（超分、法线、线稿、蒙版、人像抠图、去/读字幕、插帧、构图、虚化、人声分离、降噪、离线转写等）；`ffmpeg`/`ffprobe` 处理和探测工作区媒体。 |
+| Kiln 3D 建模引擎 | 启用白模预演节点后自动提供 `kilnPrepare`、`kilnTool`、`kilnExport`；同一 MCP 会话内持久化保留已审阅 GLB 缓存，支持完整渲染审查到导出闭环，会话断开自动释放。 |
+| 工作区文件与素材库 | `read`（含 Office/PDF/EPUB/CSV 转 Markdown）、`write`、`edit`、`ls`、`grep`、`find`、`downloadImage`；`workspaceFiles` 支持 `list`、`mkdir`（支持 `recursive`）、`rename`、`remove`、`readBinary`、`writeBinary`（Base64 不超过 20 MiB，自动创建缺失父目录，默认不覆盖）；`assetOperator` 管理全局素材库（非工作区导入操作可无工作区调用）。 |
+| 联网、技能、沙盒与浏览器 | `web_search`（云端网关联网搜索）、`web_fetch`（静态网页读取）、`skillOperator`（全局/工作区技能管理与安装，全局操作可无工作区调用）、`sandbox`（隔离内存 Bash/JS/Python 沙盒）、`browser`（绑定当前 MCP 会话的专用 Chrome/Edge 自动化，会话关闭自动回收浏览器）。 |
+| 应用管理与跨设备协作 | `listAppOperations`（支持 `name`/`query` 筛选）查询全部 53 项管理与协作操作，再通过 `appOperation` 执行。覆盖节点/工具/扩展/技能配置、工作区目录、云端账号状态、全局记忆与 `AGENTS.md`、Agent 对话历史与定时自动化、本地 AI 模型状态与下载、外部 MCP 列表、在线同伴、收件箱、共享素材库与团队项目浏览。 |
+| 委托内置 Agent | 按用户请求调用 `runAgent`，先经 `listModels(kind="text")` 确认 `providerId`、`modelId`，传入 `prompt`（可选 `sessionFile`、`thinkingLevel`）；等待本轮完成后返回 `sessionFile` 与回复。 |
 
-管理结果中的供应商密钥等敏感字段显示为 `[REDACTED]`。不要将读到的脱敏对象整体回写；按操作 schema 提交需要修改的字段，必须提供密钥时填写真实值。
-
-已登录 WauleFlow 账号后，`searchPluginMarket` 可按关键词和类型搜索插件，无需打开工作区。调用 `installMarketPlugin` 时传入搜索结果的 `args.id`，用户在指定的本机页面确认后才会下载。通过 `appOperation` 安装节点、工具、技能或添加媒体供应商也会请求确认。
-
-安装并启用开发工具后，MCP 在 `tools/list` 中提供 `developPlugin`。本机 HTTP 或 stdio 客户端可直接用 `guide` 读取 SDK 指南，用 `build` 和显式的 `target.directory` 构建该工作区内的插件。远程开发调用需要连接已打开的本机工作区页面。安装与上传都在工作区界面中确认或提交。
+管理结果中的密钥、鉴权头和环境变量等敏感字段显示为 `[REDACTED]`。不要将读到的脱敏对象整体回写；按操作 schema 提交需要修改的字段，必须提供密钥时填写真实值。
 
 ## 宿主接入
 
@@ -146,7 +138,7 @@ const mcp = createMcpRouter({
 app.use("/mcp", mcp);
 ```
 
-每项工具包含 `name`、`description`、`inputSchema`（JSON Schema）与 `execute(args, signal)`。SDK 校验工具输入，普通结果转换为文本与结构化结果，已有工具的 content 保留为 MCP 内容块；执行异常返回 `isError: true`。`mcp.close()` 释放协议资源，业务任务的取消由宿主同时处理。
+每项工具包含 `name`、`description`、`inputSchema`（JSON Schema）、可选 `prepareArguments(args)` 与 `execute(args, signal, context)`。SDK 在校验前执行 `prepareArguments`，普通结果转换为文本与结构化结果，已有工具的 content 保留为 MCP 内容块；执行异常返回 `isError: true`。`context` 提供 `sessionId` 与 `onSessionClose(cleanup)` 以便工具按 MCP 会话复用状态并在断开时释放资源；`mcp.close()` 释放所有协议与会话资源。
 
 `resources` 可选，提供时声明 MCP 资源能力。`list(signal)` 返回 `Promise<Resource[]>`，`read(uri, signal)` 返回 `Promise<ReadResourceResult>`；这两个官方 SDK 类型可从 `@wauleflow/mcp` 导入。目录扫描、URI 校验、文件读取和权限检查由宿主实现，包负责协议转发与取消信号传递。
 

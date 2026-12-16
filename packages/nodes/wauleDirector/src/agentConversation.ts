@@ -125,7 +125,11 @@ export function createReplyStream(message: AgentMessage, lookup?: (id: string) =
       existing.tool.status = event.status;
       if (event.args !== undefined) existing.tool.args = event.args;
       if (event.result !== undefined) existing.tool.result = event.result;
-      if (event.detail !== undefined) existing.tool.error = event.detail;
+      if (event.status === "error" || event.status === "interrupted") {
+        if (event.detail !== undefined) existing.tool.error = event.detail;
+      } else if (event.status === "success") {
+        existing.tool.error = undefined;
+      }
       return;
     }
     finishThinking();

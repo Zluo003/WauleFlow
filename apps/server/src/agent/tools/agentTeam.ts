@@ -5,6 +5,7 @@ import { getAgentTeam, type AgentTeamMember } from "@/agent/runtime/agentTeam";
 import { getActiveAgentSession } from "@/agent/runtime/sessions";
 import type { SubAgentResult, emptyUsage } from "@/agent/runtime/subAgent";
 import { resolveWorkspacePath } from "@/utils/workspace/files";
+import { wrapToolArguments } from "./sanitizeToolArguments";
 
 // ACT: 仅协调单进程内的唤醒初始化；就绪后立即放行后续消息，不等待整个模型回合。
 const startingAgents = new Map<string, Promise<void>>();
@@ -20,7 +21,7 @@ export function createAgentTeamTools(cwd: string, file: string, resume: (
     target: z.string().regex(/^[\w-]+\.jsonl$/).describe("listAgents 返回的目标会话 file，不能用名称或自行猜测"),
     content: z.string().trim().min(1).max(16000).describe("要发送的具体问题、接口约定、进展或结论"),
   });
-  return [{
+  return [wrapToolArguments({
     name: "listAgents", label: "团队成员",
     description: "列出当前主会话及其所有本地子 Agent 的 file、名称、任务和状态，用于发现可直接通信的队友。不包含其他主会话、已安装团队内部成员或远端 A2A。",
     parameters: z.toJSONSchema(z.strictObject({})), executionMode: "sequential",
@@ -31,7 +32,7 @@ export function createAgentTeamTools(cwd: string, file: string, resume: (
       signal?.throwIfAborted();
       return { content: [{ type: "text", text: JSON.stringify(team) }], details: {} };
     },
-  }, {
+  }), wrapToolArguments({
     name: "sendAgentMessage", label: "联系队友",
     description: "给同一主会话中的另一位 Agent 发送消息。运行中的队友在下一处理边界收信，立即返回 queued；空闲队友会复用原会话处理消息并返回本次结果。双方保留独立上下文，发送消息不会共享完整历史。",
     promptGuidelines: [
@@ -86,5 +87,5 @@ export function createAgentTeamTools(cwd: string, file: string, resume: (
         };
       } finally { onReady(); }
     },
-  }];
+  })];
 }

@@ -49,8 +49,9 @@ export function registerAudioNodeTools(options: {
       end: z.number().finite().positive().optional(),
     }).refine(args => {
       const hasSegments = args.segments !== undefined;
-      const hasStartOrEnd = args.start !== undefined || args.end !== undefined;
-      if (hasSegments && hasStartOrEnd) return false;
+      // 严格 JSON Schema 模型传入 segments 时常给可选 start 填占位 0（end:0 已被公共清洗剔除）；仅当 start 非零或提供 end 时才视为混用。
+      const hasExplicitStartOrEnd = (args.start !== undefined && !(hasSegments && args.start === 0 && args.end === undefined)) || args.end !== undefined;
+      if (hasSegments && hasExplicitStartOrEnd) return false;
       if (hasSegments) return true;
       return args.start !== undefined && args.end !== undefined && args.end > args.start;
     }, "请提供 segments 数组，或提供满足 end > start 的 start 和 end（不可混用）"),

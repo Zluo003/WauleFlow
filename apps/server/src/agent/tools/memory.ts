@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { isMemoryEnabled, maxDocumentLength, readDocument, saveDocument } from "@/utils/personalization";
+import { wrapToolArguments } from "./sanitizeToolArguments";
 
 const parameters = z.strictObject({
   action: z.enum(["read", "save"]).describe("read 读取最新全局记忆；save 保存合并后的完整 Markdown"),
@@ -9,7 +10,7 @@ const parameters = z.strictObject({
 });
 
 export function createMemoryTool(): ToolDefinition {
-  return {
+  return wrapToolArguments({
     name: "memory",
     label: "全局记忆",
     description: "读取或更新所有工作区共用的长期 Markdown 记忆。只能操作全局记忆文件，不能修改全局 AGENTS.md、设置或任意路径。保存前先 read，合并仍有效的内容再 save；若版本冲突，重新读取并合并，不能覆盖用户的新修改。",
@@ -33,5 +34,5 @@ export function createMemoryTool(): ToolDefinition {
         : await saveDocument("memory", args.content!, args.revision!);
       return { content: [{ type: "text", text: JSON.stringify(details) }], details };
     },
-  };
+  });
 }

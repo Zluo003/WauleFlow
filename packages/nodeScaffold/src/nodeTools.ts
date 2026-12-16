@@ -15,6 +15,268 @@ export interface NodeToolDefinition<Schema extends z.ZodType = z.ZodType> {
 
 type RegisteredNodeTool = NodeToolInfo & Pick<NodeToolDefinition, "execute">;
 type NodeToolsIndex = { nodes: Map<string, Map<string, RegisteredNodeTool>>; version: number };
+type JsonSchemaNode = Record<string, unknown>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function resolveSchemaRef(node: JsonSchemaNode, root: JsonSchemaNode, seen = new Set<string>()): JsonSchemaNode {
+  const ref = typeof node.$ref === "string" ? node.$ref : undefined;
+  if (!ref || seen.has(ref) || (!ref.startsWith("#/definitions/") && !ref.startsWith("#/$defs/"))) return node;
+  seen.add(ref);
+  const parts = ref.slice(2).split("/").map(part => part.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let current: unknown = root;
+  for (const part of parts) {
+    if (!isPlainObject(current) || !Object.hasOwn(current, part)) return node;
+    current = current[part];
+  }
+  return isPlainObject(current) ? resolveSchemaRef(current, root, seen) : node;
+}
+
+function getBranches(node: JsonSchemaNode): JsonSchemaNode[] {
+  const list = Array.isArray(node.oneOf) ? node.oneOf : Array.isArray(node.anyOf) ? node.anyOf : undefined;
+  return list ? list.filter(isPlainObject) : [];
+}
+
+function hasSchemaType(node: JsonSchemaNode, type: string) {
+  return node.type === type || (Array.isArray(node.type) && node.type.includes(type));
+}
+
+function allowsNull(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  if (hasSchemaType(node, "null") || node.const === null) return true;
+  if (Array.isArray(node.enum) && node.enum.includes(null)) return true;
+  const branches = getBranches(node);
+  return branches.some(branch => allowsNull(branch, root, depth + 1));
+}
+
+function acceptsEmptyString(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  const branches = getBranches(node);
+  if (branches.length) return branches.some(branch => acceptsEmptyString(branch, root, depth + 1));
+  if (node.const !== undefined) return node.const === "";
+  if (Array.isArray(node.enum)) return node.enum.includes("");
+  if (!hasSchemaType(node, "string")) return false;
+  if (typeof node.minLength === "number" && node.minLength > 0) return false;
+  if (typeof node.pattern === "string" || typeof node.format === "string") return false;
+  return true;
+}
+
+function acceptsEmptyArray(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  const branches = getBranches(node);
+  if (branches.length) return branches.some(branch => acceptsEmptyArray(branch, root, depth + 1));
+  if (!hasSchemaType(node, "array")) return false;
+  if (typeof node.minItems === "number" && node.minItems > 0) return false;
+  return true;
+}
+
+function acceptsZero(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  const branches = getBranches(node);
+  if (branches.length) return branches.some(branch => acceptsZero(branch, root, depth + 1));
+  if (node.const !== undefined) return node.const === 0;
+  if (Array.isArray(node.enum)) return node.enum.includes(0);
+  if (!hasSchemaType(node, "number") && !hasSchemaType(node, "integer")) return false;
+  if (typeof node.minimum === "number" && node.minimum > 0) return false;
+  if (typeof node.exclusiveMinimum === "number" && node.exclusiveMinimum >= 0) return false;
+  return true;
+}
+
+function isOptionalPlaceholderValue(node: JsonSchemaNode, value: unknown, root: JsonSchemaNode): boolean {
+  if (value === undefined) return true;
+  if (value === null) return !allowsNull(node, root);
+  if (typeof value === "string" && value.trim() === "") return !acceptsEmptyString(node, root);
+  if (Array.isArray(value) && value.length === 0) return !acceptsEmptyArray(node, root);
+  if (typeof value === "number" && value === 0) return !acceptsZero(node, root);
+  return false;
+}
+
+function isGenericPlaceholder(value: unknown): boolean {
+  if (value === undefined || value === null || value === 0 || value === false) return true;
+  if (typeof value === "string" && value.trim() === "") return true;
+  if (Array.isArray(value) && value.length === 0) return true;
+  if (isPlainObject(value) && Object.keys(value).length === 0) return true;
+  return false;
+}
+
+function isPlaceholderObjectBranch(branch: JsonSchemaNode, raw: Record<string, unknown>, cleaned: Record<string, unknown>, root: JsonSchemaNode, depth: number): boolean {
+  const node = resolveSchemaRef(branch, root);
+  if (!hasSchemaType(node, "object")) return false;
+  const props = isPlainObject(node.properties) ? node.properties as Record<string, unknown> : undefined;
+  const rawKeys = Object.keys(raw);
+  const cleanedKeys = Object.keys(cleaned);
+  const requiredList = Array.isArray(node.required) ? node.required.filter((item): item is string => typeof item === "string") : [];
+  if (rawKeys.length === 0) {
+    return requiredList.length > 0 || (typeof node.minProperties === "number" && node.minProperties > 0);
+  }
+  if (!props || !rawKeys.every(key => Object.hasOwn(props, key))) return false;
+  // 原对象带占位键、递归清洗后已完全为空 {}，视为未提供（显式传入 {} 且无 required 时由 rawKeys.length === 0 保留）。
+  if (cleanedKeys.length === 0) return true;
+  if (depth > 8) return false;
+  let hasEmptyRequired = false;
+  for (const key of requiredList) {
+    const propSchema = props[key];
+    if (!isPlainObject(propSchema)) return false;
+    const rawVal = raw[key];
+    if (isOptionalPlaceholderValue(propSchema, rawVal, root)
+      || (Array.isArray(rawVal) && isPlaceholderArrayOrTuple(propSchema, rawVal, root, depth + 1))) {
+      hasEmptyRequired = true;
+      continue;
+    }
+    const resolvedProp = resolveSchemaRef(propSchema, root);
+    if (isPlainObject(rawVal) && isPlaceholderObject(propSchema, rawVal, isPlainObject(cleaned[key]) ? cleaned[key] as Record<string, unknown> : {}, root, depth + 1)) {
+      hasEmptyRequired = true;
+      continue;
+    }
+    // 类似固定枚举/字面量字段不阻止空壳判定，但仍须存在至少一个空占位必填字段。
+    if (resolvedProp.const !== undefined || Array.isArray(resolvedProp.enum)) continue;
+    return false;
+  }
+  if (!hasEmptyRequired) return false;
+  const requiredSet = new Set(requiredList);
+  for (const key of cleanedKeys) {
+    if (requiredSet.has(key)) continue;
+    const propSchema = props[key];
+    const cleanedVal = cleaned[key];
+    if (isPlainObject(propSchema)) {
+      const resolvedProp = resolveSchemaRef(propSchema, root);
+      if (resolvedProp.default !== undefined && JSON.stringify(cleanedVal) === JSON.stringify(resolvedProp.default)) continue;
+    }
+    if (!isGenericPlaceholder(cleanedVal)) return false;
+  }
+  return true;
+}
+
+function isPlaceholderObject(rawNode: JsonSchemaNode, raw: Record<string, unknown>, cleaned: Record<string, unknown>, root: JsonSchemaNode, depth = 0): boolean {
+  const node = resolveSchemaRef(rawNode, root);
+  const branches = getBranches(node);
+  if (branches.length) {
+    const objectBranches = branches.map(branch => resolveSchemaRef(branch, root)).filter(branch => hasSchemaType(branch, "object"));
+    return objectBranches.length > 0 && objectBranches.every(branch => isPlaceholderObjectBranch(branch, raw, cleaned, root, depth));
+  }
+  return isPlaceholderObjectBranch(node, raw, cleaned, root, depth);
+}
+
+function isPlaceholderArrayOrTuple(rawNode: JsonSchemaNode, value: unknown[], root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 8) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  const branches = getBranches(node);
+  if (branches.length) {
+    const arrayBranches = branches.map(branch => resolveSchemaRef(branch, root)).filter(branch => hasSchemaType(branch, "array"));
+    return arrayBranches.length > 0 && arrayBranches.every(branch => isPlaceholderArrayOrTuple(branch, value, root, depth + 1));
+  }
+  if (!hasSchemaType(node, "array")) return false;
+  if (value.length === 0) return typeof node.minItems === "number" && node.minItems > 0;
+  const tupleItems = Array.isArray(node.prefixItems) ? node.prefixItems : Array.isArray(node.items) ? node.items : undefined;
+  if (tupleItems) {
+    if (!tupleItems.length) return false;
+    return value.every((item, index) => {
+      const itemSchema = tupleItems[index];
+      if (!isPlainObject(itemSchema)) return item === null || item === undefined;
+      return isOptionalPlaceholderValue(itemSchema, item, root);
+    });
+  }
+  if (isPlainObject(node.items)) {
+    const itemSchema = node.items as JsonSchemaNode;
+    return value.every(item => isOptionalPlaceholderValue(itemSchema, item, root));
+  }
+  return false;
+}
+
+function sanitizeSchemaValue(rawNode: JsonSchemaNode, value: unknown, root: JsonSchemaNode, depth = 0): unknown {
+  if (depth > 24) return value;
+  const node = resolveSchemaRef(rawNode, root);
+  const branches = getBranches(node);
+  if (branches.length) {
+    if (isPlainObject(value)) {
+      const objectBranches = branches.map(branch => resolveSchemaRef(branch, root)).filter(branch => hasSchemaType(branch, "object") && isPlainObject(branch.properties));
+      const matched = objectBranches.filter(branch => {
+        const props = branch.properties as Record<string, unknown>;
+        const discriminators = Object.entries(props).filter(([, prop]) => isPlainObject(prop) && resolveSchemaRef(prop, root).const !== undefined);
+        return discriminators.length > 0 && discriminators.every(([key, prop]) => value[key] === resolveSchemaRef(prop as JsonSchemaNode, root).const);
+      });
+      if (matched.length === 1) {
+        const target = matched[0]!;
+        const targetProps = target.properties as Record<string, unknown>;
+        const siblingKeys = new Set<string>();
+        for (const branch of objectBranches) {
+          for (const key of Object.keys(branch.properties as Record<string, unknown>)) {
+            if (!Object.hasOwn(targetProps, key)) siblingKeys.add(key);
+          }
+        }
+        const filtered: Record<string, unknown> = {};
+        for (const [key, item] of Object.entries(value)) {
+          if (siblingKeys.has(key) && isGenericPlaceholder(item)) continue;
+          filtered[key] = item;
+        }
+        return sanitizeSchemaValue(target, filtered, root, depth + 1);
+      }
+      if (objectBranches.length === 1) return sanitizeSchemaValue(objectBranches[0]!, value, root, depth + 1);
+    } else if (Array.isArray(value)) {
+      const arrayBranches = branches.map(branch => resolveSchemaRef(branch, root)).filter(branch => hasSchemaType(branch, "array"));
+      if (arrayBranches.length === 1) return sanitizeSchemaValue(arrayBranches[0]!, value, root, depth + 1);
+    }
+    return value;
+  }
+
+  if (hasSchemaType(node, "object") && isPlainObject(value)) {
+    const props = isPlainObject(node.properties) ? node.properties as Record<string, unknown> : undefined;
+    const additional = isPlainObject(node.additionalProperties) ? node.additionalProperties as JsonSchemaNode : undefined;
+    const requiredSet = new Set(Array.isArray(node.required) ? node.required.filter((item): item is string => typeof item === "string") : []);
+    const result: Record<string, unknown> = {};
+    for (const [key, rawItem] of Object.entries(value)) {
+      if (rawItem === undefined) continue;
+      if (props && Object.hasOwn(props, key) && isPlainObject(props[key])) {
+        const propSchema = props[key] as JsonSchemaNode;
+        const optional = !requiredSet.has(key);
+        if (optional && isOptionalPlaceholderValue(propSchema, rawItem, root)) continue;
+        const cleaned = sanitizeSchemaValue(propSchema, rawItem, root, depth + 1);
+        if (optional) {
+          if (cleaned === undefined) continue;
+          if (Array.isArray(cleaned) && isPlaceholderArrayOrTuple(propSchema, cleaned, root, 0)) continue;
+          if (isPlainObject(rawItem) && isPlainObject(cleaned) && isPlaceholderObject(propSchema, rawItem, cleaned, root, 0)) continue;
+        }
+        result[key] = cleaned;
+      } else if (additional && (!props || !Object.keys(props).length)) {
+        if (rawItem === null && !allowsNull(additional, root)) continue;
+        result[key] = sanitizeSchemaValue(additional, rawItem, root, depth + 1);
+      } else {
+        // 保留未声明字段，让 strictObject 准确报 unrecognized_keys。
+        result[key] = rawItem;
+      }
+    }
+    return result;
+  }
+
+  if (hasSchemaType(node, "array") && Array.isArray(value)) {
+    const tupleItems = Array.isArray(node.prefixItems) ? node.prefixItems : Array.isArray(node.items) ? node.items : undefined;
+    if (tupleItems) {
+      return value.map((item, index) => isPlainObject(tupleItems[index]) ? sanitizeSchemaValue(tupleItems[index] as JsonSchemaNode, item, root, depth + 1) : item);
+    }
+    if (isPlainObject(node.items)) {
+      const itemSchema = node.items as JsonSchemaNode;
+      return value.map(item => sanitizeSchemaValue(itemSchema, item, root, depth + 1));
+    }
+  }
+
+  return value;
+}
+
+// ACT: 严格 JSON Schema 模型会为全部可选字段填入 null/""/[]/0 等占位值；按 draft-07 JSON Schema 递归清洗可选占位值，
+// 严格保留必填字段、显式 nullable 字段、允许 0/[]/"" 的合法值以及拼错的未知键，同时兼容未重编的旧 UMD 节点。
+export function sanitizeNodeToolArgs(schema: Record<string, unknown> | undefined, args: unknown): unknown {
+  if (!schema || !isPlainObject(schema)) return args;
+  if (args === undefined || args === null) {
+    return hasSchemaType(resolveSchemaRef(schema, schema), "object") ? {} : args;
+  }
+  return sanitizeSchemaValue(schema, args, schema, 0);
+}
 
 // 共享 Vue Flow 实例上的注册表供各 UMD 访问，不进入画布 JSON。
 const nodeToolsKey = Symbol.for("wauleflow.nodeTools");
@@ -93,7 +355,8 @@ export const nodeTools = {
       nodeId, name, description: definition.description.trim(),
       parameters,
       async execute(args, context) {
-        const parsed = await definition.parameters.safeParseAsync(args);
+        const sanitized = sanitizeNodeToolArgs(parameters as Record<string, unknown>, args);
+        const parsed = await definition.parameters.safeParseAsync(sanitized);
         if (!parsed.success) {
           throw new Error(`节点函数 ${name} 参数校验失败，未执行。请按以下 parameters 修正 args；需要其他操作时，用 getNodeTools 查询此节点的函数后分别调用，不要原样重试。${JSON.stringify({
             nodeId, name, description: entry.description, parameters, issues: parsed.error.issues,
@@ -143,7 +406,8 @@ export function useNodeToolsContext(flow = useVueFlow()) {
           Promise.resolve().then(() => {
             callSignal.throwIfAborted();
             if (registry.get(key) !== entry || !flow.findNode(nodeId)) throw new Error("节点函数已卸载或不属于本轮画布");
-            return entry.execute(args, { signal: callSignal });
+            const sanitizedArgs = sanitizeNodeToolArgs(entry.parameters as Record<string, unknown>, args);
+            return entry.execute(sanitizedArgs as Record<string, unknown>, { signal: callSignal });
           }),
           new Promise<never>((_resolve, reject) => {
             cancel = () => reject(callSignal.reason);

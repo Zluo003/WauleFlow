@@ -105,12 +105,35 @@ export function registerImageNodeTools(options: {
     return { model: getNodeModelKey(chosen), size, ratio };
   }
 
+  async function waitForValue<T>(read: () => T | undefined, signal: AbortSignal | undefined, timeoutMs = 5000): Promise<T | undefined> {
+    const initial = read();
+    if (initial !== undefined) return initial;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      await new Promise<void>(resolve => setTimeout(resolve, 40));
+      const current = read();
+      if (current !== undefined) return current;
+    }
+    return read();
+  }
+
+  async function waitForNodeTool(nodeId: string, toolName: string, signal?: AbortSignal) {
+    const hasTool = () => {
+      for (const _entry of getNodeTools().list([nodeId], [toolName])) return true;
+      return false;
+    };
+    await waitForValue(() => (hasTool() ? true : undefined), signal, 2000);
+  }
+
   async function triggerChildImageGeneration(nodeId: string, edgeId: string, signal?: AbortSignal) {
     const createdNode = findNode(nodeId);
+    await waitForNodeTool(nodeId, "node:getConfig", signal);
     await getNodeTools().call({ nodeId, name: "node:getConfig", args: {} }, signal);
     if (!createdNode || findNode(nodeId) !== createdNode || !getEdges.value.some(edge => edge.id === edgeId && edge.source === id && edge.sourceHandle === "image" && edge.target === nodeId && edge.targetHandle === "in")) {
       throw new Error("新节点或原图连接已变化，请在新节点中检查后生成");
     }
+    await waitForNodeTool(nodeId, "node:generateImage", signal);
     await getNodeTools().call({ nodeId, name: "node:generateImage", args: {} }, signal);
   }
 
@@ -124,6 +147,7 @@ export function registerImageNodeTools(options: {
     async execute({ rows, columns }, { signal }) {
       const gridSplit = options.getGridSplit();
       if (!gridSplit) throw new Error("分格切图组件尚未就绪");
+      if (options.getSource()) await waitForValue(() => options.getEditor(), signal);
       return gridSplit.splitProgrammatic({ rows, columns, signal });
     },
   });
@@ -186,7 +210,7 @@ export function registerImageNodeTools(options: {
         ...(args.rimBrightness !== undefined ? { rimBrightness: args.rimBrightness } : {}),
         ...(args.rimColor !== undefined ? { rimColor: args.rimColor } : {}),
         ...(args.smartMode !== undefined ? { smartMode: args.smartMode } : {}),
-        ...(args.smartDesc !== undefined ? { smartDesc: args.smartDesc, smartMode: args.smartMode ?? true } : {}),
+        ...(args.smartDesc !== undefined && args.smartDesc.trim() ? { smartDesc: args.smartDesc, smartMode: args.smartMode ?? true } : {}),
       });
       const resolved = await resolveVariationModelConfig({
         providerId: args.providerId,
@@ -283,7 +307,7 @@ export function registerImageNodeTools(options: {
       autoGenerate: z.boolean().default(true),
     }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
     async execute(args, { signal }) {
-      const editor = options.getEditor();
+      const editor = options.getSource() ? await waitForValue(() => options.getEditor(), signal) : options.getEditor();
       if (!editor) throw new Error("图片尚未加载，请稍后重试");
       return editor.inpaintProgrammatic({ ...args, signal });
     },
@@ -298,7 +322,7 @@ export function registerImageNodeTools(options: {
       label: z.string().trim().max(80).optional(),
     }),
     async execute(args, { signal }) {
-      const editor = options.getEditor();
+      const editor = options.getSource() ? await waitForValue(() => options.getEditor(), signal) : options.getEditor();
       if (!editor) throw new Error("图片尚未加载，请稍后重试");
       return editor.annotateProgrammatic({ ...args, signal });
     },

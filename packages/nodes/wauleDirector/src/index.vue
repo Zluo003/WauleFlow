@@ -32,7 +32,8 @@ import { resolveAssetModel } from "./assetModelResolver";
 import { createSceneDocument, type SceneDocument, type SceneAsset, type SceneAnchor } from "./sceneDocument";
 import { sceneToolNames, snapshotSceneAnchor } from "./aiScene";
 import { parseSceneDocument } from "./sceneValidation";
-import { createHolodeckDraft, createHolodeckPrompt, holodeckSchemas } from "./holodeckAgent";
+import { createHolodeckDraft, createHolodeckPrompt, holodeckPreprocessors, holodeckSchemas } from "./holodeckAgent";
+import { withSanitizedToolSchema } from "./toolArgs";
 import { isStageOnlyRequest, needsAdvancedStage } from "./stageRouting";
 import { readHostToolNames, runHolodeckAgent, type CreationImage, type ThinkingLevel } from "./singleAgent";
 import { hostAgentContext, hostReplyStyle, listHostSkills, skillInstruction } from "./agentHost";
@@ -343,25 +344,30 @@ type AiCreationInput = Parameters<NonNullable<InstanceType<typeof sceneStudio>["
 const conversationPath = `assets/${id}/agentSessions.json`;
 const conversationStore = {
   async load(signal: AbortSignal) {
-    try { return await files.getWorkspaceFiles().readJson(conversationPath); }
+    try { return await retryBusy(() => files.getWorkspaceFiles().readJson(conversationPath)); }
     catch (error) {
       signal.throwIfAborted();
-      const response = (error as { response?: { status?: number; data?: { data?: { code?: string } } } }).response;
-      if (response?.status === 404 || response?.data?.data?.code === "ENOENT") return null;
+      if (isMissingFile(error)) return null;
       throw error;
     }
   },
   async save(value: unknown) {
     const targetFiles = files.getWorkspaceFiles();
-    if (!conversationDirectoryReady) {
+    const prepareDirectory = async () => {
       for (const directory of ["assets", `assets/${id}`]) {
         await retryBusy(() => targetFiles.mkdir(directory)).catch((error: { response?: { data?: { data?: { code?: string } } } }) => {
           if (error.response?.data?.data?.code !== "EEXIST") throw error;
         });
       }
       conversationDirectoryReady = true;
+    };
+    if (!conversationDirectoryReady) await prepareDirectory();
+    try { await retryBusy(() => targetFiles.writeJson(conversationPath, value)); }
+    catch (error) {
+      if (!isMissingFile(error)) throw error;
+      await prepareDirectory();
+      await retryBusy(() => targetFiles.writeJson(conversationPath, value));
     }
-    await retryBusy(() => targetFiles.writeJson(conversationPath, value));
   },
 };
 let conversationDirectoryReady = false;
@@ -413,21 +419,23 @@ async function sha256(content: ArrayBuffer) {
 }
 async function validateWorldAsset(asset: SceneAsset, targetFiles: WorkspaceFiles, signal: AbortSignal) {
   if (!asset.path) throw new Error("生成资产缺少真实GLB路径");
-  const content = await targetFiles.read(asset.path);
+  const content = await retryBusy(() => targetFiles.read(asset.path!));
   signal.throwIfAborted();
   validateModel(content);
   if (asset.bytes !== undefined && asset.bytes !== content.byteLength) throw new Error("Kiln交付的GLB大小与实际文件不一致");
   if (asset.kiln) {
     if (await sha256(content) !== asset.kiln.glbSha256) throw new Error("Kiln GLB与已审阅的模型内容不一致");
-    const source = await targetFiles.read(asset.kiln.sourcePath);
+    const source = await retryBusy(() => targetFiles.read(asset.kiln!.sourcePath));
     signal.throwIfAborted();
     if (!source.byteLength || source.byteLength > 1024 * 1024) throw new Error("Kiln源码为空或超过1 MB");
     const hash = await sha256(source);
     if (hash !== asset.kiln.revisionId) throw new Error("Kiln源码与交付修订不一致");
-    const receiptBytes = await targetFiles.read(asset.kiln.deliveryPath);
+    const receiptBytes = await retryBusy(() => targetFiles.read(asset.kiln!.deliveryPath));
     signal.throwIfAborted();
     if (receiptBytes.byteLength > 16384) throw new Error("Kiln交付记录超过大小限制");
-    const receipt = JSON.parse(new TextDecoder().decode(receiptBytes));
+    let receipt: { path?: unknown; bytes?: unknown; kiln?: { programId?: unknown; revisionId?: unknown; sourcePath?: unknown; glbSha256?: unknown } };
+    try { receipt = JSON.parse(new TextDecoder().decode(receiptBytes)); }
+    catch { throw new Error("Kiln交付记录格式损坏，请重新导出后再接入场景"); }
     if (receipt?.path !== asset.path || receipt?.bytes !== content.byteLength || receipt?.kiln?.programId !== asset.kiln.programId
       || receipt?.kiln?.revisionId !== asset.kiln.revisionId || receipt?.kiln?.sourcePath !== asset.kiln.sourcePath || receipt?.kiln?.glbSha256 !== asset.kiln.glbSha256) {
       throw new Error("Kiln交付记录与模型、源码修订不匹配");
@@ -674,10 +682,10 @@ async function runPublic<T>(operation: (signal: AbortSignal) => Promise<T>, sign
 }
 nodeTools.register({
   name: "worldBegin", description: "从当前已接受场景创建Holodeck私有草稿，返回完整协议、世界工具参数及Kiln服务端工具入口。不会修改场景；重新调用会放弃上个未采用草稿。必须先worldRead读取状态。",
-  parameters: z.strictObject({ anchor: z.discriminatedUnion("kind", [
+  parameters: withSanitizedToolSchema(z.strictObject({ anchor: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("point"), position: z.strictObject({ x: z.number().finite().min(-10000).max(10000), y: z.number().finite().min(-10000).max(10000), z: z.number().finite().min(-10000).max(10000) }) }),
     z.strictObject({ kind: z.literal("object"), objectId: z.string().min(1).max(160), position: z.strictObject({ x: z.number().finite().min(-10000).max(10000), y: z.number().finite().min(-10000).max(10000), z: z.number().finite().min(-10000).max(10000) }) }),
-  ]).optional() }),
+  ]).optional() })),
   execute(args, { signal }) {
     return runPublic(async signal => {
       clearPublicDraft();
@@ -693,11 +701,12 @@ nodeTools.register({
 // batch只给自带Agent用（外部宿主自己就能在一条回复里并行调用多个工具）。
 for (const [name, schema] of Object.entries(holodeckSchemas)) if (name !== "batch") nodeTools.register({
   name, description: `Holodeck ${name}：对当前节点私有草稿执行世界协议。先worldBegin读取操作规则，worldObserve/worldSubmit返回真实图片的工作区路径，须用工作区读取工具实际查看。操作不会自动应用到接受态。`,
-  parameters: schema,
+  parameters: withSanitizedToolSchema(schema, holodeckPreprocessors[name as keyof typeof holodeckSchemas]),
   execute(args, { signal }) {
     return runPublic(async signal => {
       const current = await getPublicDraft(signal);
-      const tool = current.draft.tools.find(tool => tool.name === name)!;
+      const tool = current.draft.tools.find(tool => tool.name === name);
+      if (!tool) throw new Error(`当前会话未提供世界工具：${name}`);
       const result = await tool.execute(args as Record<string, unknown>, signal);
       if (name === "worldSubmit") {
         // 外部宿主收不了内联图片：和worldObserve一样只回工作区图片路径；本修订已观察过时没有新截图。
@@ -712,7 +721,7 @@ for (const [name, schema] of Object.entries(holodeckSchemas)) if (name !== "batc
 });
 nodeTools.register({
   name: "worldApply", description: "采用Holodeck草稿：本修订还没走完的worldPropose→worldObserve→worldCheck按当前草稿自动补齐（stageAct排了表演却没有镜头时自动分镜，和内置Agent一致），所以stageAct/stageShots后可直接worldApply。校验接受态未变化，保留上一版快照，保存当前画布。保存失败保留内存模型并报告未确认保存，主动取消才恢复旧场景；不删除素材。",
-  parameters: z.strictObject({ baseRevision: z.string().min(1).max(160) }),
+  parameters: withSanitizedToolSchema(z.strictObject({ baseRevision: z.string().min(1).max(160) })),
   execute(args, { signal }) {
     return runPublic(async signal => {
       const current = await getPublicDraft(signal);
@@ -769,11 +778,13 @@ nodeTools.register({
 
 nodeTools.register({
   name: "worldTool", description: "执行worldBegin返回的局部世界工具，name/args须按worldTools中原始参数契约填写。支持查询资产、读取和修改地形地貌/局部水体、批量散布独立物件、创建画笔墙路、修改物体、独立时间和混合天气；所有变更仍只作用于私有草稿，不能绕过propose/observe/check/apply。",
-  parameters: z.strictObject({ name: z.enum(sceneToolNames), args: z.record(z.string(), z.json()) }),
+  parameters: withSanitizedToolSchema(z.strictObject({ name: z.enum(sceneToolNames), args: z.record(z.string(), z.json()) })),
   execute(args, { signal }) {
     return runPublic(async signal => {
       const current = await getPublicDraft(signal);
-      return current.draft.tools.find(tool => tool.name === args.name)!.execute(args.args, signal);
+      const targetTool = current.draft.tools.find(tool => tool.name === args.name);
+      if (!targetTool) throw new Error(`当前会话未提供局部世界工具：${args.name}`);
+      return targetTool.execute(args.args, signal);
     }, signal);
   },
 });
@@ -892,7 +903,7 @@ async function runEditorEvent(name: EditorEventName, args: Record<string, unknow
   }), signal);
 }
 for (const [name, definition] of Object.entries(editorEvents) as [EditorEventName, (typeof editorEvents)[EditorEventName]][]) nodeTools.register({
-  name, description: `【场景编辑器】${definition.description}`, parameters: definition.parameters as z.ZodObject,
+  name, description: `【场景编辑器】${definition.description}`, parameters: withSanitizedToolSchema(definition.parameters as z.ZodObject),
   execute: (args, { signal }) => runEditorEvent(name, args as Record<string, unknown>, signal),
 });
 
