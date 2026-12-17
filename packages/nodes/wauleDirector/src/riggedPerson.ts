@@ -1,6 +1,6 @@
 import {
-  AnimationClip, Bone, Box3, BoxGeometry, BufferAttribute, BufferGeometry, CapsuleGeometry, Euler, Group,
-  MathUtils, MeshStandardMaterial, Quaternion, QuaternionKeyframeTrack, Skeleton, SkinnedMesh,
+  AnimationClip, Bone, Box3, BoxGeometry, BufferAttribute, BufferGeometry, CapsuleGeometry, Color, CylinderGeometry, Euler, Group,
+  MathUtils, Mesh, MeshStandardMaterial, Quaternion, QuaternionKeyframeTrack, Skeleton, SkinnedMesh,
   Sphere, SphereGeometry, Vector3, VectorKeyframeTrack,
 } from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
@@ -8,8 +8,77 @@ import { createCharacterAnimationClips } from "./characterAnimations";
 
 let personClips: AnimationClip[] | undefined;
 
+export interface RiggedPersonOptions {
+  identityColor?: string;
+}
+
+/** 从角色主色派生简洁可读的身份色带色；中性灰白主色自动落到高辨识电影场记蓝灰。 */
+export function deriveIdentityBandColor(color: string): string {
+  const parsed = new Color();
+  try {
+    parsed.set(color);
+  } catch {
+    return "#3b82f6";
+  }
+  const hsl = { h: 0, s: 0, l: 0 };
+  parsed.getHSL(hsl);
+  if (hsl.s < 0.16) {
+    // 灰白白模默认体色：保留清晰冷蓝灰标识，在白模群像中依然醒目且克制。
+    return hsl.l > 0.72 ? "#3b82f6" : "#60a5fa";
+  }
+  const next = new Color().setHSL(
+    hsl.h,
+    MathUtils.clamp(hsl.s * 1.18 + 0.08, 0.36, 0.92),
+    MathUtils.clamp(hsl.l * 0.84, 0.26, 0.58),
+  );
+  return "#" + next.getHexString();
+}
+
+/** 同步更新骨骼人物的身份色带材质颜色（用于场景中途改色时与角色主色保持联动）。 */
+export function setRiggedPersonIdentityColor(group: Group, color: string): void {
+  const accent = deriveIdentityBandColor(color);
+  group.traverse(node => {
+    if (!(node instanceof Mesh)) return;
+    const materials = Array.isArray(node.material) ? node.material : [node.material];
+    for (const material of materials) {
+      if (material instanceof MeshStandardMaterial && material.userData.actorIdentityBand) {
+        material.color.set(accent);
+      }
+    }
+  });
+}
+
+function createTorsoBandGeometry(yBottom: number, yTop: number, radialOffset: number, frontDrop: number, segments = 24): BufferGeometry {
+  const band = new CylinderGeometry(1, 1, 1, segments, 2, false);
+  const positions = band.getAttribute("position");
+  for (let index = 0; index < positions.count; index++) {
+    const x = positions.getX(index);
+    const y = positions.getY(index);
+    const z = positions.getZ(index);
+    const radius = Math.hypot(x, z);
+    const angle = radius > 0.001 ? Math.atan2(x, z) : 0;
+    const frontDip = frontDrop * Math.max(0, Math.cos(angle)) ** 2;
+    const targetY = MathUtils.lerp(yBottom, yTop, y + 0.5) - frontDip;
+    let rx = 0.205;
+    let rz = 0.205 * 0.72;
+    if (targetY > 1.275) {
+      const dy = Math.min(0.203, targetY - 1.275);
+      const scale = Math.sqrt(Math.max(0.05, 1 - (dy / 0.205) ** 2));
+      rx *= scale;
+      rz *= scale;
+    }
+    if (radius > 0.001) {
+      positions.setXYZ(index, (rx + radialOffset) * (x / radius), targetY, (rz + radialOffset) * (z / radius));
+    } else {
+      positions.setXYZ(index, 0, targetY, 0);
+    }
+  }
+  band.computeVertexNormals();
+  return band;
+}
+
 // 所有尺寸以米为单位，正面 +Z；脚底绑定在 Y=0，骨骼随网格一起克隆和释放。
-export function createRiggedPerson(color: string): Group {
+export function createRiggedPerson(color: string, options?: RiggedPersonOptions): Group {
   const group = new Group();
   group.name = "riggedPerson";
   const bones: Bone[] = [];
@@ -43,9 +112,16 @@ export function createRiggedPerson(color: string): Group {
     addBone(`${side}Toe`, foot, 0, -0.035, 0.12);
   }
 
-  const materials = [color, "#202124"]
-    .map(value => new MeshStandardMaterial({ color: value, roughness: 0.78, metalness: 0 }));
+  const identityColor = deriveIdentityBandColor(options?.identityColor ?? color);
+  const materials = [
+    new MeshStandardMaterial({ color, roughness: 0.78, metalness: 0 }),
+    new MeshStandardMaterial({ color: "#202124", roughness: 0.78, metalness: 0 }),
+    new MeshStandardMaterial({ color: identityColor, roughness: 0.62, metalness: 0.04 }),
+  ];
   materials[0]!.userData.sceneObjectColor = true;
+  // 身份色带设置 fixedColor，白模（Clay）渲染模式下保留领口与腰际辨识色，便于群像区分主角。
+  materials[2]!.userData.fixedColor = true;
+  materials[2]!.userData.actorIdentityBand = true;
   const parts: BufferGeometry[][] = materials.map(() => []);
   const point = new Vector3();
   function addPart(geometry: BufferGeometry, material: number, chain: readonly string[]) {
@@ -129,6 +205,9 @@ export function createRiggedPerson(color: string): Group {
   }
   chestMark.computeVertexNormals();
   addPart(chestMark, 1, torsoChain);
+  // 领口辨识环 + 腰际细色带：纯轻量贴合几何并入同一蒙皮网格，正背面及中远景均易辨识角色。
+  addPart(createTorsoBandGeometry(1.372, 1.418, 0.0075, 0.045, 24), 2, torsoChain);
+  addPart(createTorsoBandGeometry(0.952, 0.986, 0.006, 0, 24), 2, torsoChain);
 
   const materialParts: BufferGeometry[] = [];
   let geometry: BufferGeometry | undefined;

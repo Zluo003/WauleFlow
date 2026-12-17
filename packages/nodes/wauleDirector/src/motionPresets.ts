@@ -1,4 +1,5 @@
 import type { SkeletalMotion } from "./skeletalMotion";
+import { cinematicMotionPresets } from "./actorExpression";
 
 /*
  * ACT: 常用肢体动作预设（动作库里没有的：挥手、鞠躬、点头、摇头、指向、出拳、抱拳、举手、捂脸、招手、耸肩、跪下、倒地）。
@@ -134,9 +135,27 @@ export const motionPresets: readonly MotionPreset[] = [
       { time: 0.9, hipsOffset: [0, -0.71, 0], rotations: { hips: [-90, 0, 0], spine: [0, 0, 0], chest: [0, 0, 0], leftThigh: [0, 0, 0], rightThigh: [0, 0, 0], leftShin: [0, 0, 0], rightShin: [0, 0, 0] } },
     ], Math.max(1.2, seconds)),
   },
+  ...cinematicMotionPresets,
 ];
 
 export function findMotionPreset(word: string) {
   const text = word.trim().toLowerCase();
-  return motionPresets.find(preset => preset.id === text) ?? motionPresets.find(preset => preset.aliases.some(alias => alias === text)) ?? motionPresets.find(preset => preset.aliases.some(alias => text.includes(alias)));
+  if (!text) return undefined;
+  const byId = motionPresets.find(preset => preset.id.toLowerCase() === text);
+  if (byId) return byId;
+  const exactAlias = motionPresets.find(preset => preset.aliases.some(alias => alias.toLowerCase() === text));
+  if (exactAlias) return exactAlias;
+  // 子串匹配时优先最长别名，确保“挥手招呼”“摊手无奈”“鞠躬行礼”等复合动作不被短词抢占。
+  let bestPreset: MotionPreset | undefined;
+  let bestLength = 0;
+  for (const preset of motionPresets) {
+    for (const alias of preset.aliases) {
+      const normalized = alias.toLowerCase();
+      if (normalized.length > bestLength && text.includes(normalized)) {
+        bestPreset = preset;
+        bestLength = normalized.length;
+      }
+    }
+  }
+  return bestPreset;
 }

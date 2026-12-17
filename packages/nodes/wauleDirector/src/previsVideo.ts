@@ -1,16 +1,66 @@
-// ACT: 预演小样视频：逐帧离线渲染后用 WebCodecs 编码，自带最小的 MP4（H.264）/WebM（VP9、VP8）封装，不依赖第三方库。
+// ACT: 预演小样视频：逐帧离线渲染后用 WebCodecs 编码，自带最小的 MP4（H.264 + 可选 AAC）/WebM（VP9/VP8 + 可选 Opus）封装，不依赖第三方库。
 // 帧时间戳按帧号精确给出，渲染慢也不会变成慢动作；MP4 把 moov 放在最前，网页和剪辑软件都能直接拖进去。
 
-export interface PrevisVideo { blob: Blob; mimeType: string; extension: "mp4" | "webm" }
-export interface PrevisRecorder { add(frame: CanvasImageSource, index: number): Promise<void>; finish(): Promise<PrevisVideo>; close(): void }
+export interface PrevisVideo {
+  blob: Blob;
+  mimeType: string;
+  extension: "mp4" | "webm";
+  hasAudio?: boolean;
+}
+
+export interface PrevisAudioChunk {
+  data: Uint8Array;
+  timestamp: number;
+  duration: number;
+}
+
+export interface PrevisEncodedAudio {
+  codec: "aac" | "opus";
+  sampleRate: number;
+  channels: number;
+  description?: Uint8Array;
+  chunks: PrevisAudioChunk[];
+}
+
+export interface PrevisAudioMixInput {
+  video: PrevisVideo;
+  audioBlob?: Blob;
+  width: number;
+  height: number;
+  fps: number;
+  durationSeconds: number;
+}
+
+export type PrevisAudioMixHook = (
+  input: PrevisAudioMixInput,
+) => Promise<PrevisVideo | Blob | undefined> | PrevisVideo | Blob | undefined;
+
+export interface PrevisRecorderOptions {
+  audioBlob?: Blob;
+  audioMix?: PrevisAudioMixHook;
+}
+
+export interface PrevisRecorder {
+  add(frame: CanvasImageSource, index: number): Promise<void>;
+  finish(): Promise<PrevisVideo>;
+  close(): void;
+}
 
 interface Chunk { data: Uint8Array; key: boolean; timestamp: number }
 
 const h264Codecs = ["avc1.640028", "avc1.4d0028", "avc1.42001f"];
 const webmCodecs: [string, string][] = [["vp09.00.10.08", "V_VP9"], ["vp8", "V_VP8"]];
+const targetAudioSampleRate = 48000;
+const targetAudioChannels = 2;
+const targetAudioBitrate = 128000;
 
 /** 选能用的编码器：优先 H.264（MP4），否则 VP9/VP8（WebM）。都不支持时报中文说明。 */
-export async function createPrevisRecorder(width: number, height: number, fps: number): Promise<PrevisRecorder> {
+export async function createPrevisRecorder(
+  width: number,
+  height: number,
+  fps: number,
+  options?: PrevisRecorderOptions,
+): Promise<PrevisRecorder> {
   if (typeof VideoEncoder === "undefined" || typeof VideoFrame === "undefined") throw new Error("当前浏览器不支持视频编码（WebCodecs），请用新版 Chrome 或 Edge 打开再导出预演小样");
   const base = { width, height, framerate: fps, bitrate: Math.round(width * height * fps * 0.1) };
   const profiles: Array<Pick<VideoEncoderConfig, "hardwareAcceleration" | "latencyMode">> = [
@@ -21,20 +71,157 @@ export async function createPrevisRecorder(width: number, height: number, fps: n
     for (const profile of profiles) {
       const config: VideoEncoderConfig = { ...base, ...profile, codec, avc: { format: "avc" } };
       if (!(await VideoEncoder.isConfigSupported(config).catch(() => undefined))?.supported) continue;
-      try { return startRecorder(config, "mp4", fps); } catch { continue; }
+      try { return startRecorder(config, "mp4", fps, "", options); } catch { continue; }
     }
   }
   for (const [codec, id] of webmCodecs) {
     for (const profile of profiles) {
       const config: VideoEncoderConfig = { ...base, ...profile, codec };
       if (!(await VideoEncoder.isConfigSupported(config).catch(() => undefined))?.supported) continue;
-      try { return startRecorder(config, "webm", fps, id); } catch { continue; }
+      try { return startRecorder(config, "webm", fps, id, options); } catch { continue; }
     }
   }
   throw new Error("当前浏览器没有可用的 H.264 / VP9 / VP8 视频编码器，无法导出预演小样");
 }
 
-function startRecorder(config: VideoEncoderConfig, format: "mp4" | "webm", fps: number, codecId = ""): PrevisRecorder {
+function toUint8Array(value: AllowSharedBufferSource): Uint8Array {
+  return ArrayBuffer.isView(value)
+    ? new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength))
+    : new Uint8Array(value.slice(0));
+}
+
+/**
+ * 离线解码音频 Blob 并使用 WebCodecs AudioEncoder 编码为目标容器音轨（MP4->AAC-LC，WebM->Opus）。
+ * 环境不支持或解码失败时静默返回 undefined，保证纯视频导出零回归。
+ */
+export async function encodeAudioBlobForContainer(
+  audioBlob: Blob,
+  container: "mp4" | "webm",
+  durationSeconds: number,
+): Promise<PrevisEncodedAudio | undefined> {
+  if (typeof AudioEncoder === "undefined" || typeof AudioData === "undefined" || typeof OfflineAudioContext === "undefined") return undefined;
+  const codecString = container === "mp4" ? "mp4a.40.2" : "opus";
+  const encoderConfig: AudioEncoderConfig = {
+    codec: codecString,
+    sampleRate: targetAudioSampleRate,
+    numberOfChannels: targetAudioChannels,
+    bitrate: targetAudioBitrate,
+  };
+  const support = await AudioEncoder.isConfigSupported(encoderConfig).catch(() => undefined);
+  if (!support?.supported) return undefined;
+
+  const AudioCtx = globalThis.AudioContext ?? (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return undefined;
+
+  let decoded: AudioBuffer;
+  const decodeContext = new AudioCtx();
+  try {
+    decoded = await decodeContext.decodeAudioData(await audioBlob.arrayBuffer());
+  } catch {
+    return undefined;
+  } finally {
+    await decodeContext.close().catch(() => undefined);
+  }
+
+  const targetDuration = Math.max(0.05, Math.min(decoded.duration, durationSeconds));
+  const totalFrames = Math.max(1, Math.round(targetDuration * targetAudioSampleRate));
+  const offline = new OfflineAudioContext(targetAudioChannels, totalFrames, targetAudioSampleRate);
+  const source = offline.createBufferSource();
+  source.buffer = decoded;
+  source.connect(offline.destination);
+  source.start(0, 0, targetDuration);
+  const rendered = await offline.startRendering().catch(() => undefined);
+  if (!rendered) return undefined;
+
+  const chunks: PrevisAudioChunk[] = [];
+  let description: Uint8Array | undefined;
+  let failure: unknown;
+  const encoder = new AudioEncoder({
+    output(chunk, metadata) {
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      chunks.push({
+        data,
+        timestamp: chunk.timestamp,
+        duration: chunk.duration ?? Math.round((container === "mp4" ? 1024 : 960) * 1e6 / targetAudioSampleRate),
+      });
+      const desc = metadata?.decoderConfig?.description;
+      if (desc && !description) description = toUint8Array(desc);
+    },
+    error(error) { failure = error; },
+  });
+
+  try {
+    encoder.configure(encoderConfig);
+    const frameBlock = container === "mp4" ? 1024 : 960;
+    const channelData = Array.from({ length: targetAudioChannels }, (_, index) => rendered.getChannelData(Math.min(index, rendered.numberOfChannels - 1)));
+    for (let offset = 0; offset < rendered.length; offset += frameBlock) {
+      if (failure) return undefined;
+      const count = Math.min(frameBlock, rendered.length - offset);
+      const planar = new Float32Array(count * targetAudioChannels);
+      for (let channel = 0; channel < targetAudioChannels; channel++) {
+        planar.set(channelData[channel]!.subarray(offset, offset + count), channel * count);
+      }
+      const audioData = new AudioData({
+        format: "f32-planar",
+        sampleRate: targetAudioSampleRate,
+        numberOfFrames: count,
+        numberOfChannels: targetAudioChannels,
+        timestamp: Math.round(offset * 1e6 / targetAudioSampleRate),
+        data: planar,
+      });
+      try {
+        encoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
+    }
+    await encoder.flush();
+    if (failure || !chunks.length) return undefined;
+    return {
+      codec: container === "mp4" ? "aac" : "opus",
+      sampleRate: targetAudioSampleRate,
+      channels: targetAudioChannels,
+      description,
+      chunks,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (encoder.state !== "closed") encoder.close();
+  }
+}
+
+/** 对已生成的预演视频应用外部 audioMix 钩子，保持返回结构干净统一。 */
+export async function applyPrevisAudioMix(
+  video: PrevisVideo,
+  options: { audioBlob?: Blob; audioMix?: PrevisAudioMixHook; width: number; height: number; fps: number; durationSeconds: number },
+): Promise<PrevisVideo> {
+  if (!options.audioMix) return video;
+  const mixed = await options.audioMix({
+    video,
+    audioBlob: options.audioBlob,
+    width: options.width,
+    height: options.height,
+    fps: options.fps,
+    durationSeconds: options.durationSeconds,
+  });
+  if (!mixed) return video;
+  if (mixed instanceof Blob) {
+    const mimeType = mixed.type || video.mimeType;
+    const extension: "mp4" | "webm" = mimeType.includes("webm") ? "webm" : mimeType.includes("mp4") ? "mp4" : video.extension;
+    return { blob: mixed, mimeType, extension, hasAudio: true };
+  }
+  return { ...mixed, hasAudio: mixed.hasAudio ?? true };
+}
+
+function startRecorder(
+  config: VideoEncoderConfig,
+  format: "mp4" | "webm",
+  fps: number,
+  codecId = "",
+  options?: PrevisRecorderOptions,
+): PrevisRecorder {
   const chunks: Chunk[] = [];
   let description: Uint8Array | undefined;
   let failure: unknown;
@@ -44,7 +231,7 @@ function startRecorder(config: VideoEncoderConfig, format: "mp4" | "webm", fps: 
       chunk.copyTo(data);
       chunks.push({ data, key: chunk.type === "key", timestamp: chunk.timestamp });
       const value = metadata?.decoderConfig?.description;
-      if (value && !description) { description = new Uint8Array(value.byteLength); description.set(ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value)); }
+      if (value && !description) description = toUint8Array(value);
     },
     error(error) { failure = error; },
   });
@@ -70,11 +257,39 @@ function startRecorder(config: VideoEncoderConfig, format: "mp4" | "webm", fps: 
       encoder.close();
       if (!chunks.length) throw new Error("没有编码出任何画面");
       const width = config.width, height = config.height;
+      const durationSeconds = chunks.length / fps;
+      // 未指定自定义 audioMix 但传入 audioBlob 时，尝试离线编码并直接封装进容器第二轨；失败时优雅退回纯视频。
+      const embeddedAudio = !options?.audioMix && options?.audioBlob
+        ? await encodeAudioBlobForContainer(options.audioBlob, format, durationSeconds).catch(() => undefined)
+        : undefined;
+      let result: PrevisVideo;
       if (format === "mp4") {
         if (!description) throw new Error("H.264 编码器没有给出解码参数，无法封装 MP4");
-        return { blob: new Blob([muxMp4(chunks, description, width, height, fps)], { type: "video/mp4" }), mimeType: "video/mp4", extension: "mp4" };
+        result = {
+          blob: new Blob([muxMp4(chunks, description, width, height, fps, embeddedAudio)], { type: "video/mp4" }),
+          mimeType: "video/mp4",
+          extension: "mp4",
+          ...(embeddedAudio ? { hasAudio: true } : {}),
+        };
+      } else {
+        result = {
+          blob: new Blob([muxWebm(chunks, codecId, width, height, fps, embeddedAudio)], { type: "video/webm" }),
+          mimeType: "video/webm",
+          extension: "webm",
+          ...(embeddedAudio ? { hasAudio: true } : {}),
+        };
       }
-      return { blob: new Blob([muxWebm(chunks, codecId, width, height, fps)], { type: "video/webm" }), mimeType: "video/webm", extension: "webm" };
+      if (options?.audioMix) {
+        return applyPrevisAudioMix(result, {
+          audioBlob: options.audioBlob,
+          audioMix: options.audioMix,
+          width,
+          height,
+          fps,
+          durationSeconds,
+        });
+      }
+      return result;
     },
     close() { if (encoder.state !== "closed") encoder.close(); },
   };
@@ -95,14 +310,57 @@ function box(type: string, ...parts: (number[] | Uint8Array)[]): Uint8Array {
 const fullBox = (type: string, version: number, flags: number, ...parts: (number[] | Uint8Array)[]) => box(type, [version, flags >>> 16 & 255, flags >>> 8 & 255, flags & 255], ...parts);
 const matrix = [...u32(0x00010000), ...u32(0), ...u32(0), ...u32(0), ...u32(0x00010000), ...u32(0), ...u32(0), ...u32(0), ...u32(0x40000000)];
 
-export function muxMp4(chunks: Chunk[], avcC: Uint8Array, width: number, height: number, fps: number): Uint8Array<ArrayBuffer> {
+function buildMp4AudioTrak(audio: PrevisEncodedAudio, durationMs: number, audioOffset: number): Uint8Array {
+  const count = audio.chunks.length;
+  const sampleRate = Math.max(8000, Math.round(audio.sampleRate));
+  const channels = Math.max(1, Math.min(2, Math.round(audio.channels)));
+  const sampleDurations = audio.chunks.map(chunk => Math.max(1, Math.round(chunk.duration * sampleRate / 1e6)));
+  const totalSamples = sampleDurations.reduce((sum, item) => sum + item, 0);
+  const uniformDuration = sampleDurations.every(item => item === sampleDurations[0]);
+  const sttsBody = uniformDuration
+    ? [...u32(1), ...u32(count), ...u32(sampleDurations[0]!)]
+    : [...u32(count), ...sampleDurations.flatMap(item => [...u32(1), ...u32(item)])];
+  // 48kHz stereo AAC-LC 默认 AudioSpecificConfig 为 0x11 0x90。
+  const asc = audio.description?.length ? [...audio.description] : [0x11, 0x90];
+  const decoderSpecific = [0x05, asc.length, ...asc];
+  const decoderConfig = [0x04, 13 + decoderSpecific.length, 0x40, 0x15, 0x00, 0x00, 0x00, ...u32(targetAudioBitrate), ...u32(targetAudioBitrate), ...decoderSpecific];
+  const slConfig = [0x06, 0x01, 0x02];
+  const esDescriptor = [0x03, 3 + decoderConfig.length + slConfig.length, 0x00, 0x02, 0x00, ...decoderConfig, ...slConfig];
+
+  return box("trak",
+    fullBox("tkhd", 0, 3, u32(0), u32(0), u32(2), u32(0), u32(durationMs), new Array(8).fill(0), u16(0), u16(0), u16(0x0100), u16(0), matrix, u32(0), u32(0)),
+    box("mdia",
+      fullBox("mdhd", 0, 0, u32(0), u32(0), u32(sampleRate), u32(totalSamples), u16(0x55c4), u16(0)),
+      fullBox("hdlr", 0, 0, u32(0), text("soun"), new Array(12).fill(0), text("SoundHandler"), [0]),
+      box("minf",
+        fullBox("smhd", 0, 0, u16(0), u16(0)),
+        box("dinf", fullBox("dref", 0, 0, u32(1), fullBox("url ", 0, 1))),
+        box("stbl",
+          fullBox("stsd", 0, 0, u32(1), box("mp4a", new Array(6).fill(0), u16(1), new Array(8).fill(0), u16(channels), u16(16), u16(0), u16(0), u32(sampleRate << 16), fullBox("esds", 0, 0, esDescriptor))),
+          fullBox("stts", 0, 0, sttsBody),
+          fullBox("stsc", 0, 0, u32(1), u32(1), u32(count), u32(1)),
+          fullBox("stsz", 0, 0, u32(0), u32(count), audio.chunks.flatMap(chunk => u32(chunk.data.length))),
+          fullBox("stco", 0, 0, u32(1), u32(audioOffset))))));
+}
+
+export function muxMp4(
+  chunks: Chunk[],
+  avcC: Uint8Array,
+  width: number,
+  height: number,
+  fps: number,
+  audio?: PrevisEncodedAudio,
+): Uint8Array<ArrayBuffer> {
   const count = chunks.length;
   const durationMs = Math.round(count * 1000 / fps);
+  const hasAudio = !!audio && audio.codec === "aac" && audio.chunks.length > 0;
   // 硬件编码器可能输出B帧（解码顺序≠显示顺序）：这时写 ctts（v1，允许负偏移）给出每帧显示时间，没有重排就不写。
   const reordered = chunks.some((chunk, index) => Math.round(chunk.timestamp * fps / 1e6) !== index);
   const ftyp = box("ftyp", text("isom"), u32(512), text("isomiso2avc1mp41"));
+  const videoDataSize = chunks.reduce((sum, chunk) => sum + chunk.data.length, 0);
+  const audioDataSize = hasAudio ? audio.chunks.reduce((sum, chunk) => sum + chunk.data.length, 0) : 0;
   const moov = (dataOffset: number) => box("moov",
-    fullBox("mvhd", 0, 0, u32(0), u32(0), u32(1000), u32(durationMs), u32(0x00010000), u16(0x0100), new Array(10).fill(0), matrix, new Array(24).fill(0), u32(2)),
+    fullBox("mvhd", 0, 0, u32(0), u32(0), u32(1000), u32(durationMs), u32(0x00010000), u16(0x0100), new Array(10).fill(0), matrix, new Array(24).fill(0), u32(hasAudio ? 3 : 2)),
     box("trak",
       fullBox("tkhd", 0, 3, u32(0), u32(0), u32(1), u32(0), u32(durationMs), new Array(8).fill(0), u16(0), u16(0), u16(0), u16(0), matrix, u32(width << 16), u32(height << 16)),
       box("mdia",
@@ -118,16 +376,20 @@ export function muxMp4(chunks: Chunk[], avcC: Uint8Array, width: number, height:
             fullBox("stss", 0, 0, u32(chunks.filter(chunk => chunk.key).length), chunks.flatMap((chunk, index) => chunk.key ? u32(index + 1) : [])),
             fullBox("stsc", 0, 0, u32(1), u32(1), u32(count), u32(1)),
             fullBox("stsz", 0, 0, u32(0), u32(count), chunks.flatMap(chunk => u32(chunk.data.length))),
-            fullBox("stco", 0, 0, u32(1), u32(dataOffset)))))));
+            fullBox("stco", 0, 0, u32(1), u32(dataOffset)))))),
+    ...(hasAudio ? [buildMp4AudioTrak(audio, durationMs, dataOffset + videoDataSize)] : []));
   // moov 放前面（边下边播）；它的大小与偏移值无关，先量一次再填真实偏移。
   const moovSize = moov(0).length;
-  const dataSize = chunks.reduce((sum, chunk) => sum + chunk.data.length, 0);
+  const dataSize = videoDataSize + audioDataSize;
   const head = moov(ftyp.length + moovSize + 8);
   const out = new Uint8Array(ftyp.length + moovSize + 8 + dataSize);
   out.set(ftyp, 0); out.set(head, ftyp.length);
   let offset = ftyp.length + moovSize;
   out.set([...u32(8 + dataSize), ...text("mdat")], offset); offset += 8;
   for (const chunk of chunks) { out.set(chunk.data, offset); offset += chunk.data.length; }
+  if (hasAudio) {
+    for (const chunk of audio.chunks) { out.set(chunk.data, offset); offset += chunk.data.length; }
+  }
   return out;
 }
 
@@ -146,21 +408,79 @@ function element(id: number, ...parts: (number[] | Uint8Array)[]): Uint8Array {
 function uint(value: number, width = 0) { const bytes: number[] = []; for (let rest = value; rest > 0 || bytes.length === 0; rest = Math.floor(rest / 256)) bytes.unshift(rest & 255); while (bytes.length < width) bytes.unshift(0); return bytes; }
 function float64(value: number) { const out = new Uint8Array(8); new DataView(out.buffer).setFloat64(0, value); return out; }
 
-export function muxWebm(chunks: Chunk[], codecId: string, width: number, height: number, fps: number): Uint8Array<ArrayBuffer> {
+function buildOpusHead(sampleRate: number, channels: number, description?: Uint8Array): Uint8Array {
+  if (description && description.length >= 19 && String.fromCharCode(...description.slice(0, 8)) === "OpusHead") {
+    return description;
+  }
+  const head = new Uint8Array(19);
+  head.set(text("OpusHead"), 0);
+  head[8] = 1;
+  head[9] = Math.max(1, Math.min(2, Math.round(channels)));
+  // 默认 Opus 编码预跳过 312 samples（小端）。
+  head[10] = 0x38;
+  head[11] = 0x01;
+  const rate = Math.max(8000, Math.round(sampleRate));
+  head[12] = rate & 255;
+  head[13] = (rate >>> 8) & 255;
+  head[14] = (rate >>> 16) & 255;
+  head[15] = (rate >>> 24) & 255;
+  return head;
+}
+
+export function muxWebm(
+  chunks: Chunk[],
+  codecId: string,
+  width: number,
+  height: number,
+  fps: number,
+  audio?: PrevisEncodedAudio,
+): Uint8Array<ArrayBuffer> {
   const frameMs = 1000 / fps;
+  const hasAudio = !!audio && audio.codec === "opus" && audio.chunks.length > 0;
   const header = element(0x1A45DFA3, element(0x4286, uint(1)), element(0x42F7, uint(1)), element(0x42F2, uint(4)), element(0x42F3, uint(8)), element(0x4282, text("webm")), element(0x4287, uint(4)), element(0x4285, uint(2)));
   const info = element(0x1549A966, element(0x2AD7B1, uint(1000000)), element(0x4D80, text("WauleDirector")), element(0x5741, text("WauleDirector")), element(0x4489, float64(chunks.length * frameMs)));
-  const tracks = element(0x1654AE6B, element(0xAE, element(0xD7, uint(1)), element(0x73C5, uint(1)), element(0x83, uint(1)), element(0x86, text(codecId)), element(0x23E383, uint(Math.round(1e9 / fps))), element(0xE0, element(0xB0, uint(width)), element(0xBA, uint(height)))));
+  const videoTrack = element(0xAE, element(0xD7, uint(1)), element(0x73C5, uint(1)), element(0x83, uint(1)), element(0x86, text(codecId)), element(0x23E383, uint(Math.round(1e9 / fps))), element(0xE0, element(0xB0, uint(width)), element(0xBA, uint(height))));
+  const audioTrack = hasAudio
+    ? element(
+      0xAE,
+      element(0xD7, uint(2)),
+      element(0x73C5, uint(2)),
+      element(0x83, uint(2)),
+      element(0x86, text("A_OPUS")),
+      element(0x63A2, buildOpusHead(audio.sampleRate, audio.channels, audio.description)),
+      element(0xE1, element(0xB5, float64(audio.sampleRate)), element(0x9F, uint(audio.channels))),
+    )
+    : undefined;
+  const tracks = audioTrack ? element(0x1654AE6B, videoTrack, audioTrack) : element(0x1654AE6B, videoTrack);
+
   // 每个关键帧开一个 Cluster（关键帧间隔2秒，块内相对时间不会溢出 int16）。
   const clusters: { time: number; bytes: Uint8Array }[] = [];
   let group: { time: number; blocks: Uint8Array[] } | undefined;
   const flush = () => { if (group) clusters.push({ time: group.time, bytes: element(0x1F43B675, element(0xE7, uint(group.time)), ...group.blocks) }); };
-  chunks.forEach((chunk, index) => {
-    const time = Math.round(index * frameMs);
-    if (!group || chunk.key) { flush(); group = { time, blocks: [] }; }
-    const relative = time - group.time;
-    group.blocks.push(element(0xA3, [0x81, relative >> 8 & 255, relative & 255, chunk.key ? 0x80 : 0], chunk.data));
-  });
+
+  if (!hasAudio) {
+    chunks.forEach((chunk, index) => {
+      const time = Math.round(index * frameMs);
+      if (!group || chunk.key) { flush(); group = { time, blocks: [] }; }
+      const relative = time - group.time;
+      group.blocks.push(element(0xA3, [0x81, relative >> 8 & 255, relative & 255, chunk.key ? 0x80 : 0], chunk.data));
+    });
+  } else {
+    type MuxItem = { trackByte: number; time: number; key: boolean; data: Uint8Array; order: number };
+    const items: MuxItem[] = [
+      ...chunks.map((chunk, index) => ({ trackByte: 0x81, time: Math.round(index * frameMs), key: chunk.key, data: chunk.data, order: 0 })),
+      ...audio.chunks.map(chunk => ({ trackByte: 0x82, time: Math.max(0, Math.round(chunk.timestamp / 1000)), key: true, data: chunk.data, order: 1 })),
+    ];
+    items.sort((left, right) => left.time - right.time || left.order - right.order);
+    for (const item of items) {
+      if (!group || (item.trackByte === 0x81 && item.key) || item.time - group.time > 30000) {
+        flush();
+        group = { time: item.time, blocks: [] };
+      }
+      const relative = item.time - group.time;
+      group.blocks.push(element(0xA3, [item.trackByte, relative >> 8 & 255, relative & 255, item.key ? 0x80 : 0], item.data));
+    }
+  }
   flush();
   // Cues 放在 Cluster 前面，位置用定长8字节，这样 Cues 的大小不受偏移影响。
   const cues = (positions: number[]) => element(0x1C53BB6B, ...clusters.map((cluster, index) => element(0xBB, element(0xB3, uint(cluster.time, 8)), element(0xB7, element(0xF7, uint(1)), element(0xF1, uint(positions[index] ?? 0, 8))))));

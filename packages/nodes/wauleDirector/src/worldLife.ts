@@ -18,6 +18,21 @@ import { getCharacterAnimation } from "./characterAnimations";
 import { getTerrainHeight } from "./terrainModel";
 import { createCollisionIndex, createCollisionShape } from "./sceneCollision";
 import { intersectSupportObjects } from "./supportRaycast";
+import {
+  applyActorBreathing,
+  applyActorLookAt,
+  applyActorTurnLean,
+  applyArmReachIk,
+  captureActorExpressionBase,
+  computeActorGaitMatch,
+  createActorExpressionRuntime,
+  crossFadeActorPose,
+  resetActorExpressionRuntime,
+  restoreActorExpressionPose,
+  type ActorExpressionRuntime,
+  type ArmSide,
+} from "./actorExpression";
+import { setRiggedPersonIdentityColor } from "./riggedPerson";
 
 type LifeRandom = (() => number) & { state: number };
 type LifeRegion = { key: string; navMesh: NavMesh | undefined; simulation: crowd.Crowd; proxies: Map<string, string>; center: Vector3; radius: number; failure: string };
@@ -31,12 +46,12 @@ type LifeSite = { point: Vector3; road?: { edge: number; distance: number; point
 type SeekLeg = { point: number; site?: LifeSite; path: Vector3[]; length: number; seconds: number; hold: number; sideways?: boolean; traversal?: { fromDistance: number; toDistance: number; state: LocalTraversal } };
 type SeekPlan = { group: LifeGroup; signature: string; origin: Vector3; heading: number; legs: SeekLeg[]; duration: number; cycle: number; blocked: boolean };
 type EditTransform = { position: Vector3; quaternion: Quaternion; scale: Vector3; signature: string };
-type LifeMember = { objectId: string; signature: string; visual: LifeVisual; editTransform: EditTransform; relative: Matrix4; repositioned?: boolean };
+type LifeMember = { objectId: string; signature: string; visual: LifeVisual; editTransform: EditTransform; relative: Matrix4; repositioned?: boolean; identityColor?: string; expression: ActorExpressionRuntime };
 type LifeBodyShape = { bounds: Box3; footprint: Box3; tilt: Quaternion; heading: number; radius: number; height: number; profile: LifeNavigationProfile };
 type GroundDisplay = { height: number; target: number; time: number };
 type LocalTraversal = { kind: "jump" | "climb" | "vault" | "leap"; phase: "approach" | "flight"; path: [number, number, number][]; start: number; duration: number; heading: number };
-type LifeActor = { seekPlan?: SeekPlan; seekDistance?: number; groundDisplay?: GroundDisplay; traversal?: LocalTraversal; sideways?: boolean; id: string; objectId: string; index: number; group: LifeGroup; track: PerformanceTrack; signature: string; bindingSignature: string; primarySignature: string; worldMatrix: Matrix4; visual: LifeVisual; members: LifeMember[]; editTransform: EditTransform; tilt: Quaternion; bodyOffset: Vector3; baseOffset: number; initialPoint?: Vector3; radius: number; height: number; region?: string; agentId?: string; roadEdge: number; roadDistance: number; roadSpeed: number; scheduledAt?: number; started: boolean; previous: Vector3; current: Vector3; velocity: Vector3; speed: number; heading: number; mind: LifeMind; activity?: LifeActivityState };
-type ActorSnapshot = { id: string; index: number; groupId: string; signature: string; sideways?: boolean; groundDisplay?: GroundDisplay; traversal?: LocalTraversal; radius: number; height: number; region?: string; agentId?: string; roadEdge: number; roadDistance: number; roadSpeed: number; scheduledAt?: number; started: boolean; initialPoint?: number[]; previous: number[]; current: number[]; velocity: number[]; speed: number; heading: number; state: string; random: number; until: number; senseAt: number; repathAt: number; target?: number[]; threat?: number[]; patrol: number; activity?: ActivitySnapshot; visual: ReturnType<LifeVisual["snapshot"]>; members?: { objectId: string; visual: ReturnType<LifeVisual["snapshot"]> }[] };
+type LifeActor = { seekPlan?: SeekPlan; seekDistance?: number; groundDisplay?: GroundDisplay; traversal?: LocalTraversal; sideways?: boolean; id: string; objectId: string; index: number; group: LifeGroup; track: PerformanceTrack; signature: string; bindingSignature: string; primarySignature: string; worldMatrix: Matrix4; visual: LifeVisual; members: LifeMember[]; editTransform: EditTransform; tilt: Quaternion; bodyOffset: Vector3; baseOffset: number; initialPoint?: Vector3; radius: number; height: number; region?: string; agentId?: string; roadEdge: number; roadDistance: number; roadSpeed: number; scheduledAt?: number; started: boolean; previous: Vector3; current: Vector3; velocity: Vector3; speed: number; heading: number; previousHeading: number; turnRate: number; groundSpeed: number; travelDistance: number; leanAngle: number; identityColor?: string; expression: ActorExpressionRuntime; mind: LifeMind; activity?: LifeActivityState };
+type ActorSnapshot = { id: string; index: number; groupId: string; signature: string; sideways?: boolean; groundDisplay?: GroundDisplay; traversal?: LocalTraversal; radius: number; height: number; region?: string; agentId?: string; roadEdge: number; roadDistance: number; roadSpeed: number; scheduledAt?: number; started: boolean; initialPoint?: number[]; previous: number[]; current: number[]; velocity: number[]; speed: number; heading: number; previousHeading?: number; turnRate?: number; groundSpeed?: number; travelDistance?: number; leanAngle?: number; state: string; random: number; until: number; senseAt: number; repathAt: number; target?: number[]; threat?: number[]; patrol: number; activity?: ActivitySnapshot; visual: ReturnType<LifeVisual["snapshot"]>; members?: { objectId: string; visual: ReturnType<LifeVisual["snapshot"]> }[] };
 export type WorldLifeSnapshot = { signature: string; settingsSignature: string; regions: { key: string; navMesh?: NavMesh; simulation: crowd.Crowd; proxies: [string, string][] }[]; actors: ActorSnapshot[]; objectAnimation?: WorldObjectSnapshot; targetTime: number; steppedTime: number; lastWorldClock: number | undefined };
 export type PerformanceActorObject = { trackId: string; objectId?: string; group: Group };
 
@@ -326,6 +341,7 @@ export function createWorldLife(scene: Scene) {
   }
   function removeActor(actor: LifeActor, removeAgent = true) {
     supportCache.delete(actor.id);
+    restoreActorExpressionPose(actor.expression);
     restoreSidePose(actor.visual.group);
     actor.mind.tree?.clearSubgoals();
     if (removeAgent && actor.region && actor.agentId) {
@@ -340,6 +356,7 @@ export function createWorldLife(scene: Scene) {
     group.updateWorldMatrix(true, true);
     if (group.userData.performanceTrackId === actor.group.id) delete group.userData.performanceTrackId;
     for (const member of actor.members) {
+      restoreActorExpressionPose(member.expression);
       member.visual.dispose();
       const source = member.visual.group;
       source.position.copy(member.editTransform.position);
@@ -869,7 +886,10 @@ export function createWorldLife(scene: Scene) {
     actor.mind.target = undefined;
     actor.velocity.set(0, 0, 0);
     actor.speed = 0;
+    actor.groundSpeed = 0;
     actor.roadSpeed = 0;
+    actor.turnRate = 0;
+    actor.leanAngle = 0;
     const region = actor.region ? regions.get(actor.region) : undefined;
     const agent = actor.agentId ? region?.simulation.agents[actor.agentId] : undefined;
     if (!region || !agent || !actor.agentId) return;
@@ -1258,6 +1278,11 @@ export function createWorldLife(scene: Scene) {
     actor.current.copy(start);
     actor.previous.copy(start);
     actor.velocity.set(0, 0, 0);
+    actor.groundSpeed = 0;
+    actor.turnRate = 0;
+    actor.leanAngle = 0;
+    actor.previousHeading = actor.heading;
+    resetActorExpressionRuntime(actor.expression);
     actor.initialPoint = start.clone();
     if (reconnect) connectActorNavigation(actor);
   }
@@ -1291,13 +1316,18 @@ export function createWorldLife(scene: Scene) {
       const member = templates.get(id)! as Group;
       member.updateWorldMatrix(true, true);
       member.userData.performanceTrackId = group.id;
-      return { objectId: id, signature: sourceSignature(id), visual: createLifeObject(member, index, settings.seed ^ hashGroup(group.id)), editTransform: readEditTransform(member, document!.objects.find(object => object.id === id)!), relative: new Matrix4().multiplyMatrices(inverse, member.matrixWorld) };
+      const memberObject = document!.objects.find(item => item.id === id)!;
+      if (skeletalObjectIds.has(id) && memberObject.color) setRiggedPersonIdentityColor(member, memberObject.color);
+      return { objectId: id, signature: sourceSignature(id), visual: createLifeObject(member, index, settings.seed ^ hashGroup(group.id)), editTransform: readEditTransform(member, memberObject), relative: new Matrix4().multiplyMatrices(inverse, member.matrixWorld), identityColor: memberObject.color, expression: createActorExpressionRuntime() };
     });
+    if (skeletalObjectIds.has(object.id) && object.color) setRiggedPersonIdentityColor(source, object.color);
     const actor = {
       id: group.id + ":" + index, objectId: object.id, index, group, track: performanceTracks.get(group.id)!, signature: shapeSignature(group), bindingSignature: bindingSignature(group), primarySignature: sourceSignature(object.id), worldMatrix: source.matrixWorld.clone(), visual, members,
       editTransform: readEditTransform(source, object), tilt, bodyOffset, baseOffset: bounds.min.y,
       radius, height, roadEdge: 0, roadDistance: 0, roadSpeed: 0,
       previous: current.clone(), current, velocity: new Vector3(), speed: 0, heading,
+      previousHeading: heading, turnRate: 0, groundSpeed: 0, travelDistance: 0, leanAngle: 0,
+      identityColor: object.color, expression: createActorExpressionRuntime(),
     } as LifeActor;
     actor.mind = makeMind(actor, createLifeRandom(settings.seed ^ hashGroup(actor.id)));
     source.userData.performanceTrackId = group.id;
@@ -1313,7 +1343,9 @@ export function createWorldLife(scene: Scene) {
         actor.current.copy(progress.current);
         actor.previous.copy(progress.previous ?? progress.current);
         actor.heading = progress.heading ?? actor.heading;
+        actor.previousHeading = actor.heading;
         actor.speed = progress.speed ?? 0;
+        actor.groundSpeed = actor.speed;
         actor.velocity.set(0, 0, 0);
       }
       if (performanceTracks.has(group.id) && actor.activity && Number(planFor(group)!.steps[actor.activity.step]?.id.slice(5)) === 0) teleportActorToStart(actor, actor.track, false);
@@ -1398,16 +1430,23 @@ export function createWorldLife(scene: Scene) {
       source.updateWorldMatrix(true, true);
       const existing = previous.get(id);
       const signature = sourceSignature(id);
+      const memberObject = document!.objects.find(object => object.id === id)!;
       const member: LifeMember = existing?.visual.group === source && existing.signature === signature ? existing : {
         objectId: id, signature, visual: createLifeObject(source, actor.index, settings.seed ^ hashGroup(group.id)),
-        editTransform: readEditTransform(source, document!.objects.find(object => object.id === id)!), relative: new Matrix4(),
+        editTransform: readEditTransform(source, memberObject), relative: new Matrix4(),
+        identityColor: memberObject.color, expression: createActorExpressionRuntime(),
       };
+      if (skeletalObjectIds.has(id) && memberObject.color && member.identityColor !== memberObject.color) {
+        setRiggedPersonIdentityColor(source, memberObject.color);
+        member.identityColor = memberObject.color;
+      }
       retained.add(member);
       member.relative.multiplyMatrices(inverse, source.matrixWorld);
       member.repositioned = false;
       return member;
     });
     for (const member of actor.members) if (!retained.has(member)) {
+      restoreActorExpressionPose(member.expression);
       member.visual.dispose();
       if (member.visual.group.userData.performanceTrackId === actor.group.id) delete member.visual.group.userData.performanceTrackId;
     }
@@ -1550,7 +1589,10 @@ export function createWorldLife(scene: Scene) {
     actor.previous.copy(goal);
     actor.velocity.set(0, 0, 0);
     actor.speed = 0;
+    actor.groundSpeed = 0;
     actor.roadSpeed = 0;
+    actor.turnRate = 0;
+    actor.leanAngle = 0;
     if (!actor.region || !actor.agentId) return;
     const agent = regions.get(actor.region)?.simulation.agents[actor.agentId];
     if (!agent) return;
@@ -1644,11 +1686,23 @@ export function createWorldLife(scene: Scene) {
     })) { actor.velocity.set(0, 0, 0); if (actor.activity && !actor.mind.machine.in("flee")) blockActivity(actor, "飞行活动路线受阻，等待重新安排路线。"); else actor.mind.machine.changeTo("idle"); return; }
     actor.current.copy(destination);
   }
+  function wrapAngle(angle: number) { return Math.atan2(Math.sin(angle), Math.cos(angle)); }
+  function actorHorizontalScale(group: Group) { return Math.max(0.25, Math.hypot(group.scale.x, group.scale.z) / Math.SQRT2); }
+  function syncIdentityBand(objectId: string, group: Group, cachedColor: string | undefined) {
+    if (!skeletalObjectIds.has(objectId)) return cachedColor;
+    const color = document?.objects.find(item => item.id === objectId)?.color;
+    if (color && color !== cachedColor) {
+      setRiggedPersonIdentityColor(group, color);
+      return color;
+    }
+    return cachedColor;
+  }
   function step(worldClock: number) {
     steppedTime += fixedStep;
     updateObjectAnimation(steppedTime, true);
     for (const actor of actors) {
       actor.previous.copy(actor.current);
+      actor.previousHeading = actor.heading;
       const state = actor.activity;
       if (!actor.started && actor.scheduledAt !== undefined && worldClock >= actor.scheduledAt) actor.started = true;
       if (state && !actor.started) {
@@ -1697,12 +1751,28 @@ export function createWorldLife(scene: Scene) {
       if (actor.traversal) updateTraversal(actor);
       actor.velocity.copy(actor.current).sub(actor.previous).multiplyScalar(1 / fixedStep);
       actor.speed = actor.velocity.length();
-      if (Math.hypot(actor.velocity.x, actor.velocity.z) > 0.05) {
+      const horizontalSpeed = Math.hypot(actor.velocity.x, actor.velocity.z);
+      if (horizontalSpeed > 0.05) {
         const yaw = Math.atan2(actor.velocity.x, actor.velocity.z);
-        const turn = Math.atan2(Math.sin(yaw - actor.heading), Math.cos(yaw - actor.heading)) * 0.35;
+        const diff = wrapAngle(yaw - actor.heading);
+        const isPerson = skeletalObjectIds.has(actor.objectId) || capsuleObjectIds.has(actor.objectId);
+        // 人物转向引入人体生理角速度上限与平滑阻尼，告别瞬转陀螺感；车辆等维持原有响应。
+        const maxStepTurn = (horizontalSpeed > 2.2 ? 9.5 : 6.8) * fixedStep;
+        const turn = isPerson ? MathUtils.clamp(diff * (horizontalSpeed > 2.2 ? 0.32 : 0.26), -maxStepTurn, maxStepTurn) : diff * 0.35;
         if (!actor.sideways || [0.25, 0.5, 0.75, 1].every(fraction => bodyMovementClear(actor, actor.current, actor.current, actor.heading + turn * fraction + Math.PI / 2, false, true))) actor.heading += turn;
       }
       faceActivity(actor);
+      const instantTurnRate = wrapAngle(actor.heading - actor.previousHeading) / fixedStep;
+      actor.turnRate = MathUtils.damp(actor.turnRate, instantTurnRate, 9, fixedStep);
+      actor.groundSpeed = MathUtils.damp(actor.groundSpeed, horizontalSpeed, horizontalSpeed > actor.groundSpeed ? 14 : 18, fixedStep);
+      if (actor.groundSpeed < 0.025 && horizontalSpeed < 0.025) actor.groundSpeed = 0;
+      const stepHorizontal = Math.hypot(actor.current.x - actor.previous.x, actor.current.z - actor.previous.z);
+      actor.travelDistance += stepHorizontal / actorHorizontalScale(actor.visual.group);
+      // 左转（turnRate > 0）向左侧 +X 微倾对应负 Z 滚转，右转对应正 Z 滚转。
+      const targetLean = actor.group.locomotion === "ground" && !actor.sideways && actor.groundSpeed > 0.25
+        ? MathUtils.clamp(-actor.turnRate * Math.min(actor.groundSpeed, 5) * 0.055, -0.17, 0.17)
+        : 0;
+      actor.leanAngle = MathUtils.damp(actor.leanAngle, targetLean, 8, fixedStep);
     }
   }
   function groundSupport(point: Vector3) {
@@ -1816,17 +1886,174 @@ export function createWorldLife(scene: Scene) {
     });
     sidePoses.set(group, saved);
   }
+  const lookAtPoint = new Vector3();
+  const reachBox = new Box3();
+  const reachCenter = new Vector3();
+  const reachClamped = new Vector3();
+  const reachLeftPoint = new Vector3();
+  const reachRightPoint = new Vector3();
+  const actorWorldPos = new Vector3();
+  const lookSkipPattern = /回眸|回头看|回首|倒地|躺下|躺着|昏倒|晕倒|摇头|翻滚/i;
+  const reachTextPattern = /推门|推开|递|指|拿|取|摸|按|敲门|举杯|碰杯|伸手|开箱|开柜|扶|握/i;
+  const twoHandReachPattern = /推门|推开|双手|递|捧|开箱|扶/i;
+
+  function resolveObjectFocusPoint(objectId: string, out: Vector3): boolean {
+    const otherActor = objectActors.get(objectId);
+    if (otherActor) {
+      out.copy(otherActor.current);
+      out.y += otherActor.height * 0.88;
+      return true;
+    }
+    const model = templates.get(objectId);
+    if (model) {
+      model.updateWorldMatrix(true, false);
+      reachBox.setFromObject(model);
+      if (!reachBox.isEmpty()) {
+        reachBox.getCenter(out);
+        out.y = MathUtils.lerp(reachBox.min.y, reachBox.max.y, 0.78);
+        return true;
+      }
+    }
+    const anchor = resolveAnchor({ kind: "object", objectId }, false);
+    if (!anchor) return false;
+    out.copy(anchor);
+    out.y += 1.25;
+    return true;
+  }
+
+  function resolveActorLookTarget(
+    actor: LifeActor,
+    activity: LifeActivity | undefined,
+    eventText: string | undefined,
+    libraryName: string | undefined,
+    drawHeading: number,
+    worldPos: Vector3,
+  ): { point: Vector3; weight: number } | undefined {
+    if (libraryName === "cc0LayToIdle" || libraryName === "cc0Roll" || (eventText && lookSkipPattern.test(eventText))) return undefined;
+    if ((actor.mind.machine.in("alert") || actor.mind.machine.in("flee")) && actor.mind.threat) {
+      lookAtPoint.copy(actor.mind.threat);
+      lookAtPoint.y += 1.45;
+      return { point: lookAtPoint, weight: 0.9 };
+    }
+    if (activity?.face) {
+      if (activity.face.kind === "object" && resolveObjectFocusPoint(activity.face.objectId, lookAtPoint)) return { point: lookAtPoint, weight: 0.92 };
+      const facePoint = resolveAnchor(activity.face, false);
+      if (facePoint) {
+        lookAtPoint.copy(facePoint);
+        if (activity.face.kind === "point") lookAtPoint.y += 1.35;
+        return { point: lookAtPoint, weight: 0.88 };
+      }
+    }
+    const eventTargetId = activity && actor.track.events?.find(item => activity.id === "point" + item.at)?.target;
+    if (eventTargetId && resolveObjectFocusPoint(eventTargetId, lookAtPoint)) return { point: lookAtPoint, weight: 0.85 };
+    if (actor.group.locomotion === "ground" && actor.groundSpeed > 0.25) {
+      // 行进弯道中视线提前看向前方转弯方向，营造“眼先动、头跟转、身再转”的自然表演。
+      const leadYaw = drawHeading + MathUtils.clamp(actor.turnRate * 0.45, -0.78, 0.78);
+      lookAtPoint.set(worldPos.x + Math.sin(leadYaw) * 2.8, worldPos.y + actor.height * 0.88, worldPos.z + Math.cos(leadYaw) * 2.8);
+      return { point: lookAtPoint, weight: 0.62 };
+    }
+    // 静止时柔和感应视野正前方最近的同伴，自然建立群像眼神交流。
+    const forwardX = Math.sin(drawHeading);
+    const forwardZ = Math.cos(drawHeading);
+    let nearestActor: LifeActor | undefined;
+    let bestDistanceSq = 6.2 * 6.2;
+    for (const other of actors) {
+      if (other === actor || !other.started) continue;
+      const dx = other.current.x - worldPos.x;
+      const dz = other.current.z - worldPos.z;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < 0.45 || distSq >= bestDistanceSq) continue;
+      const dist = Math.sqrt(distSq);
+      if ((dx * forwardX + dz * forwardZ) / dist < 0.28) continue;
+      bestDistanceSq = distSq;
+      nearestActor = other;
+    }
+    if (nearestActor) {
+      lookAtPoint.copy(nearestActor.current);
+      lookAtPoint.y += nearestActor.height * 0.88;
+      return { point: lookAtPoint, weight: 0.58 };
+    }
+    return undefined;
+  }
+
+  function applyActorInteractionIk(
+    actor: LifeActor,
+    activity: LifeActivity | undefined,
+    action: LifeAction,
+    eventText: string | undefined,
+    libraryName: string | undefined,
+    elapsed: number,
+    drawHeading: number,
+    worldPos: Vector3,
+  ) {
+    if (!activity || actor.groundSpeed > 0.25) return;
+    const targetObjectId = activity.face?.kind === "object"
+      ? activity.face.objectId
+      : actor.track.events?.find(item => activity.id === "point" + item.at)?.target;
+    if (!targetObjectId || targetObjectId === actor.objectId) return;
+    const isReachLibrary = libraryName === "cc0Interact" || libraryName === "cc0InteractRight" || libraryName === "cc0Push" || libraryName === "cc0PickUp" || libraryName === "cc0PickUpRight";
+    const isReachIntent = isReachLibrary || action === "work" || (action === "interact" && !!eventText && reachTextPattern.test(eventText)) || (!!eventText && reachTextPattern.test(eventText));
+    if (!isReachIntent) return;
+    const targetModel = templates.get(targetObjectId);
+    if (!targetModel) return;
+    targetModel.updateWorldMatrix(true, false);
+    reachBox.setFromObject(targetModel);
+    if (reachBox.isEmpty()) return;
+
+    const chestY = worldPos.y + actor.height * 0.72;
+    reachCenter.set(worldPos.x, chestY, worldPos.z);
+    reachBox.clampPoint(reachCenter, reachClamped);
+    reachClamped.y = MathUtils.clamp(reachClamped.y, worldPos.y + actor.height * 0.42, worldPos.y + actor.height * 0.94);
+
+    const dx = reachClamped.x - worldPos.x;
+    const dz = reachClamped.z - worldPos.z;
+    const horizontalDist = Math.hypot(dx, dz);
+    if (horizontalDist < 0.2 || horizontalDist > 1.08) return;
+    const forwardX = Math.sin(drawHeading);
+    const forwardZ = Math.cos(drawHeading);
+    const forwardDot = (dx * forwardX + dz * forwardZ) / horizontalDist;
+    if (forwardDot < 0.18) return;
+
+    const duration = Math.max(0.4, activity.duration);
+    const fadeIn = MathUtils.smoothstep(elapsed / Math.min(0.32, duration * 0.35), 0, 1);
+    const fadeOut = MathUtils.smoothstep((duration - elapsed) / Math.min(0.35, duration * 0.35), 0, 1);
+    const distanceFactor = 1 - MathUtils.smoothstep(horizontalDist, 0.76, 1.08);
+    const weight = (isReachLibrary ? 0.58 : 0.72) * fadeIn * fadeOut * distanceFactor;
+    if (weight <= 0.02) return;
+
+    const leftX = Math.cos(drawHeading);
+    const leftZ = -Math.sin(drawHeading);
+    const lateral = dx * leftX + dz * leftZ;
+    if (libraryName === "cc0Push" || (eventText && twoHandReachPattern.test(eventText))) {
+      reachLeftPoint.set(reachClamped.x + leftX * 0.14, reachClamped.y, reachClamped.z + leftZ * 0.14);
+      reachRightPoint.set(reachClamped.x - leftX * 0.14, reachClamped.y, reachClamped.z - leftZ * 0.14);
+      applyArmReachIk(actor.visual.group, "left", reachLeftPoint, { weight, handAlignTarget: true });
+      applyArmReachIk(actor.visual.group, "right", reachRightPoint, { weight, handAlignTarget: true });
+      return;
+    }
+    const side: ArmSide = libraryName === "cc0Interact" || libraryName === "cc0PickUp"
+      ? "left"
+      : libraryName === "cc0InteractRight" || libraryName === "cc0PickUpRight"
+        ? "right"
+        : lateral > 0.08 ? "left" : "right";
+    applyArmReachIk(actor.visual.group, side, reachClamped, { weight, handAlignTarget: true });
+  }
+
   function drawActors() {
     const alpha = MathUtils.clamp((targetTime - steppedTime) / fixedStep, 0, 1);
     for (const actor of actors) {
       const group = actor.visual.group;
+      restoreActorExpressionPose(actor.expression);
       restoreSidePose(group);
+      actor.identityColor = syncIdentityBand(actor.objectId, group, actor.identityColor);
+      const drawHeading = actor.previousHeading + wrapAngle(actor.heading - actor.previousHeading) * alpha;
       group.position.lerpVectors(actor.previous, actor.current, alpha);
       if (actor.started && actor.group.locomotion === "ground" && actor.traversal?.phase !== "flight") group.position.y = groundDisplayHeight(actor, renderedGroundHeight(actor, group.position));
-      group.position.sub(direction.copy(actor.bodyOffset).applyAxisAngle(up, actor.heading));
+      actorWorldPos.copy(group.position);
+      group.position.sub(direction.copy(actor.bodyOffset).applyAxisAngle(up, drawHeading));
       group.position.y -= actor.baseOffset;
       if (group.parent) group.parent.worldToLocal(group.position);
-      rotation.setFromAxisAngle(up, actor.heading + (actor.sideways ? Math.PI / 2 : 0));
+      rotation.setFromAxisAngle(up, drawHeading + (actor.sideways ? Math.PI / 2 : 0));
       if (actor.group.locomotion === "road") {
         const edge = roadNetworks.get(actor.group.id)?.edges[actor.roadEdge];
         if (edge) rotation.multiply(new Quaternion().setFromAxisAngle(pitchAxis, -Math.asin(MathUtils.clamp(edge.direction.y, -1, 1))));
@@ -1835,32 +2062,76 @@ export function createWorldLife(scene: Scene) {
       if (group.parent) rotation.premultiply(group.parent.getWorldQuaternion(parentRotation).invert());
       group.quaternion.copy(rotation);
       const activity = actor.activity?.phase === "dwell" && !actor.mind.machine.in("alert") && !actor.mind.machine.in("flee") ? planFor(actor.group)?.steps[actor.activity.step] : undefined;
-      const action: LifeAction = actor.mind.machine.in("alert") ? "alert" : activity ? activity.action === "wait" ? "idle" : activity.action === "observe" ? "alert" : activity.action : !actor.activity && actor.mind.machine.in("idle") && actor.group.behavior === "forage" ? "graze" : actor.speed > 0.05 ? "walk" : "idle";
+      const isRigged = skeletalObjectIds.has(actor.objectId);
+      const scaleXZ = actorHorizontalScale(group);
+      const gait = computeActorGaitMatch(actor.groundSpeed, scaleXZ, actor.expression.speedBucket);
+      actor.expression.speedBucket = gait.bucket;
+      const effectiveSpeed = isRigged ? gait.matchedSpeed : actor.speed;
+      const action: LifeAction = actor.mind.machine.in("alert") ? "alert" : activity ? activity.action === "wait" ? "idle" : activity.action === "observe" ? "alert" : activity.action : !actor.activity && actor.mind.machine.in("idle") && actor.group.behavior === "forage" ? "graze" : effectiveSpeed > 0.035 ? "walk" : "idle";
       const event = activity && actor.track.events?.find(event => activity.id === "point" + event.at);
       const elapsed = activity ? Math.max(0, activity.duration - (actor.activity!.until - targetTime)) : 0;
       const sourceTime = Math.min(event?.sourceOut ?? Infinity, (event?.sourceIn ?? 0) + elapsed * (event?.rate ?? 1));
       const motion = event?.motion && activity ? { motion: event.motion, time: sourceTime, duration: event.motion.keyframes.at(-1)!.time } : undefined;
-      let library = actor.sideways && actor.speed > 0.05 ? { name: "cc0CrouchWalk", time: targetTime * 0.6 } : event?.animation ? { name: event.animation, time: sourceTime } : undefined;
+      let library = actor.sideways && effectiveSpeed > 0.035 ? { name: "cc0CrouchWalk", time: targetTime * 0.6 } : event?.animation ? { name: event.animation, time: sourceTime } : undefined;
       if (actor.traversal?.phase === "flight") {
-        const flight = actor.traversal, elapsed = Math.max(0, targetTime - flight.start), fraction = MathUtils.clamp(elapsed / flight.duration, 0, 1);
+        const flight = actor.traversal, flightElapsed = Math.max(0, targetTime - flight.start), fraction = MathUtils.clamp(flightElapsed / flight.duration, 0, 1);
         const name = flight.kind === "climb" ? "cc0ClimbUp" : fraction < 0.2 ? "cc0JumpStart" : fraction > 0.8 ? "cc0JumpLand" : "cc0JumpLoop";
         const duration = getCharacterAnimation(name)?.duration ?? 1;
         library = { name, time: duration * (flight.kind === "climb" ? fraction : fraction < 0.2 ? fraction / 0.2 : fraction > 0.8 ? (fraction - 0.8) / 0.2 : (fraction - 0.2) / 0.6) };
       }
-      actor.visual.animate(targetTime, actor.speed, action, skeletalObjectIds.has(actor.objectId) || capsuleObjectIds.has(actor.objectId) ? motion : undefined, library, event?.rate, actor.seekDistance);
+      // 地面行走期间锁步到缩放校准后的真实水平位移路程，彻底消除起步、拐弯与缩放角色的滑步现象。
+      const lockWalkDistance = isRigged && action === "walk" && !motion && !library && effectiveSpeed > 0.035 && actor.group.locomotion === "ground";
+      const effectiveDistance = actor.seekDistance !== undefined
+        ? actor.seekDistance / scaleXZ
+        : lockWalkDistance ? actor.travelDistance : undefined;
+      actor.visual.animate(targetTime, effectiveSpeed, action, isRigged || capsuleObjectIds.has(actor.objectId) ? motion : undefined, library, event?.rate, effectiveDistance);
+      if (isRigged && !actor.sideways) {
+        const poseKey = library ? "lib:" + library.name : motion ? "mot:" + (event?.clipId ?? event?.at ?? "m") : action === "walk" ? "move:" + gait.bucket : "act:" + action;
+        crossFadeActorPose(actor.expression, group, poseKey, targetTime);
+        captureActorExpressionBase(actor.expression, group);
+        group.updateWorldMatrix(false, true);
+        const breathingIntensity = event?.text && lookSkipPattern.test(event.text) ? 0.35 : motion ? 0.6 : 1;
+        applyActorBreathing(group, targetTime, { seed: actor.id, moving: effectiveSpeed > 0.12, intensity: breathingIntensity, rate: effectiveSpeed > 2.2 ? 1.35 : 1 });
+        if (actor.group.locomotion === "ground" && !motion && actor.traversal?.phase !== "flight") {
+          const forwardPitch = effectiveSpeed > 2.4 ? MathUtils.clamp((effectiveSpeed - 2.4) * 0.025, 0, 0.08) : 0;
+          applyActorTurnLean(group, actor.leanAngle, forwardPitch);
+        }
+        const lookTarget = resolveActorLookTarget(actor, activity, event?.text, library?.name, drawHeading, actorWorldPos);
+        applyActorLookAt(group, lookTarget?.point, { weight: lookTarget?.weight ?? 0, time: targetTime, state: actor.expression.lookAtState });
+        applyActorInteractionIk(actor, activity, action, event?.text, library?.name, elapsed, drawHeading, actorWorldPos);
+      }
       if (actor.sideways && !motion) applySidePose(group);
       group.updateWorldMatrix(false, true);
       actor.worldMatrix.copy(group.matrixWorld);
       // ACT: 一组只运行一份导航，成员复用主物体的刚性变换；不改父层级、不逐帧重算几何。
       for (const member of actor.members) {
         const source = member.visual.group;
+        restoreActorExpressionPose(member.expression);
+        member.identityColor = syncIdentityBand(member.objectId, source, member.identityColor);
         memberMatrix.multiplyMatrices(group.matrixWorld, member.relative);
         if (source.parent) {
           source.parent.updateWorldMatrix(true, false);
           memberMatrix.premultiply(memberParentInverse.copy(source.parent.matrixWorld).invert());
         }
         memberMatrix.decompose(source.position, source.quaternion, source.scale);
-        member.visual.animate(targetTime, actor.speed, action, skeletalObjectIds.has(member.objectId) || capsuleObjectIds.has(member.objectId) ? motion : undefined, library, event?.rate, actor.seekDistance);
+        const memberRigged = skeletalObjectIds.has(member.objectId);
+        const memberScale = actorHorizontalScale(source);
+        const memberGait = computeActorGaitMatch(actor.groundSpeed, memberScale, member.expression.speedBucket);
+        member.expression.speedBucket = memberGait.bucket;
+        const memberSpeed = memberRigged ? memberGait.matchedSpeed : actor.speed;
+        const memberDistance = actor.seekDistance !== undefined
+          ? actor.seekDistance / memberScale
+          : memberRigged && action === "walk" && !motion && !library && memberSpeed > 0.035 && actor.group.locomotion === "ground"
+            ? actor.travelDistance * (scaleXZ / memberScale)
+            : undefined;
+        member.visual.animate(targetTime, memberSpeed, action, memberRigged || capsuleObjectIds.has(member.objectId) ? motion : undefined, library, event?.rate, memberDistance);
+        if (memberRigged) {
+          const memberPoseKey = library ? "lib:" + library.name : motion ? "mot:" + (event?.clipId ?? event?.at ?? "m") : action === "walk" ? "move:" + memberGait.bucket : "act:" + action;
+          crossFadeActorPose(member.expression, source, memberPoseKey, targetTime);
+          captureActorExpressionBase(member.expression, source);
+          applyActorBreathing(source, targetTime, { seed: member.objectId, moving: memberSpeed > 0.12, intensity: motion ? 0.6 : 1, rate: memberSpeed > 2.2 ? 1.35 : 1 });
+          if (actor.group.locomotion === "ground" && !motion) applyActorTurnLean(source, actor.leanAngle, 0);
+        }
         source.updateWorldMatrix(false, true);
       }
     }
@@ -2054,8 +2325,9 @@ export function createWorldLife(scene: Scene) {
       actor.mind.tree?.clearSubgoals(); actor.mind.tree = undefined;
       actor.agentId = actor.region = undefined;
       actor.heading = plan.heading;
+      actor.previousHeading = plan.heading;
       actor.current.copy(plan.origin);
-      actor.speed = actor.roadSpeed = 0; actor.velocity.set(0, 0, 0);
+      actor.speed = actor.roadSpeed = actor.groundSpeed = actor.turnRate = actor.leanAngle = 0; actor.velocity.set(0, 0, 0);
       const elapsed = worldSeconds - actor.scheduledAt!;
       actor.started = elapsed >= 0;
       let remaining = Math.max(0, elapsed), loops = 0;
@@ -2063,6 +2335,17 @@ export function createWorldLife(scene: Scene) {
       if (plan.cycle > 0 && remaining >= entry) { loops = Math.floor((remaining - entry) / plan.cycle); remaining = entry + (remaining - entry) % plan.cycle; }
       let selected = plan.legs[0]!, finished = false, holding = false;
       let travelled = loops * plan.legs.reduce((sum, leg) => sum + leg.length, 0);
+      const samplePathPoint = (path: readonly Vector3[], targetDist: number, out: Vector3) => {
+        let rest = Math.max(0, targetDist);
+        for (let cursor = 1; cursor < path.length; cursor++) {
+          const from = path[cursor - 1]!, to = path[cursor]!, segLen = from.distanceTo(to);
+          if (rest <= segLen && segLen > 0) return out.copy(from).lerp(to, rest / segLen);
+          rest -= segLen;
+        }
+        return out.copy(path[path.length - 1]!);
+      };
+      const aheadSample = new Vector3();
+      const behindSample = new Vector3();
       for (let index = 0; actor.started && index < plan.legs.length; index++) {
         selected = plan.legs[index]!;
         if (!selected.path.length) break;
@@ -2081,6 +2364,29 @@ export function createWorldLife(scene: Scene) {
               actor.current.copy(from).lerp(to, distance / length);
               actor.velocity.copy(to).sub(from).multiplyScalar(selected.length / selected.seconds / length);
               actor.speed = actor.velocity.length(); actor.heading = Math.atan2(actor.velocity.x, actor.velocity.z);
+              actor.groundSpeed = Math.hypot(actor.velocity.x, actor.velocity.z);
+              // 沿路径前后采样确定性切线与转弯角速度，使时间轴拖动与离线导出同样具备平滑转弯与向心微倾。
+              if (selected.path.length > 2 && actor.groundSpeed > 0.15) {
+                const window = Math.min(0.38, Math.max(0.14, actor.groundSpeed * 0.16));
+                samplePathPoint(selected.path, Math.max(0, totalDistance - window), behindSample);
+                samplePathPoint(selected.path, Math.min(selected.length, totalDistance + window), aheadSample);
+                const chordX = aheadSample.x - behindSample.x;
+                const chordZ = aheadSample.z - behindSample.z;
+                if (Math.hypot(chordX, chordZ) > 0.02) actor.heading = Math.atan2(chordX, chordZ);
+                const prevDx = actor.current.x - behindSample.x;
+                const prevDz = actor.current.z - behindSample.z;
+                const nextDx = aheadSample.x - actor.current.x;
+                const nextDz = aheadSample.z - actor.current.z;
+                if (Math.hypot(prevDx, prevDz) > 0.02 && Math.hypot(nextDx, nextDz) > 0.02) {
+                  const yawBefore = Math.atan2(prevDx, prevDz);
+                  const yawAfter = Math.atan2(nextDx, nextDz);
+                  const dtWindow = Math.max(0.08, (window * 2) / Math.max(0.25, actor.groundSpeed));
+                  actor.turnRate = MathUtils.clamp(wrapAngle(yawAfter - yawBefore) / dtWindow, -6, 6);
+                  actor.leanAngle = actor.group.locomotion === "ground"
+                    ? MathUtils.clamp(-actor.turnRate * Math.min(actor.groundSpeed, 5) * 0.055, -0.17, 0.17)
+                    : 0;
+                }
+              }
               break;
             }
             distance -= length;
@@ -2092,6 +2398,8 @@ export function createWorldLife(scene: Scene) {
             const cursor = fraction * (state.path.length - 1), index = Math.min(state.path.length - 2, Math.floor(cursor));
             actor.current.set(...state.path[index]!).lerp(new Vector3(...state.path[index + 1]!), cursor - index);
             actor.heading = state.heading;
+            actor.turnRate = 0;
+            actor.leanAngle = 0;
           }
           break;
         }
@@ -2102,6 +2410,7 @@ export function createWorldLife(scene: Scene) {
         finished = index === plan.legs.length - 1;
       }
       actor.seekDistance = travelled;
+      actor.travelDistance = travelled / actorHorizontalScale(actor.visual.group);
       const state = actor.activity = activityFromPoint(actor.group, selected.point);
       const selectedActivity = planFor(actor.group)!.steps[state.step]!;
       if (selectedActivity.clipOrigin && selectedActivity.clipId) state.originClip = selectedActivity.clipId + ":" + loops;
@@ -2118,11 +2427,18 @@ export function createWorldLife(scene: Scene) {
       if ((holding || finished) && selected.site?.road) { actor.roadEdge = selected.site.road.edge; actor.roadDistance = selected.site.road.distance; }
       if (actor.region && actor.agentId) actor.current.set(...regions.get(actor.region)!.simulation.agents[actor.agentId]!.position).addScaledVector(up, heightOffset(actor.group));
       actor.previous.copy(actor.current);
+      restoreActorExpressionPose(actor.expression);
       restoreSidePose(actor.visual.group);
       actor.visual.restore({ lastTime: undefined, distance: travelled });
-      for (const member of actor.members) member.visual.restore({ lastTime: undefined, distance: travelled });
+      for (const member of actor.members) {
+        restoreActorExpressionPose(member.expression);
+        member.visual.restore({ lastTime: undefined, distance: travelled });
+      }
     }
-    for (const actor of actors) faceActivity(actor, true);
+    for (const actor of actors) {
+      faceActivity(actor, true);
+      actor.previousHeading = actor.heading;
+    }
     drawActors();
     return true;
   }
@@ -2365,7 +2681,7 @@ export function createWorldLife(scene: Scene) {
       signature: structuralSignature, settingsSignature: JSON.stringify(settings), targetTime, steppedTime, lastWorldClock,
       objectAnimation: objectAnimation.snapshot(),
       regions: [...regions.values()].map(region => ({ key: region.key, navMesh: region.navMesh, simulation: cloneLifeState(region.simulation), proxies: [...region.proxies] })),
-      actors: actors.map(actor => ({ id: actor.id, index: actor.index, groupId: actor.group.id, signature: actor.signature, sideways: actor.sideways, traversal: actor.traversal && structuredClone(actor.traversal), groundDisplay: actor.groundDisplay && { ...actor.groundDisplay }, radius: actor.radius, height: actor.height, region: actor.region, agentId: actor.agentId, roadEdge: actor.roadEdge, roadDistance: actor.roadDistance, roadSpeed: actor.roadSpeed, scheduledAt: actor.scheduledAt, started: actor.started, initialPoint: actor.initialPoint?.toArray(), previous: actor.previous.toArray(), current: actor.current.toArray(), velocity: actor.velocity.toArray(), speed: actor.speed, heading: actor.heading, state: states.find(state => actor.mind.machine.in(state)) ?? "idle", random: actor.mind.random.state, until: actor.mind.until, senseAt: actor.mind.senseAt, repathAt: actor.mind.repathAt, ...(actor.mind.target ? { target: actor.mind.target.toArray() } : {}), ...(actor.mind.threat ? { threat: actor.mind.threat.toArray() } : {}), patrol: actor.mind.patrol, ...(actor.activity ? { activity: { ...actor.activity, goal: actor.activity.goal?.toArray(), roadPath: [...actor.activity.roadPath], ...(actor.mind.tree ? { tree: { status: actor.mind.tree.status, nodes: actor.mind.tree.subgoals.map(goal => ({ node: (goal as LifeGoal).node, status: goal.status })) } } : {}) } } : {}), visual: actor.visual.snapshot(), members: actor.members.map(member => ({ objectId: member.objectId, visual: member.visual.snapshot() })) })),
+      actors: actors.map(actor => ({ id: actor.id, index: actor.index, groupId: actor.group.id, signature: actor.signature, sideways: actor.sideways, traversal: actor.traversal && structuredClone(actor.traversal), groundDisplay: actor.groundDisplay && { ...actor.groundDisplay }, radius: actor.radius, height: actor.height, region: actor.region, agentId: actor.agentId, roadEdge: actor.roadEdge, roadDistance: actor.roadDistance, roadSpeed: actor.roadSpeed, scheduledAt: actor.scheduledAt, started: actor.started, initialPoint: actor.initialPoint?.toArray(), previous: actor.previous.toArray(), current: actor.current.toArray(), velocity: actor.velocity.toArray(), speed: actor.speed, heading: actor.heading, previousHeading: actor.previousHeading, turnRate: actor.turnRate, groundSpeed: actor.groundSpeed, travelDistance: actor.travelDistance, leanAngle: actor.leanAngle, state: states.find(state => actor.mind.machine.in(state)) ?? "idle", random: actor.mind.random.state, until: actor.mind.until, senseAt: actor.mind.senseAt, repathAt: actor.mind.repathAt, ...(actor.mind.target ? { target: actor.mind.target.toArray() } : {}), ...(actor.mind.threat ? { threat: actor.mind.threat.toArray() } : {}), patrol: actor.mind.patrol, ...(actor.activity ? { activity: { ...actor.activity, goal: actor.activity.goal?.toArray(), roadPath: [...actor.activity.roadPath], ...(actor.mind.tree ? { tree: { status: actor.mind.tree.status, nodes: actor.mind.tree.subgoals.map(goal => ({ node: (goal as LifeGoal).node, status: goal.status })) } } : {}) } } : {}), visual: actor.visual.snapshot(), members: actor.members.map(member => ({ objectId: member.objectId, visual: member.visual.snapshot() })) })),
     };
   }
   function restore(value: WorldLifeSnapshot) {
@@ -2407,6 +2723,11 @@ export function createWorldLife(scene: Scene) {
       actor.initialPoint = initialPoint;
       actor.previous.fromArray(saved.previous); actor.current.fromArray(saved.current); actor.velocity.fromArray(saved.velocity);
       actor.speed = saved.speed; actor.heading = saved.heading;
+      actor.previousHeading = saved.previousHeading ?? saved.heading;
+      actor.turnRate = saved.turnRate ?? 0;
+      actor.groundSpeed = saved.groundSpeed ?? Math.hypot(actor.velocity.x, actor.velocity.z);
+      actor.travelDistance = saved.travelDistance ?? 0;
+      actor.leanAngle = saved.leanAngle ?? 0;
       actor.mind.machine.currentState = actor.mind.machine.get(saved.state);
       actor.mind.random.state = saved.random; actor.mind.until = saved.until; actor.mind.senseAt = saved.senseAt; actor.mind.repathAt = saved.repathAt;
       actor.mind.target = saved.target ? new Vector3().fromArray(saved.target) : undefined;
@@ -2420,9 +2741,11 @@ export function createWorldLife(scene: Scene) {
         actor.activity = { ...activity, goal: activity.goal ? new Vector3().fromArray(activity.goal) : undefined, roadPath: [...activity.roadPath] };
         if (tree) buildActivityTree(actor, tree);
       }
+      resetActorExpressionRuntime(actor.expression);
       restoreSidePose(actor.visual.group);
       actor.visual.restore(saved.visual);
       for (const member of actor.members) {
+        resetActorExpressionRuntime(member.expression);
         const visual = saved.members?.find(saved => saved.objectId === member.objectId)?.visual;
         if (visual) member.visual.restore(visual);
       }

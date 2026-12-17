@@ -8,7 +8,7 @@ export const personBoneNames = [
   "leftClavicle", "leftUpperArm", "leftForeArm", "leftHand", "leftFingers", "leftThigh", "leftShin", "leftFoot", "leftToe",
   "rightClavicle", "rightUpperArm", "rightForeArm", "rightHand", "rightFingers", "rightThigh", "rightShin", "rightFoot", "rightToe",
 ] as const;
-type PersonBoneName = typeof personBoneNames[number];
+export type PersonBoneName = typeof personBoneNames[number];
 const rotationAngle = z.number().finite().min(-180).max(180);
 const hipCoordinate = z.number().finite().min(-1).max(1);
 export const skeletalMotionSchema = z.strictObject({
@@ -25,7 +25,14 @@ export const skeletalMotionSchema = z.strictObject({
   });
 });
 export type SkeletalMotion = z.infer<typeof skeletalMotionSchema>;
-export type SkeletalMotionContext = { motion: SkeletalMotion; time: number; duration: number };
+export type SkeletalMotionContext = {
+  motion: SkeletalMotion;
+  time: number;
+  duration: number;
+  blendWeight?: number;
+  fadeIn?: number;
+  fadeOut?: number;
+};
 
 type CompiledMotion = {
   times: number[];
@@ -129,6 +136,13 @@ export function createSkeletalMotionPlayer(group: Group) {
       if (!bindings.length) capsules ??= findCapsuleRigs(group);
       if (!bindings.length && !capsules?.length) throw new Error("自定义骨骼动作仅支持内置骨骼人物和胶囊人");
       if (!context.duration) return;
+      let weight = context.blendWeight === undefined ? 1 : MathUtils.clamp(context.blendWeight, 0, 1);
+      if (context.fadeIn && context.fadeIn > 0) weight *= MathUtils.smoothstep(context.time / context.fadeIn, 0, 1);
+      if (context.fadeOut && context.fadeOut > 0 && !compiled.loop) {
+        const remaining = context.duration - context.time;
+        weight *= MathUtils.smoothstep(remaining / context.fadeOut, 0, 1);
+      }
+      if (weight <= 0.0001) return;
       // 编排首尾就是实际姿态；不把趴姿等首帧淡回站立，也不提前稀释最后一帧。
       const lastTime = compiled.times[compiled.times.length - 1]!;
       const time = compiled.loop ? context.time % lastTime : MathUtils.clamp(context.time, 0, lastTime);
@@ -142,8 +156,13 @@ export function createSkeletalMotionPlayer(group: Group) {
         let after = 1;
         while (after < compiled.times.length - 1 && compiled.times[after]! < at) after++;
         const t = (at - compiled.times[after - 1]!) / (compiled.times[after]! - compiled.times[after - 1]!);
-        const rotations = new Map(compiled.rotations.map(track => [track.name as string, new Quaternion().slerpQuaternions(track.values[after - 1]!, track.values[after]!, t)]));
-        const hips = compiled.hipsOffsets ? new Vector3().lerpVectors(compiled.hipsOffsets[after - 1]!, compiled.hipsOffsets[after]!, t) : undefined;
+        const identity = new Quaternion();
+        const rotations = new Map(compiled.rotations.map(track => {
+          const sampled = new Quaternion().slerpQuaternions(track.values[after - 1]!, track.values[after]!, t);
+          if (weight < 0.9999) sampled.slerp(identity, 1 - weight);
+          return [track.name as string, sampled];
+        }));
+        const hips = compiled.hipsOffsets ? new Vector3().lerpVectors(compiled.hipsOffsets[after - 1]!, compiled.hipsOffsets[after]!, t).multiplyScalar(weight) : undefined;
         for (const rig of capsules ?? []) poseCapsuleRig(rig, rotations, hips);
         capsulePosed = true;
         return;
@@ -162,14 +181,16 @@ export function createSkeletalMotionPlayer(group: Group) {
           baseRotations.set(bone, base);
           rotation.slerpQuaternions(track.values[previous]!, track.values[next]!, alpha);
           target.copy(bindQuaternion).multiply(rotation);
-          bone.quaternion.copy(target);
+          if (weight < 0.9999) bone.quaternion.copy(base).slerp(target, weight);
+          else bone.quaternion.copy(target);
         }
         if (compiled.hipsOffsets) {
           const { bone, bindPosition } = binding.bones.get("hips")!;
           const base = bone.position.clone();
           basePositions.set(bone, base);
           offset.lerpVectors(compiled.hipsOffsets[previous]!, compiled.hipsOffsets[next]!, alpha).add(bindPosition);
-          bone.position.copy(offset);
+          if (weight < 0.9999) bone.position.copy(base).lerp(offset, weight);
+          else bone.position.copy(offset);
         }
       }
     },
