@@ -158,6 +158,7 @@ export interface MediaModel {
   voices?: MediaModelVoice[];
   scenarios?: AudioScenario[];
   supportsVoiceDesign?: boolean;
+  supportsDraftMode?: boolean;
   scenarioLimits?: Partial<Record<AudioScenario, AudioScenarioLimit>>;
   description?: string;
   pricingSummary?: string;

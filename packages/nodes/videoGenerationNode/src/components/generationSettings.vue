@@ -3,7 +3,7 @@
     <template #reference>
       <el-button class="settingsButton" text size="small" :disabled="disabled" :aria-expanded="settingsVisible" aria-label="视频生成设置">
         <span class="ratioShape" :style="ratioStyle(ratio)" aria-hidden="true" />
-        <span>{{ [formatRatio(ratio), resolution, duration && !retake ? `${duration}秒` : ''].filter(Boolean).join(' · ') }}</span>
+        <span>{{ [formatRatio(ratio), formatSummaryResolution(resolution), duration && !retake ? `${duration}秒` : ''].filter(Boolean).join(' · ') }}</span>
         <component :is="settingsVisible ? IconChevronDown : IconChevronUp" :size="14" aria-hidden="true" />
       </el-button>
     </template>
@@ -21,8 +21,8 @@
         </div>
         <div v-if="resolutions.length" class="outputField">
           <div class="sectionLabel">分辨率</div>
-          <el-select v-model="resolution" :disabled="disabled" :teleported="false" aria-label="视频分辨率">
-            <el-option v-for="item in resolutions" :key="item" :value="item" :label="item" />
+          <el-select :modelValue="resolution" :disabled="disabled" :teleported="false" aria-label="视频分辨率" @update:modelValue="selectResolution">
+            <el-option v-for="item in resolutions" :key="item" :value="item" :label="formatResolutionOption(item)" />
           </el-select>
         </div>
       </div>
@@ -34,6 +34,13 @@
             <span>{{ formatRatio(item) }}</span>
           </span>
         </el-button>
+      </div>
+      <div v-if="model?.supportsDraftMode && !retake" class="draftOption">
+        <div class="draftLabelGroup">
+          <span class="sectionLabel">样片模式（480p 预演）</span>
+          <span class="draftHint">先低成本生成 480p 样片，满意后一键转 1080p 正片</span>
+        </div>
+        <el-switch :modelValue="draftEnabled" :disabled="disabled" aria-label="样片模式" @update:modelValue="toggleDraftMode" />
       </div>
       <div v-if="model?.audio === 'optional'" class="audioOption">
         <span class="sectionLabel">生成音频</span>
@@ -70,6 +77,32 @@ const modes = computed(() => (props.model?.mode ?? []).map(item => ({
 const mappings = computed(() => props.model?.durationResolutionMap ?? []);
 const durations = computed(() => props.retake ? [] : [...new Set(mappings.value.flatMap(item => item.duration))].sort((a, b) => a - b));
 const resolutions = computed(() => resolutionsFor(duration.value));
+const draftEnabled = computed(() => props.model?.supportsDraftMode === true && resolution.value === "480p");
+
+function selectResolution(value: string) {
+  resolution.value = value;
+}
+
+function toggleDraftMode(enabled: string | number | boolean) {
+  const active = enabled === true;
+  if (active) {
+    if (resolutions.value.includes("480p")) resolution.value = "480p";
+    return;
+  }
+  if (resolutions.value.includes("1080p")) resolution.value = "1080p";
+}
+
+function formatResolutionOption(value: string) {
+  if (!props.model?.supportsDraftMode) return value;
+  if (value === "480p") return "480p（样片）";
+  if (value === "1080p") return "1080p（正片）";
+  return value;
+}
+
+function formatSummaryResolution(value: string) {
+  if (props.model?.supportsDraftMode && value === "480p") return "样片 480p";
+  return value;
+}
 
 function resolutionRank(value: string) {
   const match = /^\s*(\d+(?:\.\d+)?)\s*([kp]?)\s*$/i.exec(value);
@@ -155,6 +188,28 @@ function ratioStyle(value: string) {
         align-items: center;
         gap: 8px;
         font-size: 12px;
+      }
+    }
+  }
+
+  .draftOption {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 14px;
+
+    .draftLabelGroup {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+
+      .sectionLabel { margin: 0; }
+      .draftHint {
+        color: var(--el-text-color-placeholder);
+        font-size: 11px;
+        line-height: 1.35;
       }
     }
   }

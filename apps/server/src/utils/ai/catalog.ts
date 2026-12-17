@@ -24,6 +24,7 @@ export type CloudTextModel = {
 export type CloudMediaModel = MediaModel & {
   supportsReferenceOrder?: boolean;
   supportsRetake?: boolean;
+  supportsDraftMode?: boolean;
   description?: string;
   pricingSummary?: string;
 };
@@ -279,6 +280,10 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     item.supports_retake ?? item.supportsRetake
     ?? capabilities.supports_retake ?? capabilities.supportsRetake,
   );
+  const supportsDraftMode = type === "video" && Boolean(
+    item.supports_draft_mode ?? item.supportsDraftMode
+    ?? capabilities.supports_draft_mode ?? capabilities.supportsDraftMode,
+  );
   const pricingSummary = asString(item.pricing_summary ?? item.pricingSummary).trim();
   return {
     providerId: cloudProviderId,
@@ -300,6 +305,7 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     } : {}),
     supportsReferenceOrder,
     supportsRetake,
+    ...(supportsDraftMode ? { supportsDraftMode } : {}),
     ...(typeof item.description === "string" ? { description: item.description } : {}),
     ...(pricingSummary ? { pricingSummary } : {}),
   } as CloudMediaModel;

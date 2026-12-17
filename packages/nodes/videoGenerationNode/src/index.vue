@@ -12,6 +12,7 @@
     :bottomWidth="660"
     :mediaAspect="displayUrl ? videoAspect : 0">
     <template #topActions>
+      <el-button v-if="activeDraftVideo" :icon="IconSparkles" type="primary" text :disabled="generating || deleting || uploading || actions?.processing" @click.stop="upgradeDraftTo1080p().catch(error => showNodeError(error, '样片转 1080p 正片失败'))">转 1080p 正片</el-button>
       <el-button :icon="IconMovie" text :disabled="!outputFile || generating || deleting || uploading || actions?.processing || actions?.creatingAnalysis" @click.stop="actions?.createRetake()">片段重拍</el-button>
       <el-button :icon="IconMusic" text :disabled="!outputFile || generating || deleting || uploading || actions?.processing" @click.stop="actions?.open('extractAudio')">提取声音</el-button>
       <el-button :icon="IconLayersSubtract" text :disabled="!outputFile || generating || deleting || uploading || actions?.processing" @click.stop="actions?.open('separate')">分离音视频</el-button>
@@ -72,13 +73,29 @@
             </div>
           </template>
         </div>
+        <div v-if="activeDraftVideo" class="draftUpgradeBar nodrag nopan" @pointerdown.stop @mousedown.stop>
+          <div class="draftUpgradeInfo">
+            <span class="draftBadge">480p 样片</span>
+            <span class="draftMeta">
+              {{ activeDraftVideo.duration }}秒{{ activeDraftVideo.ratio ? ` · ${activeDraftVideo.ratio}` : '' }}{{ activeDraftExpiresLabel ? ` · 有效期至 ${activeDraftExpiresLabel}` : '' }}
+            </span>
+          </div>
+          <el-button
+            type="primary"
+            size="small"
+            :icon="IconSparkles"
+            :disabled="generating || deleting || uploading || actions?.processing"
+            @click="upgradeDraftTo1080p().catch(error => showNodeError(error, '样片转 1080p 正片失败'))">
+            一键转 1080p 正片
+          </el-button>
+        </div>
         <referenceItem
           v-if="shownReferences.length"
           v-model="shownReferences"
           @preview="setReferencePreview"
           @remove="removeReference" />
         <div v-if="frameMode" class="referenceHint">
-          {{ selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : "图片引用按顺序作为首帧、尾帧" }}
+          {{ selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : selectedModel?.supportsDraftMode ? "1 张图片作为首帧，2 张图片按顺序作为首帧、尾帧（不支持多图或音视频参考）" : "图片引用按顺序作为首帧、尾帧" }}
         </div>
         <promptInput v-if="!data.retake || (sourceFile && trackClips.length)" v-model="editorModel" :text="data.retake ? combinedPromptText : data.prompt" @update:text="value => { if (!data.retake) data.prompt = value; }" :references="promptReferences" :materials="materialMentions" :selectMaterial="selectMaterialReference" :selectAsset="selectAssetReference" expandable />
         <div class="promptFooter">
@@ -182,8 +199,32 @@ type PromptModel = NonNullable<InstanceType<typeof promptInput>["$props"]["model
 type RetakeClip = { id: string; start: number; length: number; prompt: string; promptModel: PromptModel; initialized?: boolean };
 // duration 为提交时四舍五入后的整秒时长，拼接时据此拉伸回选区时长；旧任务没有该字段则不拉伸。
 type RetakeRecovery = { source: string; start: number; end: number; duration?: number };
+type DraftVideoState = {
+  fileUrl: string;
+  taskId: string;
+  modelId: string;
+  providerId: string;
+  duration: number;
+  ratio?: string;
+  expiresAt?: string;
+  upgraded?: boolean;
+};
+type SavedMediaTaskMeta = {
+  providerData?: {
+    remoteTaskId?: string;
+    draft?: {
+      is_draft?: boolean;
+      can_upgrade?: boolean;
+      upgrade_expires_at?: string;
+      duration_seconds?: number;
+      ratio?: string;
+      upgraded_task_id?: string;
+      source_draft_task_id?: string;
+    };
+  };
+};
 const isRetakeTime = (tag: PromptModel[number][number]) => tag.type === "Custom" && tag.html.startsWith('<span class="retakeTime">');
-const data = computed(() => node.data as { retake?: boolean; retakeClipId?: string; noRetakeClips?: boolean; otherClips?: RetakeClip[]; retakePromptInitialized?: boolean; clipStart?: number; clipLength?: number; prompt: string; promptModel: PromptModel; model: string; duration?: number; resolution: string; ratio: string; mode: string; generateAudio: boolean; other: Record<string, unknown> });
+const data = computed(() => node.data as { retake?: boolean; retakeClipId?: string; noRetakeClips?: boolean; otherClips?: RetakeClip[]; retakePromptInitialized?: boolean; clipStart?: number; clipLength?: number; prompt: string; promptModel: PromptModel; model: string; duration?: number; resolution: string; ratio: string; mode: string; generateAudio: boolean; other: Record<string, unknown>; draftVideo?: DraftVideoState; mediaTask?: SavedMediaTaskMeta | SavedMediaTaskMeta[] });
 if (data.value.retake) {
   data.value.retakeClipId ??= crypto.randomUUID();
   // 旧节点用 duration 记录当前片段长度；现在片段精确到 0.1 秒，duration 只表示提交给模型的时长。
@@ -500,9 +541,11 @@ watch([selectedModel, () => data.value.duration, () => data.value.resolution, ()
   const durations = getDurations(choice);
   // 重拍的时长跟随当前片段，只用来筛选可选的分辨率和比例。
   if (data.value.retake) data.value.duration = requestDuration(clipLength.value, choice) ?? durations[0];
-  else if (!durations.includes(data.value.duration!)) data.value.duration = durations[0];
+  else if (!durations.includes(data.value.duration!)) data.value.duration = durations.includes(5) ? 5 : durations[0];
   const resolutions = getResolutions(choice, data.value.duration);
-  if (!resolutions.includes(data.value.resolution)) data.value.resolution = resolutions[0] ?? "";
+  if (!resolutions.includes(data.value.resolution)) {
+    data.value.resolution = choice.supportsDraftMode && resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? "";
+  }
   data.value.ratio = (data.value.retake && sourceRatio(ratioOptions.value)) || selectRatio(ratioOptions.value, data.value.ratio);
   if (choice.audio !== "optional") data.value.generateAudio = choice.audio === true;
 }, { flush: "sync" });
@@ -548,7 +591,14 @@ const generationState = useNodeGeneration(outputs, () => generationController?.a
   recover(results, tasks, signal) {
     const clips = tasks.map(task => task.recoveryData as RetakeRecovery | undefined);
     // 旧版单段重拍任务没有恢复信息，沿用生成片段作为输出。
-    return clips.every(clip => typeof clip?.source === "string") ? applyRetake(results, clips as RetakeRecovery[], signal) : Promise.resolve(results[0] ?? []);
+    if (clips.every(clip => typeof clip?.source === "string")) {
+      return applyRetake(results, clips as RetakeRecovery[], signal);
+    }
+    const recoveredPath = results[0]?.[0]?.path;
+    if (recoveredPath) {
+      syncDraftVideoStateFromTask(tasks[0] as SavedMediaTaskMeta | undefined, recoveredPath, tasks[0]?.providerId, tasks[0]?.modelId);
+    }
+    return Promise.resolve(results[0] ?? []);
   },
 });
 const { generating, running, costBlocked, pendingRecovery, cancelling } = generationState;
@@ -587,6 +637,12 @@ function getGenerationInput(prompt: string, duration = data.value.duration): Omi
   const firstFrame = frameMode.value && (selectedMode.value !== "startFrameOptional" || images.length > 1) ? images[0] : undefined;
   const lastFrame = frameMode.value ? images[selectedMode.value === "startFrameOptional" && images.length === 1 ? 0 : 1] : undefined;
   const otherPayload: Record<string, unknown> = { ...data.value.other };
+  if (choice.supportsDraftMode) {
+    if (data.value.resolution === "480p") otherPayload.draft = true;
+    else delete otherPayload.draft;
+  } else {
+    delete otherPayload.draft;
+  }
   if (data.value.retake) {
     otherPayload.retake = true;
     if (!otherPayload.task_type || otherPayload.task_type === "auto") {
@@ -615,6 +671,51 @@ function getGenerationInput(prompt: string, duration = data.value.duration): Omi
   };
 }
 const outputFile = computed(() => outputs.value.video?.dataType === "VIDEO" ? outputs.value.video.value : undefined);
+const activeDraftVideo = computed(() => {
+  const draft = data.value.draftVideo;
+  if (!draft || draft.upgraded || !draft.taskId || !draft.fileUrl) return undefined;
+  if (outputFile.value?.url !== draft.fileUrl) return undefined;
+  if (draft.expiresAt) {
+    const exp = Date.parse(draft.expiresAt);
+    if (Number.isFinite(exp) && Date.now() > exp) return undefined;
+  }
+  return draft;
+});
+const activeDraftExpiresLabel = computed(() => {
+  const raw = activeDraftVideo.value?.expiresAt;
+  if (!raw) return "";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+});
+
+function syncDraftVideoStateFromTask(
+  savedTask: SavedMediaTaskMeta | undefined,
+  fileUrl: string,
+  fallbackProviderId?: string,
+  fallbackModelId?: string,
+) {
+  const providerData = savedTask?.providerData;
+  const draftMeta = providerData?.draft;
+  const remoteTaskId = typeof providerData?.remoteTaskId === "string" ? providerData.remoteTaskId.trim() : "";
+  if (draftMeta?.source_draft_task_id && data.value.draftVideo?.taskId === draftMeta.source_draft_task_id) {
+    data.value.draftVideo = { ...data.value.draftVideo, upgraded: true };
+    return;
+  }
+  if (draftMeta?.is_draft && draftMeta.can_upgrade !== false && remoteTaskId) {
+    data.value.draftVideo = {
+      fileUrl,
+      taskId: remoteTaskId,
+      modelId: fallbackModelId || selectedModel.value?.modelId || "kling-4.5-preview",
+      providerId: fallbackProviderId || selectedModel.value?.providerId || "newYingzo",
+      duration: draftMeta.duration_seconds && draftMeta.duration_seconds > 0 ? draftMeta.duration_seconds : (data.value.duration ?? 5),
+      ratio: draftMeta.ratio || data.value.ratio || undefined,
+      expiresAt: draftMeta.upgrade_expires_at || undefined,
+      upgraded: false,
+    };
+  }
+}
 const previewUrl = files.useFileUrl(
   outputFile,
   (error) => showNodeError(error, "视频读取失败")
@@ -759,6 +860,8 @@ async function startGeneration() {
       controller.signal.throwIfAborted();
       if (!result) throw new Error("供应商未返回视频");
       outputs.value.video = { dataType: "VIDEO", value: { url: result.path, mimeType: result.mimeType } };
+      const savedTask = Array.isArray(data.value.mediaTask) ? data.value.mediaTask[0] : data.value.mediaTask;
+      syncDraftVideoStateFromTask(savedTask, result.path, choice.providerId, choice.modelId);
       return;
     }
     // 每个片段截取后单独提交；全部完成后再替换回原片对应区间。
@@ -786,6 +889,47 @@ async function startGeneration() {
       generationController = undefined;
     });
   return { status: "generating" };
+}
+
+async function upgradeDraftTo1080p() {
+  if (actions.value?.processing) throw new Error("视频处理中，请稍后重试");
+  if (cancelling.value) throw new Error("任务正在取消，请稍后重试");
+  if (generating.value) throw new Error("视频正在生成，请等待完成");
+  if (uploading.value) throw new Error("视频正在替换，请等待完成");
+  if (deleting.value) throw new Error("节点正在删除");
+  const draft = activeDraftVideo.value;
+  if (!draft) throw new Error("当前视频不是可升级的 480p 样片，或样片已过期/已转正");
+  const controller = new AbortController();
+  generationController = controller;
+  const upgradeOther: Record<string, unknown> = {
+    draft_task_id: draft.taskId,
+    draft_duration: draft.duration,
+  };
+  if (typeof data.value.other.watermark === "boolean") {
+    upgradeOther.watermark = data.value.other.watermark;
+  }
+  const upgradeInput: Omit<NodeVideoRequest, "directory"> = {
+    providerId: draft.providerId,
+    modelId: draft.modelId,
+    prompt: "",
+    resolution: "1080p",
+    other: upgradeOther,
+    outputDirectory: `assets/${id}`,
+  };
+  generation = generationState.run(async directory => {
+    const [result] = await generationState.generate("video", { ...upgradeInput, directory }, controller.signal);
+    controller.signal.throwIfAborted();
+    if (!result) throw new Error("供应商未返回 1080p 正片视频");
+    outputs.value.video = { dataType: "VIDEO", value: { url: result.path, mimeType: result.mimeType } };
+    if (data.value.draftVideo?.taskId === draft.taskId) {
+      data.value.draftVideo = { ...data.value.draftVideo, upgraded: true };
+    }
+  })
+    .catch((error) => showNodeError(error, "样片转 1080p 正片失败"))
+    .finally(() => {
+      generationController = undefined;
+    });
+  return { status: "generating", draftTaskId: draft.taskId, resolution: "1080p" };
 }
 
 /** 各片段任务结果按原选区拼回原视频；生成恢复时也走这里。 */
@@ -834,8 +978,10 @@ function getConfig() {
       ratio: data.value.ratio,
       mode: selectedMode.value,
       generateAudio: data.value.generateAudio,
+      ...(selectedModel.value?.supportsDraftMode ? { draft: data.value.resolution === "480p" } : {}),
       other: data.value.other,
     },
+    ...(activeDraftVideo.value ? { draftVideo: activeDraftVideo.value } : {}),
     models: models.value,
     ratios: ratioOptions.value,
     matchingModes: matchingModes.value,
@@ -872,14 +1018,35 @@ async function applyVideoConfig(args: VideoConfigPatch, signal: AbortSignal | un
   if (args.duration !== undefined && !durations.includes(args.duration)) throw new Error(`当前模型不支持时长 ${args.duration}，可选：${durations.join("、")}`);
   const duration = args.duration ?? (durations.includes(data.value.duration!) ? data.value.duration : durations[0]);
   const resolutions = getResolutions(choice, duration);
+  const rawOtherUpdates = args.other ? { ...args.other } : undefined;
+  const requestedDraft = rawOtherUpdates && typeof rawOtherUpdates.draft === "boolean" ? rawOtherUpdates.draft : undefined;
+  if (rawOtherUpdates && "draft" in rawOtherUpdates) {
+    if (!choice.supportsDraftMode) throw new Error("当前模型不支持样片模式（draft）");
+    delete rawOtherUpdates.draft;
+  }
   if (targetResolution !== undefined && !resolutions.includes(targetResolution)) throw new Error(`当前时长不支持分辨率 ${targetResolution}，可选：${resolutions.join("、")}`);
-  const resolutionValue = targetResolution ?? (resolutions.includes(data.value.resolution) ? data.value.resolution : resolutions[0] ?? "");
+  const fallbackResolution = choice.supportsDraftMode
+    ? (requestedDraft === true && resolutions.includes("480p")
+      ? "480p"
+      : requestedDraft === false && resolutions.includes("1080p")
+        ? "1080p"
+        : resolutions.includes(data.value.resolution)
+          ? data.value.resolution
+          : resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? "")
+    : (resolutions.includes(data.value.resolution) ? data.value.resolution : resolutions[0] ?? "");
+  const resolutionValue = targetResolution ?? fallbackResolution;
+  if (choice.supportsDraftMode && requestedDraft === true && resolutionValue !== "480p") {
+    throw new Error("样片模式（draft=true）仅支持 480p 分辨率");
+  }
+  if (choice.supportsDraftMode && requestedDraft === false && resolutionValue !== "1080p") {
+    throw new Error("正片模式（draft=false）仅支持 1080p 分辨率");
+  }
   const ratios = getVideoRatios(choice.durationResolutionMap, duration, resolutionValue);
   if (args.ratio !== undefined && !ratios.includes(args.ratio)) throw new Error(`当前模型不支持比例 ${args.ratio}，可选：${ratios.join("、")}`);
   const ratio = args.ratio ?? selectRatio(ratios, data.value.ratio);
   if (args.mode !== undefined && !getMatchingModes(choice).some((item) => JSON.stringify(item) === JSON.stringify(args.mode))) throw new Error("所选模式不受当前模型支持或不适用于当前引用，请根据模型能力及已连接素材选择");
   if (args.generateAudio !== undefined && choice.audio !== "optional" && args.generateAudio !== (choice.audio === true)) throw new Error("当前模型不支持切换声音，请查看 getConfig 返回的 audio 能力");
-  const other = getModelFormValues(choice, choice === selectedModel.value ? data.value.other : {}, args.other);
+  const other = getModelFormValues(choice, choice === selectedModel.value ? data.value.other : {}, rawOtherUpdates);
   data.value.model = getNodeModelKey(choice);
   data.value.duration = duration;
   data.value.resolution = resolutionValue;
@@ -994,6 +1161,16 @@ nodeTools.register({
   execute(_args, { signal }) {
     signal?.throwIfAborted();
     return startGeneration();
+  },
+});
+
+nodeTools.register({
+  name: "upgradeDraftVideo",
+  description: "将当前视频生成节点已完成的 480p 样片一键升级转正为 1080p 正片（如 Kling 4.5 Preview 样片模式）；立即返回已开始，用 getGenerationStatus 查询完成结果",
+  parameters: z.strictObject({}),
+  execute(_args, { signal }) {
+    signal?.throwIfAborted();
+    return upgradeDraftTo1080p();
   },
 });
 
@@ -1305,6 +1482,43 @@ registerVideoNodeTools({
 
     }
   }
+  .draftUpgradeBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--el-color-primary) 28%, var(--el-border-color-light));
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--el-color-primary) 8%, var(--el-fill-color-light));
+
+    .draftUpgradeInfo {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+
+      .draftBadge {
+        flex-shrink: 0;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: color-mix(in srgb, var(--el-color-primary) 16%, transparent);
+        color: var(--el-color-primary);
+        font-size: 11px;
+        font-weight: 600;
+      }
+
+      .draftMeta {
+        overflow: hidden;
+        color: var(--el-text-color-secondary);
+        font-size: 12px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+  }
+
   .referenceHint {
     margin: 8px 0;
     color: var(--el-text-color-secondary);

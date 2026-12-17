@@ -127,6 +127,17 @@ type CloudMediaAudioItem = {
   duration?: number;
 };
 
+type CloudMediaDraftMeta = {
+  is_draft?: boolean;
+  can_upgrade?: boolean;
+  upgrade_resolution?: string;
+  upgrade_expires_at?: string;
+  duration_seconds?: number;
+  ratio?: string;
+  upgraded_task_id?: string;
+  source_draft_task_id?: string;
+};
+
 type CloudMediaTaskResponse = {
   id?: string;
   task_id?: string;
@@ -136,7 +147,9 @@ type CloudMediaTaskResponse = {
   status: string;
   progress?: number;
   video_url?: string;
+  last_frame_url?: string;
   audio_url?: string;
+  draft?: CloudMediaDraftMeta | boolean;
   outputs?: CloudMediaTaskOutput[];
   images?: CloudMediaImageItem[];
   audios?: CloudMediaAudioItem[];
@@ -167,9 +180,74 @@ function resolveVideoTaskType(rawOther: Record<string, unknown> | undefined): st
 }
 
 const seedAudioModelId = "seed-audio-1.5";
+const kling45ModelId = "kling-4.5-preview";
+const kling45Ratios = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"]);
 
 function isSeedAudioModel(modelId: string): boolean {
   return modelId.trim().toLowerCase() === seedAudioModelId;
+}
+
+function isKling45Model(modelId: string): boolean {
+  const normalized = modelId.trim().toLowerCase();
+  return normalized === kling45ModelId || normalized === "kling-4.5" || normalized === "kling-4-5-preview";
+}
+
+function resolveDraftTaskId(rawOther: Record<string, unknown> | undefined): string {
+  const raw = rawOther?.draft_task_id ?? rawOther?.draftTaskId;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function normalizeDraftMetaForProviderData(raw: CloudMediaTaskResponse["draft"]): ProviderTaskData | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: ProviderTaskData = {};
+  if (typeof raw.is_draft === "boolean") out.is_draft = raw.is_draft;
+  if (typeof raw.can_upgrade === "boolean") out.can_upgrade = raw.can_upgrade;
+  if (typeof raw.upgrade_resolution === "string" && raw.upgrade_resolution.trim()) out.upgrade_resolution = raw.upgrade_resolution.trim();
+  if (typeof raw.upgrade_expires_at === "string" && raw.upgrade_expires_at.trim()) out.upgrade_expires_at = raw.upgrade_expires_at.trim();
+  if (typeof raw.duration_seconds === "number" && Number.isFinite(raw.duration_seconds) && raw.duration_seconds > 0) out.duration_seconds = raw.duration_seconds;
+  if (typeof raw.ratio === "string" && raw.ratio.trim()) out.ratio = raw.ratio.trim();
+  if (typeof raw.upgraded_task_id === "string" && raw.upgraded_task_id.trim()) out.upgraded_task_id = raw.upgraded_task_id.trim();
+  if (typeof raw.source_draft_task_id === "string" && raw.source_draft_task_id.trim()) out.source_draft_task_id = raw.source_draft_task_id.trim();
+  return Object.keys(out).length ? out : undefined;
+}
+
+function validateKling45VideoRequest(request: MediaGenerationRequest): void {
+  const rawOther = getOtherRecord(request);
+  const draftTaskId = resolveDraftTaskId(rawOther);
+  const isDraft = rawOther?.draft === true;
+
+  if (draftTaskId) {
+    if (isDraft) {
+      invalid("样片转正请求不能同时开启样片模式（draft）");
+    }
+    const res = (request.resolution ?? "").trim().toLowerCase();
+    if (res && res !== "1080p") {
+      invalid("Kling 4.5 Preview 样片转正仅支持 1080p 分辨率");
+    }
+    return;
+  }
+
+  if (request.images?.length || request.videos?.length || request.audios?.length) {
+    invalid("Kling 4.5 Preview 仅支持首帧与首尾帧图片，不支持参考图、参考视频或参考音频");
+  }
+  if (request.lastFrame && !request.firstFrame) {
+    invalid("使用尾帧时必须同时提供首帧图片");
+  }
+  const res = (request.resolution ?? "").trim().toLowerCase();
+  if (isDraft) {
+    if (res && res !== "480p") {
+      invalid("Kling 4.5 Preview 样片模式仅支持 480p 分辨率");
+    }
+  } else if (res && res !== "1080p") {
+    invalid("Kling 4.5 Preview 正片模式仅支持 1080p 分辨率，如需 480p 预演请开启样片模式");
+  }
+  const ratio = (request.ratio ?? "").trim().toLowerCase();
+  if (ratio && !kling45Ratios.has(ratio)) {
+    invalid(`Kling 4.5 Preview 不支持画幅比例 ${request.ratio}，请从 16:9 / 4:3 / 1:1 / 3:4 / 9:16 / 21:9 中选择`);
+  }
+  if (request.duration !== undefined && (!Number.isInteger(request.duration) || request.duration < 4 || request.duration > 45)) {
+    invalid("Kling 4.5 Preview 视频时长须为 4 至 45 秒的整数");
+  }
 }
 
 function countPromptChars(prompt: string | undefined): number {
@@ -254,11 +332,18 @@ export function validateMediaGenerationRequest(
   if (mediaType === "audio" && isSeedAudioModel(request.modelId)) {
     validateSeedAudioRequest(request);
   }
+  if (mediaType === "video" && isKling45Model(request.modelId)) {
+    validateKling45VideoRequest(request);
+  }
 }
 
 function buildInputMeta(request: MediaGenerationRequest, videoDurations?: number[]) {
   const durations = videoDurations?.filter(item => Number.isFinite(item) && item > 0);
   const promptLength = countPromptChars(request.prompt);
+  const rawOther = getOtherRecord(request);
+  const draftDuration = typeof rawOther?.draft_duration === "number" && Number.isFinite(rawOther.draft_duration) && rawOther.draft_duration > 0
+    ? Math.round(rawOther.draft_duration)
+    : undefined;
   return {
     image_count: request.images?.length ?? 0,
     video_count: request.videos?.length ?? 0,
@@ -267,6 +352,7 @@ function buildInputMeta(request: MediaGenerationRequest, videoDurations?: number
     has_last_frame: Boolean(request.lastFrame),
     ...(promptLength > 0 ? { prompt_length: promptLength } : {}),
     ...(durations?.length ? { video_durations: durations } : {}),
+    ...(draftDuration ? { draft_duration: draftDuration } : {}),
   };
 }
 
@@ -317,6 +403,19 @@ function buildParamsPayload(mediaType: "image" | "video" | "audio", request: Med
     };
   }
   if (mediaType === "video") {
+    const draftTaskId = resolveDraftTaskId(other);
+    delete other.draft_task_id;
+    delete other.draftTaskId;
+    delete other.draft_duration;
+    if (draftTaskId) {
+      // 样片转正仅传 draft_task_id、resolution 及允许的可选开关，绝不混传 duration/ratio/generate_audio/draft
+      return {
+        draft_task_id: draftTaskId,
+        resolution: request.resolution || "1080p",
+        ...(typeof other.return_last_frame === "boolean" ? { return_last_frame: other.return_last_frame } : {}),
+        ...(typeof other.watermark === "boolean" ? { watermark: other.watermark } : {}),
+      };
+    }
     const taskType = resolveVideoTaskType(other);
     delete other.task_type;
     delete other.taskType;
@@ -596,7 +695,7 @@ async function pollCloudTaskUntilDone(
   mediaType: "image" | "video" | "audio",
   signal?: AbortSignal,
   onProgress?: (progress: number) => void,
-): Promise<NonNullable<MediaGenerationCheckpoint["assets"]>> {
+): Promise<{ assets: NonNullable<MediaGenerationCheckpoint["assets"]>; draft?: ProviderTaskData }> {
   let delayMs = 1500;
   let invalidStatusCount = 0;
   while (true) {
@@ -621,7 +720,10 @@ async function pollCloudTaskUntilDone(
     if (status === "succeeded" || status === "completed") {
       onProgress?.(100);
       getNewYingzoChannel().invalidateSessionCache();
-      return normalizeCloudOutputs(detail, mediaType);
+      return {
+        assets: normalizeCloudOutputs(detail, mediaType),
+        draft: normalizeDraftMetaForProviderData(detail.draft),
+      };
     }
     if (status === "failed" || status === "error") {
       getNewYingzoChannel().invalidateSessionCache();
@@ -681,7 +783,9 @@ async function executeMedia(
   markSubmitted: () => void,
 ): Promise<GeneratedMedia[]> {
   signal?.throwIfAborted();
-  const allowEmptyPrompt = mediaType === "image" && getOtherRecord(request)?.layer === true;
+  const rawOtherForPrompt = getOtherRecord(request);
+  const isDraftUpgrade = mediaType === "video" && Boolean(resolveDraftTaskId(rawOtherForPrompt));
+  const allowEmptyPrompt = (mediaType === "image" && rawOtherForPrompt?.layer === true) || isDraftUpgrade;
   if (!allowEmptyPrompt && !request.prompt.trim()) invalid("请输入生成提示词");
   const directory = await realpath(cwd);
   const outputDirectory = request.outputDirectory ?? "assets/generated";
@@ -730,11 +834,15 @@ async function executeMedia(
         remoteTaskId = recoveredId;
         await task.save({ providerData: { remoteTaskId, clientTaskId } });
       }
-      assets = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task.onProgress);
+      const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task.onProgress);
+      assets = polled.assets;
+      if (polled.draft) {
+        await task.save({ providerData: { remoteTaskId, clientTaskId, draft: polled.draft } });
+      }
     } else {
       validateMediaGenerationRequest(mediaType, request);
       // 校验视频引用顺序（完全不依赖第三方供应商白名单，直接透传）
-      const referenceOrder = mediaType === "video" ? request.referenceOrder : undefined;
+      const referenceOrder = mediaType === "video" && !isDraftUpgrade ? request.referenceOrder : undefined;
       if (referenceOrder) {
         const media = { image: request.images, video: request.videos, audio: request.audios };
         for (const [index, reference] of referenceOrder.entries()) {
@@ -749,28 +857,28 @@ async function executeMedia(
       }
 
       // 轻量探测参考视频时长（与 /v1/media/quote 保持一致，异常或无 ffprobe 时优雅跳过不阻断）
-      const videoDurations = (mediaType === "video" || mediaType === "audio") && request.videos?.length
+      const videoDurations = !isDraftUpgrade && (mediaType === "video" || mediaType === "audio") && request.videos?.length
         ? await probeVideoDurations(directory, request.videos, signal)
         : undefined;
 
       // 100% 本地流式直传 OSS transit/inputs/，零媒体流过网关
-      const inputObjectKeys = await uploadReferences(directory, request.images, signal);
-      const videosKeys = await uploadReferences(directory, request.videos, signal);
-      const audiosKeys = await uploadReferences(directory, request.audios, signal);
-      const firstFrameKey = request.firstFrame
+      const inputObjectKeys = isDraftUpgrade ? undefined : await uploadReferences(directory, request.images, signal);
+      const videosKeys = isDraftUpgrade ? undefined : await uploadReferences(directory, request.videos, signal);
+      const audiosKeys = isDraftUpgrade ? undefined : await uploadReferences(directory, request.audios, signal);
+      const firstFrameKey = !isDraftUpgrade && request.firstFrame
         ? await uploadWorkspaceMediaReference(directory, request.firstFrame, signal)
         : undefined;
-      const lastFrameKey = request.lastFrame
+      const lastFrameKey = !isDraftUpgrade && request.lastFrame
         ? await uploadWorkspaceMediaReference(directory, request.lastFrame, signal)
         : undefined;
       const rawOther = getOtherRecord(request);
-      const maskPath = typeof rawOther?.maskPath === "string" ? rawOther.maskPath : undefined;
+      const maskPath = !isDraftUpgrade && typeof rawOther?.maskPath === "string" ? rawOther.maskPath : undefined;
       const maskKey = maskPath
         ? await uploadWorkspaceMediaReference(directory, { path: maskPath, mimeType: "image/png" }, signal)
         : undefined;
-      const negativePrompt = typeof rawOther?.negativePrompt === "string" ? rawOther.negativePrompt : undefined;
+      const negativePrompt = !isDraftUpgrade && typeof rawOther?.negativePrompt === "string" ? rawOther.negativePrompt : undefined;
       const action = rawOther?.retake === true ? "retake" : "generate";
-      const taskType = mediaType === "video" ? resolveVideoTaskType(rawOther) : undefined;
+      const taskType = mediaType === "video" && !isDraftUpgrade ? resolveVideoTaskType(rawOther) : undefined;
 
       signal?.throwIfAborted();
       markSubmitted();
@@ -784,17 +892,19 @@ async function executeMedia(
           action,
           ...(taskType ? { task_type: taskType } : {}),
           model: request.modelId,
-          input: {
-            prompt: request.prompt,
-            ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-            ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
-            ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
-            ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
-            ...(maskKey ? { mask_key: maskKey } : {}),
-            ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
-            ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
-            ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
-          },
+          input: isDraftUpgrade
+            ? { prompt: "" }
+            : {
+                prompt: request.prompt,
+                ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
+                ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
+                ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
+                ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
+                ...(maskKey ? { mask_key: maskKey } : {}),
+                ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
+                ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
+                ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
+              },
           input_meta: buildInputMeta(request, videoDurations),
           params: buildParamsPayload(mediaType, request),
         },
@@ -813,11 +923,19 @@ async function executeMedia(
       if (initialStatus === "succeeded" || initialStatus === "completed") {
         task?.onProgress?.(100);
         assets = normalizeCloudOutputs(submittedTask, mediaType);
+        const submittedDraft = normalizeDraftMetaForProviderData(submittedTask.draft);
+        if (submittedDraft) {
+          await task?.save({ providerData: { remoteTaskId, clientTaskId, draft: submittedDraft } });
+        }
       } else {
         if (typeof submittedTask.progress === "number" && Number.isFinite(submittedTask.progress)) {
           task?.onProgress?.(Math.max(0, Math.min(100, Math.round(submittedTask.progress))));
         }
-        assets = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task?.onProgress);
+        const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task?.onProgress);
+        assets = polled.assets;
+        if (polled.draft) {
+          await task?.save({ providerData: { remoteTaskId, clientTaskId, draft: polled.draft } });
+        }
       }
     }
 

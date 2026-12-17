@@ -40,7 +40,7 @@ const aliases: Record<string, string[]> = {
   luma: ["ray", "dream-machine"],
   hailuo: ["minimax-hailuo", "海螺"],
   alibaba: ["wan", "wanx", "wanvideo", "wan-video", "happywan", "万相", "通义万相"],
-  bytedance: ["seedance", "seedream", "seededit"],
+  bytedance: ["seedance", "seedream", "seededit", "seed-audio", "seedaudio"],
   jimeng: ["即梦"],
   hunyuan: ["hunyuanvideo", "hunyuanimage", "混元"],
   cogvideo: ["cogvideox"],
