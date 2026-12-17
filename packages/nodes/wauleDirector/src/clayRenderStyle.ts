@@ -799,55 +799,6 @@ export function createClayRenderController(targets: ClaySceneTargets) {
 
     const hiddenTargets = targets.getHiddenInClay().filter((item): item is Object3D => !!item);
     const savedHiddenVisibility = hiddenTargets.map(item => item.visible);
-
-    // 2. 应用棚拍三点柔和光与中性无缝棚拍背景/景深雾。
-    const shadowExtent = Math.max(35, Math.abs(sun.shadow.camera.right) || 35);
-    const lightDistance = Math.min(sun.shadow.camera.far * 0.42, Math.max(26, shadowExtent * 0.85));
-    const sceneSpan = Math.max(60, targets.getSceneSpan());
-
-    studioBackground.set(preset.background);
-    scene.background = studioBackground;
-    studioFog.color.set(preset.fogColor);
-    studioFog.near = Math.max(48, sceneSpan * 0.65);
-    studioFog.far = Math.max(185, sceneSpan * 2.65);
-    scene.fog = studioFog;
-    scene.environmentIntensity = preset.environmentIntensity;
-    renderer.toneMappingExposure = preset.exposure;
-
-    sun.color.set(preset.keyColor);
-    sun.intensity = preset.keyIntensity;
-    normalizeDirection(preset.keyDirection, tempDirection).multiplyScalar(lightDistance);
-    sun.position.copy(savedSunTarget).add(tempDirection);
-    sun.target.position.copy(savedSunTarget);
-    sun.shadow.normalBias = 0.035;
-    sun.shadow.bias = -0.00015;
-    sun.updateMatrixWorld();
-    sun.target.updateMatrixWorld();
-
-    sky.color.set(preset.skyColor);
-    sky.groundColor.set(preset.groundColor);
-    sky.intensity = preset.skyIntensity;
-    ambient.color.set(preset.ambientColor);
-    ambient.intensity = preset.ambientIntensity;
-
-    rimLight.color.set(preset.rimColor);
-    rimLight.intensity = preset.rimIntensity;
-    normalizeDirection(preset.rimDirection, tempDirection).multiplyScalar(lightDistance);
-    rimLight.position.copy(savedSunTarget).add(tempDirection);
-    rimLight.target.position.copy(savedSunTarget);
-
-    fillLight.color.set(preset.fillColor);
-    fillLight.intensity = preset.fillIntensity;
-    normalizeDirection(preset.fillDirection, tempDirection).multiplyScalar(lightDistance);
-    fillLight.position.copy(savedSunTarget).add(tempDirection);
-    fillLight.target.position.copy(savedSunTarget);
-
-    studioLights.visible = true;
-    studioLights.updateMatrixWorld(true);
-
-    for (const item of hiddenTargets) item.visible = false;
-
-    // 3. 覆盖地面、地形、场景物件及静态合批的材质，并记录还原栈。
     const savedMeshes: {
       mesh: Mesh;
       material: Material | Material[];
@@ -856,95 +807,146 @@ export function createClayRenderController(targets: ClaySceneTargets) {
       replacedDepth: boolean;
       replacedHook: boolean;
     }[] = [];
-    const edgeCandidates: Mesh[] = [];
-    const arrayCache = arrayCaches[activeStyle];
 
-    const overrideMesh = (mesh: Mesh, forcedRole?: ClaySemanticRole, collectEdges = true) => {
-      if (mesh instanceof InstancedMesh && mesh.count === 0) return;
-      const source = mesh.material;
-      let replaced = false;
-      let nextMaterial: Material | Material[] = source;
-
-      if (forcedRole) {
-        const side = Array.isArray(source) ? (source[0]?.side ?? FrontSide) : source.side;
-        nextMaterial = getClayMaterial(activeStyle, forcedRole, side);
-        replaced = nextMaterial !== source;
-      } else if (Array.isArray(source)) {
-        let cached = arrayCache.get(source);
-        if (!cached) {
-          cached = source.map(mat => resolveMaterialReplacement(activeStyle, mesh, mat));
-          arrayCache.set(source, cached);
-        }
-        if (cached.some((mat, index) => mat !== source[index])) {
-          nextMaterial = cached;
-          replaced = true;
-        }
-      } else {
-        const next = resolveMaterialReplacement(activeStyle, mesh, source);
-        if (next !== source) {
-          nextMaterial = next;
-          replaced = true;
-        }
-      }
-
-      if (!replaced) return;
-
-      // 含有风摆自定义深度材质或 onBeforeRender 粗糙度回写钩子的网格，在白模下临时清空以防阴影脱节或污染共享材质。
-      const replacedDepth = !!mesh.customDepthMaterial;
-      const replacedHook = mesh.onBeforeRender !== Object3D.prototype.onBeforeRender;
-      savedMeshes.push({
-        mesh,
-        material: source,
-        customDepthMaterial: mesh.customDepthMaterial,
-        onBeforeRender: mesh.onBeforeRender,
-        replacedDepth,
-        replacedHook,
-      });
-      mesh.material = nextMaterial;
-      if (replacedDepth) mesh.customDepthMaterial = undefined;
-      if (replacedHook) mesh.onBeforeRender = Object3D.prototype.onBeforeRender;
-
-      if (collectEdges && edgeCreaseEnabled && isArchitectureEdgeCandidate(mesh, source, forcedRole)) {
-        edgeCandidates.push(mesh);
-      }
-    };
-
-    if (floor.visible) overrideMesh(floor, "ground", false);
-
-    const terrainGroup = targets.getTerrainGroup();
-    if (terrainGroup?.visible) {
-      terrainGroup.traverseVisible(child => {
-        if (!(child instanceof Mesh)) return;
-        overrideMesh(child, resolveTerrainRole(child), false);
-      });
-    }
-
-    const applyTree = (root: Object3D | undefined) => {
-      if (!root) return;
-      root.traverseVisible(child => {
-        if (!(child instanceof Mesh)) return;
-        overrideMesh(child, undefined, true);
-      });
-    };
-    applyTree(objectRoot);
-    applyTree(targets.getStaticBatchGroup());
-
-    if (edgeCreaseEnabled && edgeCandidates.length) populateArchitectureEdges(activeStyle, edgeCandidates);
-    else edgeOverlayGroup.visible = false;
-
+    // 2. 从首个场景状态写入前即进入 try...finally，确保准备阶段、建边或渲染任一环节抛异常均可 100% 幂等还原实景状态。
     try {
+      // 应用棚拍三点柔和光与中性无缝棚拍背景/景深雾。
+      const shadowExtent = Math.max(35, Math.abs(sun.shadow.camera.right) || 35);
+      const lightDistance = Math.min(sun.shadow.camera.far * 0.42, Math.max(26, shadowExtent * 0.85));
+      const sceneSpan = Math.max(60, targets.getSceneSpan());
+
+      studioBackground.set(preset.background);
+      scene.background = studioBackground;
+      studioFog.color.set(preset.fogColor);
+      studioFog.near = Math.max(48, sceneSpan * 0.65);
+      studioFog.far = Math.max(185, sceneSpan * 2.65);
+      scene.fog = studioFog;
+      scene.environmentIntensity = preset.environmentIntensity;
+      renderer.toneMappingExposure = preset.exposure;
+
+      sun.color.set(preset.keyColor);
+      sun.intensity = preset.keyIntensity;
+      normalizeDirection(preset.keyDirection, tempDirection).multiplyScalar(lightDistance);
+      sun.position.copy(savedSunTarget).add(tempDirection);
+      sun.target.position.copy(savedSunTarget);
+      sun.shadow.normalBias = 0.035;
+      sun.shadow.bias = -0.00015;
+      sun.updateMatrixWorld();
+      sun.target.updateMatrixWorld();
+
+      sky.color.set(preset.skyColor);
+      sky.groundColor.set(preset.groundColor);
+      sky.intensity = preset.skyIntensity;
+      ambient.color.set(preset.ambientColor);
+      ambient.intensity = preset.ambientIntensity;
+
+      rimLight.color.set(preset.rimColor);
+      rimLight.intensity = preset.rimIntensity;
+      normalizeDirection(preset.rimDirection, tempDirection).multiplyScalar(lightDistance);
+      rimLight.position.copy(savedSunTarget).add(tempDirection);
+      rimLight.target.position.copy(savedSunTarget);
+
+      fillLight.color.set(preset.fillColor);
+      fillLight.intensity = preset.fillIntensity;
+      normalizeDirection(preset.fillDirection, tempDirection).multiplyScalar(lightDistance);
+      fillLight.position.copy(savedSunTarget).add(tempDirection);
+      fillLight.target.position.copy(savedSunTarget);
+
+      studioLights.visible = true;
+      studioLights.updateMatrixWorld(true);
+
+      for (const item of hiddenTargets) item.visible = false;
+
+      // 3. 覆盖地面、地形、场景物件及静态合批的材质，并记录还原栈。
+      const edgeCandidates: Mesh[] = [];
+      const arrayCache = arrayCaches[activeStyle];
+
+      const overrideMesh = (mesh: Mesh, forcedRole?: ClaySemanticRole, collectEdges = true) => {
+        if (mesh instanceof InstancedMesh && mesh.count === 0) return;
+        const source = mesh.material;
+        let replaced = false;
+        let nextMaterial: Material | Material[] = source;
+
+        if (forcedRole) {
+          const side = Array.isArray(source) ? (source[0]?.side ?? FrontSide) : source.side;
+          nextMaterial = getClayMaterial(activeStyle, forcedRole, side);
+          replaced = nextMaterial !== source;
+        } else if (Array.isArray(source)) {
+          let cached = arrayCache.get(source);
+          if (!cached) {
+            cached = source.map(mat => resolveMaterialReplacement(activeStyle, mesh, mat));
+            arrayCache.set(source, cached);
+          }
+          if (cached.some((mat, index) => mat !== source[index])) {
+            nextMaterial = cached;
+            replaced = true;
+          }
+        } else {
+          const next = resolveMaterialReplacement(activeStyle, mesh, source);
+          if (next !== source) {
+            nextMaterial = next;
+            replaced = true;
+          }
+        }
+
+        if (!replaced) return;
+
+        // 含有风摆自定义深度材质或 onBeforeRender 粗糙度回写钩子的网格，在白模下临时清空以防阴影脱节或污染共享材质。
+        const replacedDepth = !!mesh.customDepthMaterial;
+        const replacedHook = mesh.onBeforeRender !== Object3D.prototype.onBeforeRender;
+        savedMeshes.push({
+          mesh,
+          material: source,
+          customDepthMaterial: mesh.customDepthMaterial,
+          onBeforeRender: mesh.onBeforeRender,
+          replacedDepth,
+          replacedHook,
+        });
+        mesh.material = nextMaterial;
+        if (replacedDepth) mesh.customDepthMaterial = undefined;
+        if (replacedHook) mesh.onBeforeRender = Object3D.prototype.onBeforeRender;
+
+        if (collectEdges && edgeCreaseEnabled && isArchitectureEdgeCandidate(mesh, source, forcedRole)) {
+          edgeCandidates.push(mesh);
+        }
+      };
+
+      if (floor.visible) overrideMesh(floor, "ground", false);
+
+      const terrainGroup = targets.getTerrainGroup();
+      if (terrainGroup?.visible) {
+        terrainGroup.traverseVisible(child => {
+          if (!(child instanceof Mesh)) return;
+          overrideMesh(child, resolveTerrainRole(child), false);
+        });
+      }
+
+      const applyTree = (root: Object3D | undefined) => {
+        if (!root) return;
+        root.traverseVisible(child => {
+          if (!(child instanceof Mesh)) return;
+          overrideMesh(child, undefined, true);
+        });
+      };
+      applyTree(objectRoot);
+      applyTree(targets.getStaticBatchGroup());
+
+      if (edgeCreaseEnabled && edgeCandidates.length) populateArchitectureEdges(activeStyle, edgeCandidates);
+      else edgeOverlayGroup.visible = false;
+
       render();
     } finally {
-      // 4. 严格按原值恢复所有网格材质、钩子、隐藏对象与实景光照参数。
+      // 4. 严格按原值幂等恢复所有已覆盖网格材质、钩子、隐藏对象与实景光照参数。
       for (let index = savedMeshes.length - 1; index >= 0; index--) {
         const item = savedMeshes[index]!;
         item.mesh.material = item.material;
         if (item.replacedDepth) item.mesh.customDepthMaterial = item.customDepthMaterial ?? undefined;
         if (item.replacedHook && item.onBeforeRender) item.mesh.onBeforeRender = item.onBeforeRender;
       }
+      for (const segment of edgeSegmentPool) segment.visible = false;
       edgeOverlayGroup.visible = false;
       studioLights.visible = false;
-      hiddenTargets.forEach((item, index) => { item.visible = savedHiddenVisibility[index]!; });
+      hiddenTargets.forEach((item, index) => { item.visible = savedHiddenVisibility[index] ?? true; });
       scene.background = savedBackground;
       scene.fog = savedFog;
       scene.environmentIntensity = savedEnvIntensity;
