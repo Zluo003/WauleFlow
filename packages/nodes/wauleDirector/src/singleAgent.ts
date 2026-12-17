@@ -190,7 +190,7 @@ export async function runHolodeckAgent(input: {
     setTime: "调整世界时间", setWeather: "调整混合天气",
     worldRead: "读取世界", worldPropose: "校验场景修订", worldObserve: "查看真实场景", worldCheck: "核对空间与演绎",
     worldPerform: "安排个体动线与事件", worldAnimate: "编排主体动画", worldEditAnimation: "修改已有动画片段", worldPerformanceRemove: "移除主体轨道",
-    worldRehearse: "预演场景动作", worldCameras: "编排机位与分镜",
+    worldRehearse: "预演场景动作", worldCameras: "编排机位与分镜", worldAutoDirect: "AI 导演自动剪辑",
     stageRead: "看舞台", stageAct: "安排表演", stageShots: "摆镜头",
     worldSubmit: "提交并查看场景", batch: "批量执行",
     listAssets: "检索素材", listAssetVariants: "查看素材款式", inspectScene: "读取草稿", createModel: "生成基础模型", buildRoomShell: "搭建空间壳体", useSetTemplate: "铺整套景",

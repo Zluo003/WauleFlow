@@ -507,6 +507,11 @@ function makeWorldDraft(scene: SceneDocument, assets: SceneAsset[], context: Wor
       }
       return { ...observation, details: { viewport: observation.details, frames } };
     },
+    contactSheet: async (value, sheetOptions, signal) => {
+      const operationSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      await validateLoadedFiles(value, operationSignal);
+      return observer.contactSheet(value, sheetOptions, operationSignal);
+    },
   }); } catch (error) { observer.dispose(); throw error; }
   return Object.assign(draft, {
     dispose: () => observer.dispose(),
@@ -708,14 +713,27 @@ for (const [name, schema] of Object.entries(holodeckSchemas)) if (name !== "batc
       const tool = current.draft.tools.find(tool => tool.name === name);
       if (!tool) throw new Error(`当前会话未提供世界工具：${name}`);
       const result = await tool.execute(args as Record<string, unknown>, signal);
-      if (name === "worldSubmit") {
-        // 外部宿主收不了内联图片：和worldObserve一样只回工作区图片路径；本修订已观察过时没有新截图。
-        const submitted = result as { details: { viewport?: { frames?: { path: string; mimeType: string }[] } } };
-        return { ...submitted.details, frames: submitted.details.viewport?.frames ?? [], next: "使用工作区read工具实际读取frames图片后再worldApply。图片证明真实加载，不自动代表视觉质量批准。" };
+      if (name === "worldSubmit" || name === "worldObserve") {
+        // 外部宿主收不了内联图片：将主观察图及多镜 Contact Sheet 联板图统一存为工作区图片路径返回。
+        const payload = result as {
+          content?: { type: string; data?: string; mimeType?: string }[];
+          details: { viewport?: { frames?: { path: string; mimeType: string }[] }; contactSheet?: unknown };
+        };
+        const frames = [...(payload.details.viewport?.frames ?? [])];
+        const imageParts = (payload.content ?? []).filter(part => part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string");
+        if (payload.details.contactSheet && imageParts.length > frames.length) {
+          const sheetPart = imageParts.at(-1)!;
+          const content = Uint8Array.from(atob(sheetPart.data!), char => char.charCodeAt(0));
+          const path = await uploadNodeFile(current.context.files, id, new File([content], "contactSheet.jpg", { type: sheetPart.mimeType! }));
+          signal.throwIfAborted();
+          frames.push({ path, mimeType: sheetPart.mimeType! });
+        }
+        if (name === "worldSubmit") {
+          return { ...payload.details, frames, next: "使用工作区read工具实际读取frames图片（含分镜Contact Sheet联板，如有）后再worldApply。图片证明真实加载，不自动代表视觉质量批准。" };
+        }
+        return { observation: payload.details, frames, next: "使用工作区read工具实际读取frames图片（含分镜Contact Sheet联板，如有）后，再worldCheck。图片证明真实加载，不自动代表视觉质量批准。" };
       }
-      if (name !== "worldObserve") return result;
-      const observation = result as { details: { viewport: { frames: { path: string; mimeType: string }[] } } };
-      return { observation: observation.details, frames: observation.details.viewport.frames, next: "使用工作区read工具实际读取frames图片后，再worldCheck。图片证明真实加载，不自动代表视觉质量批准。" };
+      return result;
     }, signal);
   },
 });

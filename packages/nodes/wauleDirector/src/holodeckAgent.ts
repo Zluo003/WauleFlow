@@ -21,7 +21,9 @@ import { getPerformanceClips, getPerformanceClipDuration, performanceClipSchema,
 import { personBoneNames, type SkeletalMotion } from "./skeletalMotion";
 import { reviewSkeletalMotion } from "./skeletalMotionReview";
 import { characterAnimationCatalog, getCharacterAnimation } from "./characterAnimations";
-import { applyTakeMove, applyTakeSize, applyTakeAngle, cameraAngleKinds, filmFormats, setFilmFormat, cameraMoveKinds, cameraTrackSchema, getCameraFocalLength, getCameraFov, getCamerasDuration, getCameraShotAt, getProgramSegments, maxFilmSeconds, minFilmSeconds, numberProgramSegments, shotSizeKinds, updateCameraTake, type SceneCamera } from "./cameraDocument";
+import { applyTakeMove, applyTakeMovePreset, applyTakeSize, applyTakeAngle, cameraAngleKinds, cameraCompositionSchema, cameraEasingKinds, cameraMoveKinds, cameraMovePresets, cameraShakeStyles, cameraTrackSchema, filmFormats, setFilmFormat, getCameraFocalLength, getCameraFov, getCamerasDuration, getCameraShotAt, getProgramSegments, maxFilmSeconds, minFilmSeconds, numberProgramSegments, shotSizeKinds, updateCameraTake, type CameraComposition, type CameraEasing, type CameraMovePreset, type CameraShakeStyle, type SceneCamera } from "./cameraDocument";
+import { autoDirectLiveProgram, type DirectorBeat } from "./liveDirector";
+import { auditProgramShots, type ProgramShotAuditReport, type ShotContactSheetCaptureOptions, type ShotContactSheetResult } from "./sceneObservation";
 import { measureAssetFootprint } from "./setDressing";
 import { describeStage, diagnoseWalk, planStageActs, resolveStageRef, stageLabels, stageVerbNames, type StageActInput } from "./stageDirector";
 import { editProgramShots, parseFilmFormat, parsePace, performanceBeats, planExplicitShots, planPerformanceCoverage, stagePoseAt, tidyShotOverlaps } from "./stageShots";
@@ -71,6 +73,7 @@ type DraftOptions = {
   selectedId?: string;
   anchor?: SceneAnchor;
   observe: (document: SceneDocument, signal?: AbortSignal) => Promise<HolodeckObservation>;
+  contactSheet?: (document: SceneDocument, options?: ShotContactSheetCaptureOptions, signal?: AbortSignal) => Promise<ShotContactSheetResult>;
   inspect?: (document: SceneDocument, signal?: AbortSignal) => Promise<LifePlanningContext>;
   rehearse?: (document: SceneDocument, params: { trackIds?: string[]; maxSeconds?: number }, signal?: AbortSignal) => Promise<unknown>;
   validateAsset?: (asset: SceneAsset, signal?: AbortSignal) => Promise<void>;
@@ -279,11 +282,45 @@ const stageShotSchema = z.looseObject({
   size: z.string().trim().max(20).optional().describe("景别：大全景/全景/中景/近景/特写"),
   angle: z.string().trim().max(20).optional().describe("角度：平视/俯拍/仰拍/顶拍/倾斜"),
   side: z.string().trim().max(40).optional().describe("机位在人的哪边：正面/左侧/右侧/背面/过肩:对手名"),
-  move: z.string().trim().max(20).optional().describe("运镜：推/拉/左移/右移/升/降/左摇/右摇/环绕/变焦/跟拍/手持"),
+  move: z.string().trim().max(32).optional().describe("运镜：推/拉/慢推(pushIn)/拉远揭示(pullReveal)/希区柯克变焦(dollyZoom)/左甩镜/右甩镜(whipPan)/过肩三分(overShoulder)/斯坦尼康跟拍(steadicamFollow)/摇臂升(craneUp)/摇臂降(craneDown)/左移/右移/左摇/右摇/环绕/变焦/跟拍/呼吸手持/步行手持/冲击手持"),
+  composition: cameraCompositionSchema.optional().describe("三分法与运动提前量构图：{offsetX,offsetY,headroom,leadRoom}"),
+  damping: z.number().finite().min(0).max(2).optional().describe("临界阻尼弹簧时间常数 0–2s（斯坦尼康柔和启停）"),
+  shake: z.number().finite().min(0).max(1).optional().describe("手持晃动强度 0–1"),
+  shakeRate: z.number().finite().min(0.25).max(4).optional().describe("手持晃动频率倍数 0.25–4"),
+  shakeStyle: z.enum(cameraShakeStyles).optional().describe("手持抖动风格：breath呼吸/walk步行/impact冲击"),
+  easing: z.enum(cameraEasingKinds).optional().describe("电影缓动曲线：smooth/linear/easeIn/easeOut/easeOutExpo/cinematic"),
   seconds: z.number().min(0.3).max(maxFilmSeconds).optional().describe("这个镜头几秒（不填按景别或台词估）"),
   start: z.number().min(0).max(maxFilmSeconds).optional().describe("从成片第几秒开始（0–60秒，不填=接在上一个镜头后面）"),
   line: z.string().trim().max(300).optional().describe("这个镜头里的台词，显示成字幕"),
 });
+
+const worldCameraMoveChoices = [
+  ...cameraMoveKinds,
+  "pushIn",
+  "pullReveal",
+  "dollyZoom",
+  "arcOrbitLeft",
+  "arcOrbitRight",
+  "whipPan",
+  "whipPanLeft",
+  "whipPanRight",
+  "steadicamFollow",
+  "overShoulder",
+] as const;
+
+const directorBeatInputSchema = z.strictObject({
+  start: z.number().finite().min(0).max(maxFilmSeconds).describe("节拍起始时刻（秒）"),
+  end: z.number().finite().min(0).max(maxFilmSeconds).describe("节拍结束时刻（秒）"),
+  tension: z.number().finite().min(0).max(1).describe("情绪张力 0–1（低张力文戏约 0.2–0.4，高张力冲突/动作 0.7–1.0）"),
+  focusActor: z.string().trim().min(1).max(160).optional().describe("主焦点角色（场景人名或 objectId）"),
+  focusActorId: identifier.optional().describe("主焦点角色 objectId"),
+  reactActor: z.string().trim().min(1).max(160).optional().describe("听者/反应角色（场景人名或 objectId）"),
+  reactActorId: identifier.optional().describe("听者/反应角色 objectId"),
+  purpose: z.string().trim().max(120).optional().describe("节拍叙事目的（如建立空间/铺垫对话/冲突爆发/反转/情绪回落）"),
+  preferredSize: z.enum(shotSizeKinds).optional().describe("建议景别：extremeWide/wide/medium/close/closeUp"),
+  actionPeakAt: z.number().finite().min(0).max(maxFilmSeconds).optional().describe("动作动能峰值时刻（秒），供 Cut on Action 吸附切点"),
+  line: z.string().trim().max(300).optional().describe("该节拍核心台词（自动写入镜头段 note 作为字幕）"),
+}).refine(beat => beat.end > beat.start + 0.05, "节拍 end 必须大于 start");
 
 export const holodeckSchemas = {
   stageRead: z.object({}),
@@ -301,13 +338,29 @@ export const holodeckSchemas = {
       seconds: z.number().min(2).max(maxFilmSeconds).optional().describe("成片精确总时长秒（2–60秒；用户指定多少秒就填多少秒，不填按表演时长）"),
     }).optional().describe("一键分镜"),
     shots: z.array(stageShotSchema).max(40).optional().describe("逐个摆镜头，按顺序接在成片后面"),
-    edit: z.array(z.looseObject({ shot: z.number().int().min(1).max(999).describe("第几镜（stageRead/结果里的镜号）"), size: z.string().trim().max(20).optional(), angle: z.string().trim().max(20).optional(), move: z.string().trim().max(20).optional(), seconds: z.number().min(0.2).max(maxFilmSeconds).optional().describe("改成几秒，后面的镜头跟着挪"), remove: z.boolean().optional().describe("true=删掉这一镜"), line: z.string().trim().max(300).optional() })).max(40).optional().describe("按镜号改已有镜头"),
+    edit: z.array(z.looseObject({
+      shot: z.number().int().min(1).max(999).describe("第几镜（stageRead/结果里的镜号）"),
+      size: z.string().trim().max(20).optional(),
+      angle: z.string().trim().max(20).optional(),
+      move: z.string().trim().max(32).optional(),
+      composition: cameraCompositionSchema.optional(),
+      damping: z.number().finite().min(0).max(2).optional(),
+      shake: z.number().finite().min(0).max(1).optional(),
+      shakeRate: z.number().finite().min(0.25).max(4).optional(),
+      shakeStyle: z.enum(cameraShakeStyles).optional(),
+      easing: z.enum(cameraEasingKinds).optional(),
+      seconds: z.number().min(0.2).max(maxFilmSeconds).optional().describe("改成几秒，后面的镜头跟着挪"),
+      remove: z.boolean().optional().describe("true=删掉这一镜"),
+      line: z.string().trim().max(300).optional(),
+    })).max(40).optional().describe("按镜号改已有镜头"),
     format: z.string().trim().max(20).optional().describe("画幅：横屏/竖屏/宽银幕/4:3"),
     clear: z.boolean().optional().describe("true=先删掉所有旧镜头再摆"),
   }),
   worldRead:z.strictObject({ section: z.enum(sections).default("overview"), cursor: z.string().max(300).optional(), inspect: z.boolean().optional().describe("仅life可用；true加载真实模型以读取爆炸effectParts，普通演绎读取省略") }),
   worldPropose: z.strictObject({ baseRevision: z.string().min(1).max(160), document: z.unknown().optional(), useCurrentDraft: z.boolean().optional(), summary: z.string().trim().min(1).max(2000) }).refine(value => Number(value.document !== undefined) + Number(value.useCurrentDraft === true) === 1, "document与useCurrentDraft=true必须二选一"),
-  worldObserve: z.strictObject({}),
+  worldObserve: z.strictObject({
+    contactSheet: z.boolean().optional().describe("多镜头成片（>=2段shots）时是否附带入/中/出点分镜 Contact Sheet 审片联板图与剪辑语法诊断；省略时默认对多镜头自动附带，单机位普通场景自动跳过"),
+  }),
   worldCheck: z.strictObject({}),
   worldSubmit: z.object({ summary: z.string().trim().max(2000).optional().describe("一句话说明本轮改了什么") }),
   batch: z.object({
@@ -320,6 +373,15 @@ export const holodeckSchemas = {
   worldEditAnimation: z.strictObject({ trackId: identifier, clips: z.array(performanceClipSchema).min(1).max(128) }).refine(value => new Set(value.clips.map(clip => clip.id)).size === value.clips.length, "本批修改的片段ID不能重复"),
   worldRehearse: z.strictObject({ trackIds: z.array(identifier).min(1).max(240).optional(), maxSeconds: z.number().finite().min(0.1).max(maxFilmSeconds + 2).optional() }),
   worldPerformanceRemove: z.strictObject({ ids: z.array(identifier).min(1).max(240) }),
+  worldAutoDirect: z.strictObject({
+    beats: z.array(directorBeatInputSchema).max(60).optional().describe("AI 导演结构化节拍表（起止时刻、情绪张力、焦点/反应角色、建议景别、动作峰值、核心台词）；省略时自动从当前表演轨道提取"),
+    pace: z.number().finite().min(0.4).max(2.5).optional().describe("剪辑节奏倍数（动作快切 0.6，常规 1.0，文戏舒缓 1.6）"),
+    minHoldSeconds: z.number().finite().min(0.4).max(10).optional().describe("单镜最短停留秒数"),
+    maxHoldSeconds: z.number().finite().min(1).max(20).optional().describe("单镜最长停留秒数"),
+    enableReactionShots: z.boolean().optional().describe("是否在长台词/重台词尾声自动插切听者反应镜（默认 true）"),
+    enableActionCuts: z.boolean().optional().describe("是否在动作动能高潮区吸附 Cut on Action 切点（默认 true）"),
+    duration: z.number().finite().min(2).max(maxFilmSeconds).optional().describe("目标成片总时长（2–60 秒），省略时按表演或镜头总长自动决定"),
+  }),
   worldCameras: z.strictObject({
     upsert: z.array(cameraTrackSchema).max(24).optional().describe("完整机位对象：按id新增或整体替换，未列出的机位保持不变"),
     remove: z.array(identifier).max(24).optional().describe("要删除的机位id"),
@@ -330,7 +392,20 @@ export const holodeckSchemas = {
       pace: z.number().finite().min(0.4).max(2.5).optional().describe("剪辑节奏（镜头时长倍数）：打斗追逐快切0.6，常规1，文戏抒情舒缓1.6"),
       script: z.string().trim().min(1).max(6000).optional().describe("对白：每行“角色：台词”或“【角色】台词”（subjectIds不足两个时按台词里的角色名找场景里的人，找不到的自动新建骨骼人物站好位），括号行是动作说明（“某人走到某人面前/离开/夺门而出”会给骨骼人物加走位）；“角色 OS/（V.O.）”是画外音，镜头留在听的人；“旁白：”切全景；两人朝同一边（理发、开车、并排）自动改成双人前景加各自近景；按每句台词切到说话人的过肩镜头，时长按字数估，台词写进镜头段note做字幕；说台词的骨骼人物自动配“交谈”动作轨（台词·名字）"),
     }).optional().describe("一键分镜：按影视镜头语法自动排“分镜·”机位并剪好（全景交代→中景→近景交替，结尾回全景），全景沿用当前观察视角；之前的“分镜·”机位整组替换，其他机位不动。先于upsert/remove执行"),
-    moves: z.array(z.strictObject({ cameraId: identifier, shotId: identifier, move: z.enum(cameraMoveKinds).optional(), size: z.enum(shotSizeKinds).optional(), angle: z.enum(cameraAngleKinds).optional() }).refine(item => !!(item.move || item.size || item.angle), "move、size或angle至少给一个")).max(64).optional().describe("给已有镜头段套运镜/景别（和界面取景窗同一套算法）：move=push推近/pull拉远/truckLeft|truckRight横移/craneUp|craneDown升降/panLeft|panRight摇/orbitLeft|orbitRight环绕40°/zoomIn变焦推/clear回固定机位；size=extremeWide大全/wide全景/medium中景/close近景/closeUp特写（按这段跟踪的人身高算焦段）；angle=eye平视/high俯拍/low仰拍/overhead顶拍/dutch荷兰角（倾斜15°，再给一次扶正）。用户说“第3镜改成推镜”时按program的number找到cameraId和shotId。先size后move"),
+    moves: z.array(z.strictObject({
+      cameraId: identifier,
+      shotId: identifier,
+      move: z.enum(worldCameraMoveChoices).optional().describe("基础运镜或电影运镜原语：push/pull/pushIn/pullReveal/dollyZoom/whipPan/whipPanLeft/whipPanRight/overShoulder/steadicamFollow/craneUp/craneDown/arcOrbitLeft/arcOrbitRight/truckLeft/truckRight/panLeft/panRight/orbitLeft/orbitRight/zoomIn/clear"),
+      movePreset: z.enum(cameraMovePresets).optional().describe("显式指定电影运镜原语预设（优先于基础 move）"),
+      size: z.enum(shotSizeKinds).optional(),
+      angle: z.enum(cameraAngleKinds).optional(),
+      composition: cameraCompositionSchema.optional().describe("三分法构图与动态提前量：{offsetX,offsetY,headroom,leadRoom}"),
+      damping: z.number().finite().min(0).max(2).optional().describe("临界阻尼弹簧时间常数 0–2s"),
+      shake: z.number().finite().min(0).max(1).optional().describe("手持晃动强度 0–1"),
+      shakeRate: z.number().finite().min(0.25).max(4).optional().describe("手持晃动频率倍数"),
+      shakeStyle: z.enum(cameraShakeStyles).optional().describe("手持抖动风格：breath/walk/impact"),
+      easing: z.enum(cameraEasingKinds).optional().describe("电影缓动曲线：smooth/linear/easeIn/easeOut/easeOutExpo/cinematic"),
+    }).refine(item => !!(item.move || item.movePreset || item.size || item.angle || item.composition || item.damping !== undefined || item.shake !== undefined || item.shakeRate !== undefined || item.shakeStyle || item.easing), "至少给一个运镜、景别、角度或电影构图/阻尼/手持/缓动参数")).max(64).optional().describe("给已有镜头段套电影运镜/景别/角度/构图/阻尼/手持/缓动：支持基础 move 与电影原语（dollyZoom希区柯克变焦/whipPan甩镜/pushIn慢推/pullReveal拉远揭示/overShoulder过肩三分/steadicamFollow斯坦尼康跟拍/craneUp|craneDown摇臂升降/arcOrbitLeft|arcOrbitRight大弧线环绕），并可叠加 composition 三分法与提前量、damping 临界阻尼、shakeStyle(breath/walk/impact) 与 easing(6种电影缓动)。按 program 的 number 找到 cameraId 和 shotId。先 size 后 angle 再 move/movePreset，最后应用构图与阻尼/手持/缓动覆盖"),
     format: z.enum(["16:9", "2.39:1", "1.85:1", "4:3", "9:16"]).optional().describe("成片画幅：16:9横屏（默认）、2.39:1电影宽银幕、1.85:1遮幅、4:3、9:16竖屏短剧。用户说竖屏、短剧、抖音、宽银幕时设置；先于coverage执行（竖屏分镜的全景会放宽焦段）"),
     syncEditorView: z.boolean().optional().describe("true=将新增/更新的首台参考机位或主视角机位的position/target/focalLength同步写入编辑器初始观察视角draft.view，使生成后第一眼即与参考图构图一致；false=不改draft.view。当场景首次新建机位或创建名为“参考机位”的机位且未显式传false时默认同步"),
   }).refine(value => !!(value.upsert?.length || value.remove?.length || value.folders || value.coverage || value.moves?.length || value.format), "至少提供upsert、remove、folders、coverage、moves或format之一"),
@@ -643,14 +718,14 @@ export function createHolodeckDraft(options: DraftOptions) {
 
   function lifeCapabilities() {
     return {
-      tools: ["worldEditAnimation", "worldAnimate", "worldPerform", "worldPerformanceRemove", "worldCameras", "readModelParts", "listAssets", "addAsset", "updateObject", "removeObject", ...(options.rehearse ? ["worldRehearse"] : [])],
-      cast: `需要群演、NPC或新角色时用addAsset新增演员：群演、NPC、路人、背景人群默认用胶囊人assetId=person（头、身子、腿三段关节：能寻路走动线、停留、坐、蹲、跪、弯腰、点头、倒地，没有手臂，开销小）；只有主角（用户点名的主要角色）、用户明确要求骨骼人物、或用户明确要某人做挥手、坐下、鞠躬、拾物等肢体动作时，才用骨骼人物assetId=riggedPerson；也可用listAssets找场景里已有的人物/动物素材复用。胶囊人走move动线、停留，pose不能用动作库animation，motion只认hips、spine、chest、neck、head和左右大腿（身子、头、腿三段，没有手臂）。position给站位坐标（y写0即可，默认开着重力会自动落到地面），name按身份起（如“挑夫1”）；新增后用worldAnimate为它建轨道。一轮最多${maxLifeCast}个，只能新增人物或动物；updateObject/removeObject只能改本轮新增的演员，不能动已有物体。`,
+      tools: ["worldEditAnimation", "worldAnimate", "worldPerform", "worldPerformanceRemove", "worldCameras", "worldAutoDirect", "readModelParts", "listAssets", "addAsset", "updateObject", "removeObject", ...(options.rehearse ? ["worldRehearse"] : [])],
+      cast: `需要群演、NPC或新角色时用addAsset新增演员：有戏份、对话、近景/特写或互动表演的角色默认用骨骼人物assetId=riggedPerson（已内置平滑融合、防滑步、LookAt视线注视、微呼吸、手臂IK、白模身份色带与39个影视动作预设）；大场面背景群演、路人、NPC默认用轻量胶囊人assetId=person（头、身子、腿三段关节：能寻路走动线、停留、坐、蹲、跪、弯腰、点头、倒地，没有手臂，开销小）；也可用listAssets找场景里已有的人物/动物素材复用。胶囊人走move动线、停留，pose不能用动作库animation，motion只认hips、spine、chest、neck、head和左右大腿（身子、头、腿三段，没有手臂）。position给站位坐标（y写0即可，默认开着重力会自动落到地面），name按身份起（如“挑夫1”）；新增后用worldAnimate为它建轨道。一轮最多${maxLifeCast}个，只能新增人物或动物；updateObject/removeObject只能改本轮新增的演员，不能动已有物体。`,
       cameras: {
-        tool: "worldCameras({upsert?,remove?,folders?,coverage?})：coverage一步排好分镜（{subjectIds:[两人]}即对话戏正反打），upsert是完整机位对象（按id新增或整体替换），remove删除机位，folders整体替换时间轴分组。先worldRead life读取cameras、film.program。",
+        tool: "worldCameras({upsert?,remove?,folders?,coverage?,moves?,format?}) + worldAutoDirect({beats?,pace?,enableReactionShots?,enableActionCuts?,duration?})：架设4~8台分工机位后用worldAutoDirect按电影剪辑语法自动在多机位间切镜成片；coverage一步排好基础分镜，moves支持套用新电影运镜原语与构图阻尼参数。先worldRead life读取cameras、film.program。",
         camera: "{id,name,frame:{position,target,focalLength(12–200毫米),roll?(度)},shots?,track?}；frame只是镜头段以外时刻的取景，不进成片。",
-        shots: "成片时间秒（0=演绎开始）：{id,start,end(≥start+0.2),frame,path?,keys?,easing?:'smooth'|'linear'(机位沿轨迹走的快慢),shake?(0–1手持晃动),shakeRate?(0.25–4),track?,front?}。同一机位镜头段按时间排列、互不重叠；只有镜头段覆盖的时刻机位才上成片，空档黑场；几台机位重叠时front大的上画。切镜就是相邻时间放不同机位的镜头段。",
+        shots: "成片时间秒（0=演绎开始）：{id,start,end(≥start+0.2),frame,path?,keys?,easing?:'smooth'|'linear'|'easeIn'|'easeOut'|'easeOutExpo'|'cinematic',movePreset?:'pushIn'|'pullReveal'|'dollyZoom'|'arcOrbitLeft'|'arcOrbitRight'|'whipPanLeft'|'whipPanRight'|'craneUp'|'craneDown'|'steadicamFollow'|'overShoulder',composition?:{offsetX?,offsetY?,headroom?,leadRoom?},damping?(0–2秒临界阻尼),shake?(0–1手持晃动),shakeRate?(0.25–4),shakeStyle?:'breath'|'walk'|'impact',track?,front?,note?}。同一机位镜头段按时间排列、互不重叠；只有镜头段覆盖的时刻机位才上成片，空档黑场；几台机位重叠时front大的上画。切镜就是相邻时间放不同机位的镜头段。",
         path: "机位轨迹锚点（2–256个）世界坐标{x,y,z}，只管位置；机位沿穿过锚点的平滑曲线走完这段镜头，frame.position应等于第一个锚点。推拉移升降环绕用锚点表达，朝向和焦段的变化写在keys里。",
-        keys: "镜头关键点（≤64个，按at排序）{id,at(0–1，这段镜头里的时间进度),focal(12–200毫米),pan,tilt,roll(度，−1440–1440，相对机位看向注视点的原朝向：pan左右转、tilt抬低头、roll绕镜头翻滚)}。曲线平滑穿过各关键点，焦段按倍率过渡；第一个关键点不在0时，0处取frame的焦段与原朝向，最后一个关键点之后保持不变。roll:360是整圈翻滚、720两圈；tilt超过90到360是翻跟头；pan:360原地转一圈。变焦就是不同关键点给不同focal；希区柯克变焦=path向主体推近的同时，关键点focal按机位到主体距离成比例减小（拉远则增大）。",
+        keys: "镜头关键点（≤64个，按at排序）{id,at(0–1，这段镜头里的时间进度),focal(12–200毫米),pan,tilt,roll(度，−1440–1440，相对机位看向注视点的原朝向：pan左右转、tilt抬低头、roll绕镜头翻滚)}。曲线平滑穿过各关键点，焦段按倍率过渡；第一个关键点不在0时，0处取frame的焦段与原朝向，最后一个关键点之后保持不变。roll:360是整圈翻滚、720两圈；tilt超过90到360是翻跟头；pan:360原地转一圈。变焦就是不同关键点给不同focal；希区柯克变焦可直接用movePreset='dollyZoom'自动实时同步焦段与推拉距离。",
         track: "点跟踪{objectId?,point,mode:'aim'|'follow',smooth?(0–3秒),deadzone?(0–30度),limit?(5–180度),stabilize?(0–1防抖)}。有objectId时point是该物体本地坐标（人物头部约{x:0,y:1.6,z:0}），没有时是世界坐标定点。镜头段自己的track优先于机位的track，同一机位不同镜头段可跟不同目标。",
         folders: "{id,name,collapsed?,items:['camera:<机位id>'|'track:<动线id>']}",
       },
@@ -952,7 +1027,8 @@ export function createHolodeckDraft(options: DraftOptions) {
   });
 
   // ACT: 机位与镜头段：按id整体新增/替换或删除机位，附带时间轴分组；草稿里实时预览，宿主统一校验。
-  const worldCameras = tool("worldCameras", "新增、整体替换或删除机位（含精确frame:{position,target,focalLength,roll}、镜头段shots、轨迹锚点、镜头关键点、跟踪、手持、成片优先级），可设画幅format并可选syncEditorView将参考机位同步为编辑器初始视角draft.view。用户要“分镜/拍成片/给这场戏排镜头/正反打”时优先用coverage一步排好；按参考图反推精准机位、焦段和构图时直接用upsert创建“参考机位 1”并设syncEditorView:true。用户说“第N镜”指成片program里number=N的那段（和界面时间轴成片行、导出的镜头表同一套镜号），按它的cameraId和shotId修改。先worldRead读取现状；upsert给完整机位对象，未列出的机位保持不变。", holodeckSchemas.worldCameras, ({ upsert, remove, folders, coverage, moves, format, syncEditorView }) => {
+  const cameraMovePresetSet = new Set<string>(cameraMovePresets);
+  const worldCameras = tool("worldCameras", "新增、整体替换或删除机位（含精确frame:{position,target,focalLength,roll}、镜头段shots、轨迹锚点、镜头关键点、电影运镜原语movePreset、三分法与提前量composition、临界阻尼damping、三类手持shakeStyle、6种电影缓动easing、点跟踪与成片优先级），可设画幅format并可选syncEditorView将参考机位同步为编辑器初始视角draft.view。多机位架设后可调用worldAutoDirect按电影剪辑语法自动切镜成片；按参考图反推精准机位、焦段和构图时直接用upsert创建“参考机位 1”并设syncEditorView:true。用户说“第N镜”指成片program里number=N的那段（和界面时间轴成片行、导出的镜头表同一套镜号），按它的cameraId和shotId修改。先worldRead读取现状；upsert给完整机位对象，未列出的机位保持不变。", holodeckSchemas.worldCameras, ({ upsert, remove, folders, coverage, moves, format, syncEditorView }) => {
     requireRead();
     const hadCameras = (draft.cameras ?? []).length > 0;
     let cameras = [...(draft.cameras ?? [])];
@@ -996,9 +1072,23 @@ export function createHolodeckDraft(options: DraftOptions) {
       const subject = draft.objects.find(object => object.id === (shot.track ?? camera.track)?.objectId);
       const height = subject ? (measureAssetFootprint(subject.asset)?.height ?? 1.75) * subject.scale.y : 1.75;
       cameras[index] = updateCameraTake(camera, item.shotId, take => {
-        const sized = item.size ? applyTakeSize(take, item.size, height) : take;
-        const angled = item.angle ? applyTakeAngle(sized, item.angle) : sized;
-        return item.move ? applyTakeMove(angled, item.move, () => crypto.randomUUID()) : angled;
+        let next = item.size ? applyTakeSize(take, item.size, height) : take;
+        if (item.angle) next = applyTakeAngle(next, item.angle);
+        const rawPreset = item.movePreset ?? (item.move === "whipPan" ? "whipPanRight" : item.move && cameraMovePresetSet.has(item.move) ? item.move : undefined);
+        if (rawPreset) {
+          next = applyTakeMovePreset(next, rawPreset as CameraMovePreset, () => crypto.randomUUID());
+        } else if (item.move) {
+          next = applyTakeMove(next, item.move as (typeof cameraMoveKinds)[number], () => crypto.randomUUID());
+        }
+        return {
+          ...next,
+          ...(item.composition ? { composition: { ...next.composition, ...item.composition } } : {}),
+          ...(item.damping !== undefined ? { damping: item.damping } : {}),
+          ...(item.shake !== undefined ? { shake: item.shake } : {}),
+          ...(item.shakeRate !== undefined ? { shakeRate: item.shakeRate } : {}),
+          ...(item.shakeStyle ? { shakeStyle: item.shakeStyle } : {}),
+          ...(item.easing ? { easing: item.easing } : {}),
+        };
       });
     }
     if (cameras.length > 24) throw new Error("机位最多24个");
@@ -1067,7 +1157,7 @@ export function createHolodeckDraft(options: DraftOptions) {
     read = true;
     return { revision: revision(), ...describeStage(draft, programRows(), options.stageGeometry?.()) };
   });
-  const stageAct = tool("stageAct", `安排表演（首选）：用名字说“谁、做什么、去哪/对谁”，坐标、时长、动作库、寻路、坐到椅子上、胶囊人换骨骼人物、预演全部自动完成。actions按顺序一条接一条发生；with:true=和上一条同时开始；同一个人总是做完一条再做下一条。do可用：移动 走到/跑到/冲到/蹲行到/飞身到（轻功上房翻墙）/开到（车辆）/离开；绕圈 绕圈/绕圈跑（to写绕着谁或哪件东西，do里可写几圈如“绕着跑三圈”，或给seconds；几个人同时绕同一件东西用with:true，自动分开站、同方向追着转）；说话 交谈（line写台词，to写对谁说）；姿势 坐下（to写椅子、凳子、沙发或桌子名就坐到那边的空座位上；整块布景里的座位也找得到）/起身/站着/蹲下/跪下/倒地/抱臂/看向；停下（这个人这次前面已经排了动作时=停住站着；单独一条=清掉他原来的全部动作；清空动作=一定清掉）；手势 挥手/招手/鞠躬/抱拳/点头/摇头/指向/出拳/举手/捂脸/耸肩/开枪（to写打谁）；动作 拾取/伸手/推/起跳/翻滚/攀爬/吃喝/开箱/干活；物体效果 起火/冒烟/爆炸（who写物体名）。场景里没有的角色先放cast里新建；已经在场的角色直接用他的名字，不要换个名字再建一个。胶囊人有头、身子、腿三段关节，坐下、蹲、跪、倒地、点头、摇头、鞠躬、说话自己就能做；用户要求用胶囊人就给capsule:true：全程保持胶囊人（之前被换成骨骼人物的会换回来），挥手、开枪这类手上的动作做成朝对方身子一倾。默认把提到的人整个重新安排；keep:true=保留原有表演，从现有演绎的结尾接着往下排（整场剧本一次最多150条，再长就分两次，后半段加keep:true）。返回done（实际安排）、skipped（没做成的原因）、rehearsal（预演结果）。`, holodeckSchemas.stageAct, async (args, signal) => {
+  const stageAct = tool("stageAct", `安排表演（首选）：用名字说“谁、做什么、去哪/对谁”，坐标、时长、动作库、寻路、坐到椅子上、胶囊人换骨骼人物、预演全部自动完成。主角/有戏份/对话/互动角色默认骨骼人物（内置39个影视表演动作、动作平滑融合、防滑步、LookAt视线注视、微呼吸、手臂IK与身份色带）。actions按顺序一条接一条发生；with:true=和上一条同时开始；同一个人总是做完一条再做下一条。do可用：移动 走到/跑到/冲到/蹲行到/飞身到（轻功上房翻墙）/开到（车辆）/离开/拔腿逃跑/蹲伏潜行；绕圈 绕圈/绕圈跑（to写绕着谁或哪件东西）；说话 交谈（line写台词，to写对谁说）；姿势 坐下（to写椅子、凳子、沙发或桌子名就坐到空座位）/起身/站着/蹲下/跪下/倒地/抱臂/看向/停下；影视高频表演动作（39个预设） 挥手/招手/挥手招呼/鞠躬/鞠躬行礼/抱拳/点头/倾听点头/摇头/指向/指责/对峙/震惊后退/拍桌/推门/递物/举杯/搀扶/回眸/警戒观察/出拳/拔械/挥砍/格挡/中招踉跄/拥抱/摊手无奈/沉思踱步/托腮思考/鼓掌/捂脸/捂脸崩溃/耸肩/举手/双臂展开/开枪（to写打谁）；动作 拾取/伸手/推/起跳/翻滚/攀爬/吃喝/开箱/干活；物体效果 起火/冒烟/爆炸（who写物体名）。场景里没有的角色先放cast里新建；已在场的角色直接用他的名字。用户要求用胶囊人就给capsule:true。keep:true=保留原有表演从结尾接着排。返回done、skipped、rehearsal。`, holodeckSchemas.stageAct, async (args, signal) => {
     read = true;
     const input: StageActInput = {
       ...(args.cast?.length ? { cast: args.cast.map(member => ({ name: member.name, ...(member.role ? { role: member.role } : {}), ...(member.near ? { near: member.near } : {}), ...(member.at ? { at: member.at } : {}) })) } : {}),
@@ -1144,7 +1234,55 @@ export function createHolodeckDraft(options: DraftOptions) {
       autoCoverageNote = script ? "没有镜头，已按台词自动分镜。" : "没有镜头，已按表演自动一键分镜。";
     } catch { /* 分镜不了（比如没有人）就保留表演，不影响交付 */ }
   }
-  const stageShots = tool("stageShots", "摆镜头（首选）：auto一键分镜——who给要拍的人名（两人=对话正反打，3到6人=群戏，一人=围着他拍），script给台词（每行“角色：台词”，按台词切到说话的人，说话的人自动做说话动作），pace节奏快/正常/慢。shots逐个摆镜头，按顺序接在成片后面：{who拍谁, size景别 大全景/全景/中景/近景/特写, angle角度 平视/俯拍/仰拍/顶拍/倾斜, side机位在哪 正面/左侧/右侧/背面/过肩:对手名, move运镜 推/拉/左移/右移/升/降/左摇/右摇/环绕/变焦/跟拍/手持, seconds时长, line台词字幕}。edit按镜号改已有镜头：{shot:3,size:'特写'}、{shot:2,seconds:5}（后面的镜头跟着挪）、{shot:4,remove:true}。format画幅 横屏/竖屏/宽银幕。clear:true先删掉所有旧镜头。机位坐标、焦段、跟拍都自动算，返回现在的镜头表（第N镜）。", holodeckSchemas.stageShots, async ({ auto, shots, edit, format, clear }) => {
+  type ShotCinematicPatch = {
+    composition?: CameraComposition;
+    damping?: number;
+    shake?: number;
+    shakeRate?: number;
+    shakeStyle?: CameraShakeStyle;
+    easing?: CameraEasing;
+  };
+  function extractShotCinematicPatch(value: Record<string, unknown>): ShotCinematicPatch | undefined {
+    const parsedComposition = value.composition !== undefined ? cameraCompositionSchema.safeParse(value.composition) : undefined;
+    const damping = number(value.damping);
+    const shake = number(value.shake);
+    const shakeRate = number(value.shakeRate);
+    const shakeStyle = typeof value.shakeStyle === "string" && (cameraShakeStyles as readonly string[]).includes(value.shakeStyle) ? value.shakeStyle as CameraShakeStyle : undefined;
+    const easing = typeof value.easing === "string" && (cameraEasingKinds as readonly string[]).includes(value.easing) ? value.easing as CameraEasing : undefined;
+    const patch: ShotCinematicPatch = {
+      ...(parsedComposition?.success ? { composition: parsedComposition.data } : {}),
+      ...(damping !== undefined && damping >= 0 && damping <= 2 ? { damping } : {}),
+      ...(shake !== undefined && shake >= 0 && shake <= 1 ? { shake } : {}),
+      ...(shakeRate !== undefined && shakeRate >= 0.25 && shakeRate <= 4 ? { shakeRate } : {}),
+      ...(shakeStyle ? { shakeStyle } : {}),
+      ...(easing ? { easing } : {}),
+    };
+    return Object.keys(patch).length ? patch : undefined;
+  }
+  function applyCinematicPatchToCameras(cameras: SceneCamera[], targets: ReadonlyMap<string, ShotCinematicPatch>) {
+    if (!targets.size) return cameras;
+    return cameras.map(camera => {
+      if (!camera.shots?.some(shot => targets.has(shot.id))) return camera;
+      return cameraTrackSchema.parse({
+        ...camera,
+        shots: camera.shots.map(shot => {
+          const patch = targets.get(shot.id);
+          if (!patch) return shot;
+          return {
+            ...shot,
+            ...(patch.composition ? { composition: { ...shot.composition, ...patch.composition } } : {}),
+            ...(patch.damping !== undefined ? { damping: patch.damping } : {}),
+            ...(patch.shake !== undefined ? { shake: patch.shake } : {}),
+            ...(patch.shakeRate !== undefined ? { shakeRate: patch.shakeRate } : {}),
+            ...(patch.shakeStyle ? { shakeStyle: patch.shakeStyle } : {}),
+            ...(patch.easing ? { easing: patch.easing } : {}),
+          };
+        }),
+      });
+    });
+  }
+
+  const stageShots = tool("stageShots", "摆镜头（首选）：auto一键分镜——who给要拍的人名（两人=对话正反打，3到6人=群戏，一人=围着他拍），script给台词（每行“角色：台词”，按台词切到说话的人），pace节奏快/正常/慢。shots逐个摆镜头，按顺序接在成片后面：{who拍谁, size景别 大全景/全景/中景/近景/特写, angle角度 平视/俯拍/仰拍/顶拍/倾斜, side机位在哪 正面/左侧/右侧/背面/过肩:对手名, move运镜 推/拉/慢推(pushIn)/拉远揭示(pullReveal)/希区柯克变焦(dollyZoom)/左甩镜/右甩镜(whipPan)/过肩三分(overShoulder)/斯坦尼康跟拍(steadicamFollow)/摇臂升(craneUp)/摇臂降(craneDown)/左移/右移/左摇/右摇/环绕/变焦/跟拍/呼吸手持/步行手持/冲击手持, composition三分法与提前量, damping阻尼, shakeStyle手持风格, easing缓动, seconds时长, line台词字幕}。edit按镜号改已有镜头（全路径自动防穿墙）。format画幅 横屏/竖屏/宽银幕。clear:true先删掉所有旧镜头。多机位架好后也可用worldAutoDirect按电影剪辑语法自动切镜。", holodeckSchemas.stageShots, async ({ auto, shots, edit, format, clear }) => {
     read = true;
     stageShotsUsed = true;
     const done: string[] = [], notes: string[] = [];
@@ -1181,25 +1319,112 @@ export function createHolodeckDraft(options: DraftOptions) {
     }
     if (shots?.length) {
       // 花哨运镜太多画面会晕（2026-11-16 用户：镜头有点迷幻、不够清晰）：提醒模型收着用。
-      const fancy = shots.filter(item => /环绕|绕|倾斜|荷兰|斜|手持|晃|变焦/.test(`${(item as Record<string, unknown>).move ?? ""}${(item as Record<string, unknown>).angle ?? ""}`)).length;
-      if (fancy >= 3) notes.push(`环绕、倾斜、手持、变焦用了${fancy}次，画面容易晕、看不清；没特别要求时只留一两个关键镜头用，其余用固定机位、推拉或跟拍`);
+      const fancy = shots.filter(item => /环绕|绕|倾斜|荷兰|斜|手持|晃|变焦|甩镜|dolly ?zoom|whip ?pan/i.test(`${(item as Record<string, unknown>).move ?? ""}${(item as Record<string, unknown>).angle ?? ""}`)).length;
+      if (fancy >= 3) notes.push(`环绕、倾斜、手持、变焦、甩镜用了${fancy}次，画面容易晕、看不清；没特别要求时只留一两个关键镜头用，其余用固定机位、慢推或跟拍`);
       const rows = programRows();
       const view = draft.view;
+      const beforeShotIds = new Set((draft.cameras ?? []).flatMap(camera => (camera.shots ?? []).map(shot => shot.id)));
+      const patches = shots.map(item => extractShotCinematicPatch(item as Record<string, unknown>));
       const plan = planExplicitShots(draft, shots.map(item => {
         const value = item as Record<string, unknown>;
         return { who: text(pick(value, "who", "subject", "name", "target")), size: text(pick(value, "size", "shotSize", "景别")), angle: text(pick(value, "angle", "角度")), side: text(pick(value, "side", "position", "from")), move: text(pick(value, "move", "movement", "motion", "运镜")), seconds: number(pick(value, "seconds", "duration", "length")), start: number(value.start), line: text(pick(value, "line", "text", "note", "dialogue")) };
       }), { geometry: options.stageGeometry?.(), createId: () => crypto.randomUUID(), startAt: clear || !rows.length ? 0 : rows.at(-1)!.end, view: { position: { ...view.position }, target: { ...view.target }, focalLength: getCameraFocalLength(view.fov ?? 50, 16 / 9) } });
-      commitCameras(tidyShotOverlaps(plan.cameras));
+      let nextCameras = plan.cameras;
+      if (patches.some(Boolean)) {
+        const createdShots = nextCameras
+          .flatMap(camera => (camera.shots ?? []).filter(shot => !beforeShotIds.has(shot.id)))
+          .sort((a, b) => a.start - b.start);
+        const patchMap = new Map<string, ShotCinematicPatch>();
+        createdShots.forEach((shot, index) => {
+          const patch = patches[index];
+          if (patch) patchMap.set(shot.id, patch);
+        });
+        nextCameras = applyCinematicPatchToCameras(nextCameras, patchMap);
+      }
+      commitCameras(tidyShotOverlaps(nextCameras));
       done.push(...plan.done); notes.push(...plan.notes);
     }
     if (edit?.length) {
-      const plan = editProgramShots(draft, programRows(), edit.map(item => ({ shot: item.shot, ...(item.size ? { size: item.size } : {}), ...(item.angle ? { angle: item.angle } : {}), ...(item.move ? { move: item.move } : {}), ...(item.seconds ? { seconds: item.seconds } : {}), ...(item.remove ? { remove: true } : {}), ...(item.line ? { line: item.line } : {}) })), () => crypto.randomUUID());
-      commitCameras(tidyShotOverlaps(plan.cameras));
+      const currentRows = programRows();
+      const plan = editProgramShots(draft, currentRows, edit.map(item => ({ shot: item.shot, ...(item.size ? { size: item.size } : {}), ...(item.angle ? { angle: item.angle } : {}), ...(item.move ? { move: item.move } : {}), ...(item.seconds ? { seconds: item.seconds } : {}), ...(item.remove ? { remove: true } : {}), ...(item.line ? { line: item.line } : {}) })), () => crypto.randomUUID(), options.stageGeometry?.());
+      const patchMap = new Map<string, ShotCinematicPatch>();
+      for (const item of edit) {
+        if (item.remove) continue;
+        const patch = extractShotCinematicPatch(item as Record<string, unknown>);
+        const row = currentRows.find(entry => entry.number === item.shot);
+        if (patch && row?.shotId) patchMap.set(row.shotId, patch);
+      }
+      const patchedCameras = applyCinematicPatchToCameras(plan.cameras, patchMap);
+      commitCameras(tidyShotOverlaps(patchedCameras));
       done.push(...plan.done); notes.push(...plan.notes);
     }
     if (!done.length && !notes.length) return { ok: false, hint: "没有要做的：给auto（一键分镜）、shots（逐个镜头）、edit（按镜号改）、format或clear之一。" };
     const rows = programRows();
     return { ok: done.length > 0, done, ...(notes.length ? { notes } : {}), shots: describeStage(draft, rows).shots, filmSeconds: Math.round((rows.at(-1)?.end ?? 0) * 100) / 100, next: "镜头表里⚠台词说不完的镜头可以用edit改seconds；完成后用一两句话告诉用户结果。" };
+  });
+
+  const worldAutoDirect = tool("worldAutoDirect", "AI 导演自动剪辑：在当前场景已架设的多台启用机位间，融合表演轨道与可选 AI 结构化节拍表（beats），按 30° 防跳切、180° 轴线守恒、Cut on Action 动作切点、情绪张力停留时长曲线与长台词听者反应镜自动生成零黑场成片剪辑轨，并返回逐镜决策摘要与剪辑语法审计。建议先架设 4~8 台分工机位（主机位 Master、正反打 OTS、跟拍游机、特写/细节、高位摇臂），再调用本工具自动切镜。", holodeckSchemas.worldAutoDirect, args => {
+    read = true;
+    const enabledCameras = (draft.cameras ?? []).filter(camera => camera.enabled !== false);
+    if (!enabledCameras.length) {
+      throw new Error("当前场景还没有启用的机位，请先用 worldCameras 或 stageShots 架设多台分工机位后再调用 worldAutoDirect");
+    }
+    const labels = stageLabels(draft);
+    const resolveActorId = (ref: string | undefined): string | undefined => {
+      if (!ref?.trim()) return undefined;
+      if (draft.objects.some(object => object.id === ref)) return ref;
+      return resolveStageRef(draft, ref, { kind: "actor", labels })?.id ?? resolveStageRef(draft, ref, { labels })?.id;
+    };
+    const beats: DirectorBeat[] | undefined = args.beats?.map(beat => {
+      const focusActorId = resolveActorId(beat.focusActorId ?? beat.focusActor);
+      const reactActorId = resolveActorId(beat.reactActorId ?? beat.reactActor);
+      return {
+        start: beat.start,
+        end: beat.end,
+        tension: beat.tension,
+        ...(focusActorId ? { focusActorId } : {}),
+        ...(reactActorId ? { reactActorId } : {}),
+        ...(beat.purpose ? { purpose: beat.purpose } : {}),
+        ...(beat.preferredSize ? { preferredSize: beat.preferredSize } : {}),
+        ...(beat.actionPeakAt !== undefined ? { actionPeakAt: beat.actionPeakAt } : {}),
+        ...(beat.line ? { line: beat.line } : {}),
+      };
+    });
+    const geometry = options.stageGeometry?.();
+    const directed = autoDirectLiveProgram(draft, {
+      ...(beats?.length ? { beats } : {}),
+      ...(args.pace !== undefined ? { pace: args.pace } : {}),
+      ...(args.minHoldSeconds !== undefined ? { minHoldSeconds: args.minHoldSeconds } : {}),
+      ...(args.maxHoldSeconds !== undefined ? { maxHoldSeconds: args.maxHoldSeconds } : {}),
+      ...(args.enableReactionShots !== undefined ? { enableReactionShots: args.enableReactionShots } : {}),
+      ...(args.enableActionCuts !== undefined ? { enableActionCuts: args.enableActionCuts } : {}),
+      ...(args.duration !== undefined ? { duration: args.duration } : {}),
+      ...(geometry ? { sight: geometry.sight } : {}),
+      createId: () => crypto.randomUUID(),
+    });
+    commitCameras(directed.updatedCameras);
+    stageShotsUsed = true;
+    const audit = auditProgramShots(draft, { duration: directed.summary.duration, geometry });
+    const rows = programRows();
+    return {
+      ok: true,
+      revision: revision(),
+      summary: directed.summary,
+      decisions: directed.decisions,
+      audit: {
+        passed: audit.passed,
+        shotCount: audit.shotCount,
+        duration: audit.duration,
+        errorCount: audit.errorCount,
+        warningCount: audit.warningCount,
+        summary: audit.summary,
+        issues: audit.issues.slice(0, 24),
+      },
+      shots: describeStage(draft, rows).shots,
+      next: audit.errorCount > 0 || audit.warningCount > 0
+        ? "剪辑审计发现可优化镜位（见 audit.issues），建议调 worldSubmit 查看分镜 Contact Sheet 联板后微调机位或镜头，再复核。"
+        : "剪辑语法审计通过；建议调用 worldSubmit 查看分镜 Contact Sheet 联板复核构图后交付。",
+    };
   });
 
   const worldLifeConfigure = tool("worldLifeConfigure", "仅合并演绎全局enabled/running/seed，保留所有个体动线。暂停仅传running=false，未要求重置则不改seed。演绎跟随世界时间与倍率；个体用worldPerform，场景编辑后用worldSubmit核对。", holodeckSchemas.worldLifeConfigure, patch => {
@@ -1228,13 +1453,95 @@ export function createHolodeckDraft(options: DraftOptions) {
     return { baseRevision, revision: revision(), staged: true, applied: false, changed: JSON.stringify(draft) !== original, summary: args.summary, next: "worldObserve, then worldCheck" };
   }, normalizeWorldProposeArgs);
 
-  const worldObserve = tool("worldObserve", "加载当前已暂存提案并取得真实3D视口截图和观察信息。等待全部模型载入；失败、取消或草稿变化不能记为已观察。不把生成成功冒充画面已经采用。", holodeckSchemas.worldObserve, async (_args, signal) => {
+  function countMultiShotProgram(scene: SceneDocument) {
+    const enabledCameras = (scene.cameras ?? []).filter(camera => camera.enabled !== false);
+    const totalShots = enabledCameras.reduce((sum, camera) => sum + (camera.shots?.length ?? 0), 0);
+    if (totalShots < 2) return 0;
+    const duration = Math.min(maxFilmSeconds, getCamerasDuration(enabledCameras));
+    if (duration <= 0) return 0;
+    const segments = getProgramSegments(enabledCameras, duration);
+    const numbers = numberProgramSegments(enabledCameras, segments);
+    return new Set(numbers).size;
+  }
+  function compactShotAudit(report: ProgramShotAuditReport) {
+    return {
+      passed: report.passed,
+      duration: report.duration,
+      shotCount: report.shotCount,
+      errorCount: report.errorCount,
+      warningCount: report.warningCount,
+      summary: report.summary,
+      issues: report.issues.slice(0, 24),
+    };
+  }
+  // ACT: 多段成片镜头（>=2段shots）时自动生成分镜 Contact Sheet 与剪辑语法诊断，严格控制联板分辨率和 base64 大小避免撑爆上下文；单机位普通场景不触发。
+  async function collectShotContactReview(scene: SceneDocument, includeSheet: boolean, signal?: AbortSignal): Promise<{
+    shotAudit: ReturnType<typeof compactShotAudit>;
+    contactSheet?: { width: number; height: number; shotCount: number; mimeType: string; description: string };
+    image?: { type: "image"; data: string; mimeType: string };
+  } | undefined> {
+    const programShotCount = countMultiShotProgram(scene);
+    if (programShotCount < 2) return undefined;
+    const maxContactSheetBase64Chars = 900 * 1024;
+    if (includeSheet && options.contactSheet) {
+      try {
+        const maxShots = Math.min(12, programShotCount);
+        const tileWidth = maxShots <= 4 ? 240 : maxShots <= 8 ? 196 : 164;
+        let sheet = await options.contactSheet(scene, {
+          maxShots,
+          tileWidth,
+          maxWidth: 1280,
+          mimeType: "image/jpeg",
+          quality: 0.78,
+          showRuleOfThirds: true,
+        }, signal);
+        signal?.throwIfAborted();
+        if (sheet.data.length > maxContactSheetBase64Chars) {
+          sheet = await options.contactSheet(scene, {
+            maxShots: Math.min(9, maxShots),
+            tileWidth: 148,
+            maxWidth: 1024,
+            mimeType: "image/jpeg",
+            quality: 0.64,
+            showRuleOfThirds: true,
+          }, signal);
+          signal?.throwIfAborted();
+        }
+        const audit = compactShotAudit(sheet.audit);
+        if (sheet.data && sheet.data.length <= 1200 * 1024) {
+          return {
+            shotAudit: audit,
+            contactSheet: {
+              width: sheet.width,
+              height: sheet.height,
+              shotCount: sheet.shots.length,
+              mimeType: sheet.mimeType,
+              description: `最后一张图为分镜入/中/出点 Contact Sheet 审片联板（覆盖 ${sheet.shots.length}/${sheet.audit.shotCount} 镜，含三分线与越轴/跳切/遮挡告警徽章），请逐镜审片并修正问题镜头。`,
+            },
+            image: { type: "image", data: sheet.data, mimeType: sheet.mimeType },
+          };
+        }
+        return { shotAudit: audit };
+      } catch (error) {
+        signal?.throwIfAborted();
+        // Contact Sheet 渲染失败时优雅退回纯文本剪辑审计，不阻断主视口观察与交付。
+      }
+    }
+    const audit = auditProgramShots(scene, { geometry: options.stageGeometry?.() });
+    return { shotAudit: compactShotAudit(audit) };
+  }
+
+  const worldObserve = tool("worldObserve", "加载当前已暂存提案并取得真实3D视口截图和观察信息。等待全部模型载入；当场景存在多段成片镜头（>=2段shots）且未关闭contactSheet时，自动附带分镜入/中/出点 Contact Sheet 审片联板图与剪辑语法诊断（30°跳切/180°越轴/视线遮挡/出画）。失败、取消或草稿变化不能记为已观察。不把生成成功冒充画面已经采用。", holodeckSchemas.worldObserve, async (args, signal) => {
     if (proposedRevision !== revision()) throw new Error("请先worldPropose当前完整草稿，再观察该提案");
     const current = revision();
-    const observation = await options.observe(clone(draft), signal);
+    const snapshot = clone(draft);
+    const observation = await options.observe(snapshot, signal);
     signal?.throwIfAborted();
     requireCurrent(current);
     if (!observation.content.some(block => block.type === "image" && /^image\/(png|jpeg|webp)$/.test(block.mimeType) && block.data.length > 0)) throw new Error("没有取得当前提案的真实视口图片，不能标记为已观察");
+    const shotReview = await collectShotContactReview(snapshot, args.contactSheet !== false, signal);
+    signal?.throwIfAborted();
+    requireCurrent(current);
     const detail = observation.details && typeof observation.details === "object" ? observation.details : undefined;
     const viewport = detail && "viewport" in detail && detail.viewport && typeof detail.viewport === "object" ? detail.viewport : undefined;
     const directStatus = lifeStatusSchema.safeParse(detail && "lifeStatus" in detail ? detail.lifeStatus : undefined);
@@ -1244,11 +1551,21 @@ export function createHolodeckDraft(options: DraftOptions) {
     observedPlacement = placement.success ? placement.data : undefined;
     const routes = routeReportSchema.safeParse(detail && "routes" in detail ? detail.routes : undefined);
     observedRoutes = routes.success ? routes.data : undefined;
-    const details = { baseRevision, revision: current, observed: true, accepted: false, lifeStatus: observedLifeStatus ?? null, viewport: observation.details ?? null };
+    const details = {
+      baseRevision,
+      revision: current,
+      observed: true,
+      accepted: false,
+      lifeStatus: observedLifeStatus ?? null,
+      viewport: observation.details ?? null,
+      ...(shotReview ? { shotAudit: shotReview.shotAudit, ...(shotReview.contactSheet ? { contactSheet: shotReview.contactSheet } : {}) } : {}),
+    };
     const text = JSON.stringify(details);
     observedRevision = current;
     checkedRevision = "";
-    return { content: [{ type: "text" as const, text }, ...observation.content], details };
+    const content: HolodeckContent[] = [{ type: "text" as const, text }, ...observation.content];
+    if (shotReview?.image) content.push(shotReview.image);
+    return { content, details };
   });
 
   const worldCheck = tool("worldCheck", "在真实观察后读取当前提案的结构、真实网格穿插（meshOverlap，附建议平移move.dx/dz）、被托在别的物体上方（raisedOnObject）和演绎活动advisory。穿插的物体落地时不会被顶上去而是原地互相插着，除非用户要求叠放，应按move用updateObject平移小的那个后重新propose→observe→check。不是视觉质量批准，不自动修改。", holodeckSchemas.worldCheck, () => {
@@ -1278,15 +1595,36 @@ export function createHolodeckDraft(options: DraftOptions) {
   });
 
   // ACT: 一步交付：提交、观察、核对合成一次调用，模型少等两次往返；三步各自的校验照旧，任一步失败就整体报错。
-  const worldSubmit = tool("worldSubmit", "改完后一步提交并核对（等于worldPropose(useCurrentDraft)→worldObserve→worldCheck）：返回真实视口截图和findings（穿插、被托高、走不到的路径点、演绎阻塞）。按findings改完再调用一次；没问题就直接用一两句话总结。简单的删除、改名、显隐、挪动、换款式可以不调用，结束时系统自动补齐。", holodeckSchemas.worldSubmit, async ({ summary }, signal) => {
+  const worldSubmit = tool("worldSubmit", "改完后一步提交并核对（等于worldPropose(useCurrentDraft)→worldObserve→worldCheck）：返回真实视口截图和findings（穿插、被托高、走不到的路径点、演绎阻塞）；当场景存在多段成片镜头（>=2段shots）时，自动附带分镜入/中/出点 Contact Sheet 审片联板图与剪辑语法诊断（30°跳切/180°越轴/视线遮挡/出画），供看片修镜。按findings与shotAudit改完再调用一次；没问题就直接用一两句话总结。简单的删除、改名、显隐、挪动、换款式可以不调用，结束时系统自动补齐。", holodeckSchemas.worldSubmit, async ({ summary }, signal) => {
     requireRead();
     if (proposedRevision !== revision()) await worldPropose.execute({ baseRevision, useCurrentDraft: true, summary: summary || "提交本轮草稿" }, signal);
     const current = revision();
-    const observed = observedRevision === current ? undefined : await worldObserve.execute({}, signal) as { content: { type: string }[]; details?: { viewport?: unknown } };
+    const observed = observedRevision === current
+      ? undefined
+      : await worldObserve.execute({ contactSheet: true }, signal) as {
+        content: HolodeckContent[];
+        details?: { viewport?: unknown; shotAudit?: unknown; contactSheet?: unknown };
+      };
     signal?.throwIfAborted();
     requireCurrent(current);
     const checked = await worldCheck.execute({}, signal);
-    const details = { submitted: true, ...(observed ? { viewport: observed.details?.viewport ?? null } : { observation: "本修订已观察过，沿用上次截图" }), ...(checked as object) };
+    const fallbackReview = !observed && countMultiShotProgram(draft) >= 2
+      ? await collectShotContactReview(clone(draft), false, signal)
+      : undefined;
+    const details = {
+      submitted: true,
+      ...(observed
+        ? {
+          viewport: observed.details?.viewport ?? null,
+          ...(observed.details?.shotAudit ? { shotAudit: observed.details.shotAudit } : {}),
+          ...(observed.details?.contactSheet ? { contactSheet: observed.details.contactSheet } : {}),
+        }
+        : {
+          observation: "本修订已观察过，沿用上次截图",
+          ...(fallbackReview ? { shotAudit: fallbackReview.shotAudit } : {}),
+        }),
+      ...(checked as object),
+    };
     return { content: [{ type: "text" as const, text: JSON.stringify(details) }, ...(observed?.content.filter(block => block.type === "image") ?? [])], details };
   });
 
@@ -1416,13 +1754,13 @@ export function createHolodeckDraft(options: DraftOptions) {
     return images.length ? { content: [{ type: "text" as const, text: JSON.stringify(summary) }, ...images], details: summary } : summary;
   });
 
-  const tools = lifeOnly ? [stageRead, stageAct, stageShots, worldRead, worldEditAnimation, worldAnimate, worldPerform, worldPerformanceRemove, worldCameras, ...(worldRehearse ? [worldRehearse] : []), ...helpers, batch] : [worldRead, ...(mode === "scene" ? [stageRead, stageAct, stageShots] : []), worldSubmit, worldPropose, worldObserve, worldCheck, ...(mode === "scene" ? [worldEditAnimation, worldAnimate, worldPerform, worldPerformanceRemove, worldCameras, worldLifeConfigure, ...(worldRehearse ? [worldRehearse] : [])] : []), worldImportAsset, ...helpers, batch];
+  const tools = lifeOnly ? [stageRead, stageAct, stageShots, worldAutoDirect, worldRead, worldEditAnimation, worldAnimate, worldPerform, worldPerformanceRemove, worldCameras, ...(worldRehearse ? [worldRehearse] : []), ...helpers, batch] : [worldRead, ...(mode === "scene" ? [stageRead, stageAct, stageShots, worldAutoDirect] : []), worldSubmit, worldPropose, worldObserve, worldCheck, ...(mode === "scene" ? [worldEditAnimation, worldAnimate, worldPerform, worldPerformanceRemove, worldCameras, worldLifeConfigure, ...(worldRehearse ? [worldRehearse] : [])] : []), worldImportAsset, ...helpers, batch];
   batchTargets = new Map(tools.filter(item => item.name !== "batch").map(item => [item.name, item]));
   // 自带Agent不给分开的提交/观察/核对三步（worldSubmit一次做完），也不给只为兼容旧存档的worldPerform（参数表一万多字，弱模型容易误用）；外部宿主的公开工具仍用完整tools。
   const hiddenFromAgent = new Set(["worldPerform", "worldPropose", "worldObserve", "worldCheck"]);
   return {
     tools,
-    agentTools: options.toolset === "stage" && lifeOnly ? [stageRead, stageAct, stageShots, worldPerformanceRemove] : tools.filter(item => !hiddenFromAgent.has(item.name)),
+    agentTools: options.toolset === "stage" && lifeOnly ? [stageRead, stageAct, stageShots, worldAutoDirect, worldPerformanceRemove] : tools.filter(item => !hiddenFromAgent.has(item.name)),
     /** 舞台简报（和stageRead同一份）：快速通道直接附在用户消息里，省掉一次往返。 */
     stageBrief: () => describeStage(draft, programRows(), options.stageGeometry?.()),
     baseRevision,
@@ -1440,14 +1778,14 @@ export function createHolodeckDraft(options: DraftOptions) {
         return;
       }
       let current = revision();
-      // ACT: 模型结束回复后补齐漏掉的交付步骤，仍取得真实视口证据，不代替审美或视觉质量批准。
+      // ACT: 模型结束回复后补齐漏掉的交付步骤，仍取得真实视口证据，不代替审美或视觉质量批准；交付兜底跳过分镜 Contact Sheet 离屏抓帧以节省时间。
       if (proposedRevision !== current) {
         const staged = await worldPropose.execute({ baseRevision, useCurrentDraft: true, summary: "保留本轮完整草稿并完成交付校验" }, signal) as { revision: string };
         current = staged.revision;
       }
       signal?.throwIfAborted();
       requireCurrent(current);
-      if (observedRevision !== current) await worldObserve.execute({}, signal);
+      if (observedRevision !== current) await worldObserve.execute({ contactSheet: false }, signal);
       signal?.throwIfAborted();
       requireCurrent(current);
       if (checkedRevision !== current) await worldCheck.execute({}, signal);
@@ -1464,49 +1802,62 @@ export function createHolodeckDraft(options: DraftOptions) {
   };
 }
 
+const directorMindsetInstruction = `## 片场导演思维（剧情/演绎与多机位成片标准流程）
+接到剧情、对话或动作演绎指令时，按真实片场四步闭环推进：
+1. **情绪节拍与张力曲线**：先构思整场戏的起承转合节拍（建立空间 → 铺垫推进 → 冲突/动作高潮 → 情绪回落），规划各段情绪张力（0–1）、核心焦点角色与听者反应时刻。
+2. **角色表演与预演验错**：有戏份/对话/近景/互动的主要角色用骨骼人物 \`riggedPerson\`（内置 39 个影视高频表演动作、平滑融合、防滑步、LookAt、呼吸、手臂 IK 与身份色带），大场面背景群演用轻量胶囊人 \`person\`；用 \`stageAct\`（或 \`worldAnimate\`）排好走位与动作，并通过 \`worldRehearse\`（\`stageAct\` 已自动预演）排障验错。
+3. **架设 4~8 台分工机位**：围绕表演区布置职责清晰的机位组——主机位全景（Master 交代空间与轴线）、守 180° 轴线正反打过肩（OTS）、斯坦尼康跟拍游机（Steadicam）、特写/反应细节机位、高位摇臂/推拉情绪机位；可按需配置电影运镜原语（\`pushIn\`/\`pullReveal\`/\`dollyZoom\`/\`whipPan\`/\`overShoulder\`/\`steadicamFollow\`/\`craneUp\`/\`craneDown\`）、三分法与运动提前量 \`composition\`、弹簧阻尼 \`damping\` 与三类手持 \`shakeStyle\`。
+4. **AI 自动导播剪辑与审片修镜**：调用 \`worldAutoDirect\`（可传入结构化 \`beats\` 节拍表、\`pace\`、\`enableReactionShots\`、\`enableActionCuts\`）在多台机位间按 30° 防跳切、180° 轴线、动作切点与听者反应镜生成零黑场成片轨；随后调用 \`worldSubmit\` 审阅分镜入/中/出点 Contact Sheet 联板图与剪辑诊断，发现越轴/跳切/遮挡/出画立即修镜复核。`;
+
 // ACT: 演绎与镜头的“技能卡”：给弱模型（DeepSeek Flash 这一档）的固定做法和例子放在提示词最前面；坐标、时长、动作id、片段字段都由导演工具算。
 // 快：舞台简报附在用户消息里（不用先调stageRead），表演和镜头在同一条回复里连着调用，一轮只要两次往返。
-const stageSkillInstruction = (briefAttached: boolean) => `## 演绎和镜头（不用ID、不用算坐标）
+const stageSkillInstruction = (briefAttached: boolean) => `${directorMindsetInstruction}
+
+## 演绎和镜头（不用ID、不用算坐标）
 1. ${briefAttached ? "用户消息末尾附了“当前舞台”（人名、物件名、已有镜头第N镜），直接用里面的name，不用再调用stageRead。" : "stageRead()：看舞台，记下人名、物件名（name字段）和已有镜头（第N镜）。"}
-2. 在同一条回复里按需依次调用 stageAct（安排表演）和 stageShots（摆镜头）；两个都要做就一起调用，不用等第一个的结果。
+2. 在同一条回复里按需依次调用 stageAct（安排表演）、stageShots（摆镜头）或 worldAutoDirect（多机位自动按剪辑语法切镜）；互不依赖就一起调用。
    stageAct：actions每条一个动作 {who:"谁", do:"动作词", to:"去哪/对谁（名字或[x,z]）", line:"台词"}；默认一条做完再做下一条，同时发生的那条写with:true；场景里没有的角色先放进cast新建（群演写role:"群演"）。
-   动作词：走到 跑到 冲到 蹲行到 飞身到 开到 离开 绕圈 绕圈跑｜交谈｜坐下 起身 站着 蹲下 跪下 倒地 抱臂 看向 停下｜挥手 招手 鞠躬 抱拳 点头 摇头 指向 出拳 举手 捂脸 耸肩 开枪｜拾取 伸手 推 起跳 翻滚 攀爬 吃喝 开箱 干活｜起火 冒烟 爆炸（who写物体名）。“停下”在同一次里接在这个人别的动作后面=停住；单独一条=清掉他原来的全部动作。绕着东西转用“绕圈”（to写绕着什么），不要用一串“跑到”凑。用户要胶囊人就给capsule:true；已在场的角色直接用名字，不另起名字新建。
-   stageShots：一键分镜 {auto:{who:["甲","乙"], script:"甲：台词\\n乙：台词"}}（两人正反打、三人以上群戏）；逐个镜头 shots:[{who:"甲", size:"近景", angle:"仰拍", side:"过肩:乙", move:"推", seconds:3}]；改第N镜 edit:[{shot:3,size:"特写"}]、[{shot:5,remove:true}]、[{shot:2,seconds:4}]；format:"竖屏"；clear:true先清空旧镜头。
+   动作词（覆盖 39 个影视高频预设）：走到 跑到 冲到 蹲行到 飞身到 开到 离开 拔腿逃跑 蹲伏潜行 绕圈 绕圈跑｜交谈｜坐下 起身 站着 蹲下 跪下 倒地 抱臂 看向 停下｜对峙 指责 震惊后退 挥手 招手 挥手招呼 鞠躬 鞠躬行礼 抱拳 点头 倾听点头 摇头 指向 拍桌 推门 递物 举杯 搀扶 回眸 警戒观察 出拳 拔械 挥砍 格挡 中招踉跄 拥抱 摊手无奈 沉思踱步 托腮思考 鼓掌 捂脸 捂脸崩溃 耸肩 举手 双臂展开 开枪｜拾取 伸手 推 起跳 翻滚 攀爬 吃喝 开箱 干活｜起火 冒烟 爆炸（who写物体名）。“停下”在同一次里接在这个人别的动作后面=停住；单独一条=清掉他原来的全部动作。绕着东西转用“绕圈”（to写绕着什么），不要用一串“跑到”凑。用户要胶囊人就给capsule:true；已在场的角色直接用名字，不另起名字新建。
+   stageShots：一键分镜 {auto:{who:["甲","乙"], script:"甲：台词\\n乙：台词"}}（两人正反打、三人以上群戏）；逐个镜头 shots:[{who:"甲", size:"近景", angle:"仰拍", side:"过肩:乙", move:"慢推/拉远揭示/希区柯克变焦/甩镜/过肩三分/斯坦尼康跟拍/摇臂升/摇臂降/呼吸手持", seconds:3}]（可选 composition/damping/shakeStyle/easing）；改第N镜 edit:[{shot:3,size:"特写"}]、[{shot:5,remove:true}]、[{shot:2,seconds:4}]；format:"竖屏"；clear:true先清空旧镜头。
+   worldAutoDirect：当已架设多台机位时，调用 worldAutoDirect({beats?, pace?, enableReactionShots?, enableActionCuts?, duration?}) 自动按电影剪辑语法切镜成片并返回剪辑审计。
 3. 看到工具结果后用一两句中文告诉用户做了什么，不贴JSON、ID、坐标。
-- 时长铁律：白模预演总时长硬上限为 60 秒（0–60 秒）；用户指定拍摄多少秒（例如 15 秒）就必须精确输出多少秒视频：stageAct 动作编排须控制在该秒数以内，stageShots 必须显式传入 auto.seconds 为该精确秒数（或逐镜 shots 的 seconds 之和严格等于该秒数）。
+- 时长铁律：白模预演总时长硬上限为 60 秒（0–60 秒）；用户指定拍摄多少秒（例如 15 秒）就必须精确输出多少秒视频：stageAct 动作编排须控制在该秒数以内，stageShots 必须显式传入 auto.seconds 为该精确秒数（或逐镜 shots 的 seconds 之和严格等于该秒数；调用 worldAutoDirect 时同样传入 duration）。
 - 工具返回skipped或notes时，按原因改参数再调用一次；没做成的不要说做成了。思考保持简短。
-- 运镜少而准：用户要“戏剧性、紧张”也主要靠景别和切镜节奏（大全景交代→近景、特写给关键动作），环绕、倾斜、手持、变焦一场合计最多用两次；人在跑动时用跟拍或固定机位，关键动作（抢到、开枪、倒地）用稳定的中景、近景，每镜至少1.5秒。用户嫌镜头晕、看不清时去掉这些花样。
+- 运镜少而准：用户要“戏剧性、紧张”也主要靠景别和切镜节奏（大全景交代→中景推进→近景/特写给关键动作与反应），环绕、倾斜、手持、希区柯克变焦、甩镜一场合计最多用两次；人在跑动时用斯坦尼康跟拍或固定机位，关键动作（对峙、拔械、出拳、倒地）用稳定的中景、近景，每镜至少1.5秒。用户嫌镜头晕、看不清时去掉这些花样。
 - 用户只是提问时直接回答，不必调用工具。一次只做用户要的，不重做没提到的人和镜头。
 例1 用户：“小二迎上去招呼进门的林冲，林冲坐下要酒，拍成片” → 同一条回复里调用两个工具：
-  stageAct({cast:[{name:"林冲",near:"门"}], actions:[{who:"林冲",do:"走到",to:"八仙桌"},{who:"小二",do:"走到",to:"林冲",with:true},{who:"小二",do:"交谈",to:"林冲",line:"客官里边请！"},{who:"林冲",do:"坐下",to:"八仙桌"},{who:"林冲",do:"交谈",to:"小二",line:"打一壶酒来。"},{who:"小二",do:"鞠躬"},{who:"小二",do:"离开"}]})
+  stageAct({cast:[{name:"林冲",near:"门"}], actions:[{who:"林冲",do:"走到",to:"八仙桌"},{who:"小二",do:"走到",to:"林冲",with:true},{who:"小二",do:"交谈",to:"林冲",line:"客官里边请！"},{who:"林冲",do:"坐下",to:"八仙桌"},{who:"林冲",do:"交谈",to:"小二",line:"打一壶酒来。"},{who:"小二",do:"鞠躬行礼"},{who:"小二",do:"离开"}]})
   stageShots({auto:{who:["林冲","小二"], script:"小二：客官里边请！\\n林冲：打一壶酒来。"}})
-例2 用户：“两个刺客追逐，最后一个倒下” → stageAct({cast:[{name:"刺客甲"},{name:"刺客乙"}], actions:[{who:"刺客甲",do:"跑到",to:"门"},{who:"刺客乙",do:"冲到",to:"刺客甲",with:true},{who:"刺客乙",do:"出拳",to:"刺客甲"},{who:"刺客甲",do:"倒地"}]})
-例3 用户：“第3镜改成仰拍特写，删掉第5镜，改竖屏” → stageShots({format:"竖屏", edit:[{shot:3,size:"特写",angle:"仰拍"},{shot:5,remove:true}]})
-例4 用户：“开头加个俯拍大全景，再给张三一个跟拍” → stageShots({shots:[{size:"大全景",angle:"俯拍",start:0,seconds:3},{who:"张三",size:"中景",move:"跟拍",seconds:4}]})`;
+例2 用户：“两个刺客对峙拔械追逐，最后一人倒地” → stageAct({cast:[{name:"刺客甲"},{name:"刺客乙"}], actions:[{who:"刺客甲",do:"对峙",to:"刺客乙"},{who:"刺客乙",do:"拔械",to:"刺客甲",with:true},{who:"刺客甲",do:"跑到",to:"门"},{who:"刺客乙",do:"冲到",to:"刺客甲",with:true},{who:"刺客乙",do:"挥砍",to:"刺客甲"},{who:"刺客甲",do:"倒地"}]})
+例3 用户：“第3镜改成仰拍特写慢推，删掉第5镜，改竖屏” → stageShots({format:"竖屏", edit:[{shot:3,size:"特写",angle:"仰拍",move:"慢推"},{shot:5,remove:true}]})
+例4 用户：“开头加个摇臂升大全景，再给张三一个斯坦尼康跟拍” → stageShots({shots:[{size:"大全景",angle:"俯拍",move:"摇臂升",start:0,seconds:3},{who:"张三",size:"中景",move:"斯坦尼康跟拍",seconds:4}]})`;
 
-export const referenceImageSceneProtocol = `## 参考图驱动 3D 白模重建与参考机位反推协议（本轮含用户参考图时严格执行）
-你正在执行“图生白模”任务：必须以用户参考图作为几何拓扑、尺度比例、主次体块布局、光影方向与初始摄像机构图的真实蓝本，按以下两阶段闭环工作（不要忽略参考图而直接套通用空模板）：
+export const referenceImageSceneProtocol = `## 参考图驱动 360° 全景白模推演与参考机位反推协议（本轮含用户参考图时严格执行）
+你正在执行“图生 360° 3D 白模片场”任务：必须以用户参考图作为几何拓扑、尺度比例、主次体块布局、光影方向与初始摄像机构图的真实蓝本，同时延展出可供多机位正反打与自由漫游的完整 360° 立体片场（严禁只做正面“纸片舞台”），按以下两阶段闭环工作：
 
-### 阶段 1：视觉解析与空间拓扑反推（先想清坐标再调工具）
-1. **画幅映射**：根据主参考图（图片 1）的宽高比，通过 worldCameras.format 选择最接近的成片画幅：横屏选 "16:9"，宽银幕选 "2.39:1" 或 "1.85:1"，竖屏选 "9:16"，接近方图或 4:3 选 "4:3"（注：系统支持 16:9 / 2.39:1 / 1.85:1 / 4:3 / 9:16）。
-2. **世界尺标与深度分层**：以真实人体身高 1.75m、标准门高 2.1m、桌高 0.75m、常规层高 3.0~3.6m 为尺标，反推空间净宽/净深/净高、地形起伏，以及前景（遮挡/引导道具）、中景（核心视觉焦点与人物区）、背景（主墙体、门窗洞口、远景建筑或山体）的三维坐标。
-3. **参考机位与焦段反推**：由画面灭点收敛强弱、视平线高度和边缘裁剪，估算主参考机位参数：
-   - 机位高度与俯仰：平视眼高约 1.5~1.65m，低机位仰拍 0.4~1.0m（target.y > position.y），高机位俯拍 ≥2.4m（target.y < position.y）；
-   - 等效 35mm 焦段 focalLength：超广角大纵深 16~20mm、广角室内/街景 24~28mm、自然标准 35~50mm、中长焦空间压缩 70~85mm；
-   - 若参考图有倾斜构图（荷兰角），设置对应 roll 角度。
-4. **多图协同建系**：若用户提供 2~4 张参考图，以图片 1（主图）建立统一世界坐标系并创建「参考机位 1」；若其余图片为同一空间的其他拍摄角度，用它们补全主图遮挡的侧面/背面结构，并分别架设「参考机位 2」「参考机位 3」（可衔接成片时间段或仅设 frame）；若其余图片为局部道具/特写，则用于细化对应主体造型与比例。
+### 阶段 1：参考机位反推 + 深度分层 + 画面外四向 360° 推演（先想清坐标再调工具）
+1. **画幅映射**：根据主参考图（图片 1）的宽高比，通过 worldCameras.format 选择最接近的成片画幅：横屏选 "16:9"，宽银幕选 "2.39:1" 或 "1.85:1"，竖屏选 "9:16"，接近方图或 4:3 选 "4:3"（支持 16:9 / 2.39:1 / 1.85:1 / 4:3 / 9:16）。
+2. **参考机位、视高、焦段与主光反推**：
+   - 由画面灭点收敛强弱、视平线高度和边缘裁剪，先反推主参考机位参数：平视眼高约 1.5~1.65m，低机位仰拍 0.4~1.0m（target.y > position.y），高机位俯拍 ≥2.4m（target.y < position.y）；等效 35mm 焦段 focalLength：超广角大纵深 16~20mm、广角室内/街景 24~28mm、自然标准 35~50mm、中长焦空间压缩 70~85mm；有倾斜构图时设置对应 roll。
+   - 同时反推主光方向（sunAzimuth / sunElevation）、光比与冷暖色温、天气雾气氛围，确保白模立体光影与原图一致。
+3. **世界尺标与前/中/背景三层拓扑**：以真实人体身高 1.75m、标准门高 2.1m、桌高 0.75m、常规层高 3.0~3.6m 为尺标，明确划分前景（近镜引导/半遮挡道具）、中景（核心视觉焦点与主要人物表演区）、背景（主建筑/门窗洞口/远景地标）的三维坐标。
+4. **画面外四向 360° 全景延展推演（禁止纸片舞台）**：基于画面建筑风格、动线逻辑与透视规律，显式推演并补全画面边界外的四个方向：
+   - **左翼与右翼延展**：将画面左右裁切的墙面、门窗、街道铺面、柱列或林木自然延伸至主空间外围，防止镜头摇移、横移或稍宽广角穿帮露空；
+   - **主体背后纵深**：为核心建筑、柜台、牌坊、门洞之后补齐合理进深、后墙/连廊或远景层次，杜绝单面贴片与“门后无物”；
+   - **机位身后 180° 反打背景**：必须显式规划机位身后的合理反打环境（例如室内门厅/入口对侧墙与陈设、街道对侧商铺/栏杆、广场另一侧看台或远景收口），使后续反打、过肩正反打（OTS）、拉远揭示或环绕镜头旋转 180° 均有完整可拍背景，严禁机位身后是一片空白虚空；室内若需兼顾拍摄退位，应拉大室内净深并在四壁合理留门洞/退位区，而非直接删光后墙露空地平线。
+5. **多图协同建系**：若用户提供 2~4 张参考图，以图片 1（主图）建立统一世界坐标系并创建「参考机位 1」；若其余图片为同一空间的其他拍摄角度，用它们精确校准四向延展与侧面/背面结构，并分别架设「参考机位 2」「参考机位 3」；若其余图片为局部道具/特写，则用于细化对应主体造型与比例。
 
-### 阶段 2：高辨识度白模搭建 + 参考机位架设 + 双视角构图自检
-1. **先立空间壳体与大地形**：
-   - 室内、半室内、厅堂、走廊、店面等有明确建筑结构的参考图，优先调用 buildRoomShell 搭出精确净宽/净深/净高、地板/天花与真实穿透门洞/窗洞/地台/台阶/立柱（面向参考机位的一侧墙保持关闭或留足够机位空间，绝不套用家具焊死的“三壁整块内景”冒充参考图布局）。
-   - 室外街道、广场、自然景优先用 editTerrain + createBrushPath（墙/路，不占自定义模型额度）+ layoutStreet / scatterAssets 收住画面边界与远景地平线。
-2. **按实测尺寸摆主次体块**：
+### 阶段 2：高辨识度 360° 白模搭建 + Kiln 速查直写 + 双视角构图闭环
+1. **先立 360° 空间壳体与大地形**：
+   - 室内、厅堂、走廊、店面等有明确建筑结构的参考图，优先调用 buildRoomShell 搭出精确净宽/净深/净高、地板/天花、四面合围或带真实门窗洞口的墙体、地台/台阶/立柱（确保机位身后 180° 同样有墙体、门厅或合理收口，绝不套用家具焊死的“三壁整块内景”冒充参考图布局）。
+   - 室外街道、广场、自然景优先用 editTerrain + createBrushPath（墙/路，不占自定义模型额度）+ layoutStreet / scatterAssets 完成 360° 四周收口与远景地平线。
+2. **按实测尺寸摆主次体块与 Kiln 高精建模提速**：
    - 调 listAssets（多关键词 AND 优先排序）检索最接近的资产，务必查看返回项的真实包围盒 size:{width,depth,height}（米），再按参考图中的体块比例通过 addAsset（配合 scale / rotation / faceToward）精准摆放。
-   - 若参考图中的核心视觉主体（Hero Object）或特殊建筑结构在库存中无匹配造型，用 createModel 搭建高辨识度复合结构（每轮最多 28 个定制模型，墙路与空间壳体不占此额度），严禁用单个方块凑合。
-   - 若参考图含人物，按位置、朝向与坐/立姿态放入 riggedPerson（主角）或 person（群演）。
-3. **匹配主光与氛围**：依据参考图明暗方向、冷暖色温、时段与雾雨雪氛围，用 setTime 与 setWeather（含 lighting.sunAzimuth/sunElevation/sunColor/ambientColor）还原影调层次。
+   - 若参考图中的核心视觉主体（Hero Object）或特殊建筑结构需要高精度自定义模型：简单组合用 createModel（每轮最多 28 个，墙路与空间壳体不占额度），复杂造型调用服务器 Kiln 时**直接利用 kilnPrepare 返回的内联 cheatsheet 速查表与 advertised schema 一次性编写高精 Kiln 源码提交 kiln_render**，仅在需查询生僻 helper 或组合件时才按需调用 kiln_discover，减少多余往返；严禁用单个方块凑合。
+   - 若参考图含人物，有戏份/对话/近景主体用 riggedPerson（骨骼人），大场面远景群演用 person（胶囊人）。
+3. **匹配主光与氛围**：依据阶段 1 反推的主光方向、冷暖色温、时段与雾雨雪氛围，用 setTime 与 setWeather（含 lighting.sunAzimuth/sunElevation/sunColor/ambientColor）还原影调层次。
 4. **自动架设参考机位并同步视角**：调用 worldCameras({ format, syncEditorView: true, upsert: [{ id: "refCam1", name: "参考机位 1", frame: { position, target, focalLength, roll }, shots: [{ id: "refShot1", start: 0, end: 5, frame: { position, target, focalLength, roll } }] }, ...] })，确保保存后编辑器第一眼即与参考图构图一致。
-5. **双视角视觉闭环纠偏**：调用 worldSubmit 后系统会同时返回 2 张观察图——第 1 张是「参考机位」的真实成片画幅取景图，第 2 张是「全局斜高角鸟瞰图」。必须将第 1 张图与用户原参考图逐区域对比（透视灭点、视平线高度、主体在画面中的位置与占比、前后遮挡、左右关系），同时用第 2 张鸟瞰图核查整体拓扑与 findings 穿插；若构图或比例有明显偏差，立即微调参考机位（position/target/focalLength）或主体位置/缩放后再 worldSubmit 复核（1~2 轮收敛即可），禁止盲目交付。`;
+5. **双视角 + 审片视觉闭环纠偏**：调用 worldSubmit 后系统会同时返回「参考机位」成片取景图与「全局斜高角鸟瞰图」（多镜头成片还会额外附带分镜 Contact Sheet 联板与剪辑诊断）。必须将第 1 张图与用户原参考图逐区域对比（透视灭点、视平线高度、主体占比、前后遮挡、左右关系），同时用第 2 张鸟瞰图核查四向 360° 延展是否完整、有无正面纸片感或 findings 穿插；若有明显偏差，微调参考机位或主体/四向结构后再 worldSubmit 复核（1~2 轮收敛即可），禁止盲目交付。`;
 
 export const referenceImageLifeProtocol = `## 参考图提示（当前为演绎模式）
 本轮包含用户参考图片：可参考图片中的人物站位、姿态、朝向与机位构图安排 stageAct 与 stageShots / worldCameras；若参考图包含尚未搭建的新场景环境要求，简短说明当前处于演绎模式（仅改动作与镜头），不伪造已搭建场景。`;
@@ -1524,7 +1875,7 @@ ${stageSkillInstruction(!!options.briefAttached)}
 ## 高级工具（只在stageAct、stageShots做不到时才用）
 精确的骨骼关键帧、坐进车里随车走、爆炸飞散部件、改时间轴上某个已选片段的速度和入出点、自定义机位轨迹和关键点时，才用下面的worldRead/worldAnimate/worldEditAnimation/worldCameras/addAsset等工具，规则如下。
 场景里缺人时也可用addAsset新增演员：群演默认胶囊人assetId=person，主角或要做肢体动作的用骨骼人物assetId=riggedPerson；再用worldAnimate建轨道。只能新增人物或动物。
-worldCameras：format设画幅；coverage一键分镜（subjectIds给说话的人，script给台词，pace给节奏）；moves给已有镜头段套推拉摇移升降环绕、景别、角度；“第N镜”按film.program的number定位；upsert是完整机位对象（frame取景、path机位轨迹锚点、keys焦段/转向/翻滚关键点、track跟踪物体本地坐标点、front决定重叠时播哪台）。换款式用replaceAsset，不要删了重摆。
+worldCameras：format设画幅；coverage一键分镜（subjectIds给说话的人，script给台词，pace给节奏）；moves支持给已有镜头段套基础运镜与新电影原语（pushIn慢推/pullReveal拉远揭示/dollyZoom希区柯克变焦/whipPan甩镜/overShoulder过肩三分/steadicamFollow斯坦尼康跟拍/craneUp|craneDown摇臂升降/arcOrbitLeft|arcOrbitRight大弧线）、景别、角度、三分法与提前量composition、临界阻尼damping、三类手持shakeStyle(breath/walk/impact)与6种电影缓动easing；“第N镜”按film.program的number定位；upsert是完整机位对象（架设4~8台分工机位后可直接调用worldAutoDirect自动按电影剪辑语法切镜成片）。换款式用replaceAsset，不要删了重摆。
 ${defaultHumanInstruction}
 ${outputBudgetInstruction}
 ${localEditInstruction}
@@ -1555,8 +1906,8 @@ ${mode === "scene" ? streetLayoutInstruction + setDressingInstruction + setRecip
 ${mode === "scene" ? "仅本轮明确需要新增物件时才用listAssets按物品名称或用途检索本地库存（多关键词AND优先排序，并返回真实尺寸size:{width,depth,height}米，便于按比例摆放与缩放）；已有物体的局部修订直接读改parts，不额外检索造物。有合适的主体或款式就直接addAsset摆放，不为普通放置调用kilnPrepare，不因换名、颜色或常规尺寸变化重新生成。库存缺少合适造型，或用户明确要求新设计时，可用createModel（每轮最多28个自定义模型，墙路画笔与buildRoomShell不占此额度）或使用Kiln。listAssets及worldRead的assets分区只列主素材；归并前名称会命中主项，需要该具体款式时沿用query调用listAssetVariants。需要老旧、破损、废弃状态或其他款式时，先查主assetId，再读取真实子assetId交给addAsset。衍生不计入主素材数量，不猜测子项ID；分页继续时保留同一父项及筛选。" : ""}
 先从overview或selection读取anchor。它是本轮起始的选中上下文快照，不是编辑指令，也不是已经生成或采用的模型。object锚点的objectId定位用户选中的真实物体，用于按要求精确修改该模型，保留其他内容；point锚点是空地点的世界坐标，用作搭建场景的布局参考，不代表那里已有资产。只实现用户要求，不能因存在anchor就修改所有物体或平移整个方案。工具显式position优先；替换模型默认保留原摆放，只有新增模型省略position才以point锚点为默认位置。
 ${mode === "model" ? "本轮只修改指定模型的指定部件，先readModelParts再updateModelParts，只发送被要求改变的属性；保留其他结构、物体和摆放。只有用户明确要求整体新建或重建时才生成完整模型。" : "局部修订只操作本轮明确目标，不重新规划整屋或整个场景。只有用户明确要求新建整体场景时才组织空间关系并布置检索到的真实素材，不把场景焊成一个不可编辑大模型。"}
-确需新建造型或修改已有Kiln源码时才使用服务器 Kiln：kilnPrepare 准备引擎，并返回 kiln_discover/ kiln_render 的精确输入结构。需要的helper能力尚不明确时，通过kilnTool的kiln_discover按需查询；按官方schema直接kiln_render({code,...})构建并取得programRef、真实图片和已审阅构建缓存，再kilnExport({programRef:同一个精确引用,name,programId:已有程序ID})、worldImportAsset({name,path,bytes,kiln,replaceId等})接入场景。旧服务准备结果未附工具结构时先调用kilnTool({name:'schemas',args:{}})，不猜参数。出现源码或造型问题时按诊断使用kiln_validate/kiln_source/kiln_edit/kiln_inspect修订。programRef原样保留，不自行截断hash；修改源码后必须重新render该新引用，不能导出尚未渲染审阅的版本。已有 Kiln 模型从 worldRead 的 asset.kiln 读取精确 programId/revisionId/sourcePath/glbSha256/deliveryPath，读取真实源后产生不可变子修订；单独GLB没有可恢复的Kiln源码，不要声称反编译成功。
-减少重复回合：确需Kiln建模时，worldRead和准备引擎互不依赖，可在同一轮请求；发现API时只查当前造型需要的helper，已取得的精确schema直接复用。kiln_render允许按真实schema直接提交code生成模型并出图，无需每次先validate、再render、再inspect重复查看相同证据；已有render诊断和视图足够时直接导出该精确programRef。仅在有真实错误或造型问题时修改并重绘，不为自审重复无变化的构建。修改完资产和摆放后调用一次worldSubmit（提交、观察、核对一步完成）；后续确有修改才再调用。保留全部源码、哈希、审阅和交付校验要求，达到用户本次目标后立即交付。
+确需新建造型或修改已有Kiln源码时才使用服务器 Kiln：kilnPrepare 准备引擎，会直接内联返回 Kiln 1.6.0 建模速查表（cheatsheet，含全部实测 helper 签名、安全策略与范例）及 kiln_discover / kiln_render 的精确输入结构。请直接依据 cheatsheet 与 advertised schema 一次性编写高精 Kiln 源码调用 kiln_render({code,...}) 构建并取得 programRef、真实图片与已审阅构建缓存，仅在需要查询生僻 helper 或组合件时才按需调用 kiln_discover；再通过 kilnExport({programRef:同一个精确引用,name,programId:已有程序ID})、worldImportAsset({name,path,bytes,kiln,replaceId等}) 接入场景。旧服务准备结果未附工具结构时先调用 kilnTool({name:'schemas',args:{}}) ，不猜参数。出现源码或造型问题时按诊断使用 kiln_validate/kiln_source/kiln_edit/kiln_inspect 修订。programRef 原样保留，不自行截断 hash；修改源码后必须重新 render 该新引用，不能导出尚未渲染审阅的版本。已有 Kiln 模型从 worldRead 的 asset.kiln 读取精确 programId/revisionId/sourcePath/glbSha256/deliveryPath，读取真实源后产生不可变子修订；单独 GLB 没有可恢复的 Kiln 源码，不要声称反编译成功。
+减少重复回合：确需 Kiln 建模时，worldRead 和 kilnPrepare 互不依赖，可在同一轮并行请求；优先直接复用 kilnPrepare 返回的 cheatsheet 一次性写完整高精源码调 kiln_render，无需先跑 kiln_discover 或 validate 再重复构建；已有 render 诊断和视图足够时直接导出该精确 programRef。仅在有真实错误或造型问题时修改并重绘，不为自审重复无变化的构建。修改完资产和摆放后调用一次 worldSubmit（提交、观察、核对一步完成）；后续确有修改才再调用。保留全部源码、哈希、审阅和交付校验要求，达到用户本次目标后立即交付。
 Kiln几何与材质源码在服务器受控执行，禁止把任意JavaScript交给浏览器执行或修改安装包。保持命名部件、可编辑源码与GLB来自同一最终修订。持久化源码revisionId哈希与glbSha256双哈希，并保留服务器生成的不可变deliveryPath JSON清单；该交付清单把具体sourcePath/sourceRevision与GLB的path、bytes、hash绑定，禁止将两份各自有效但没有同次交付关联的源码与GLB拼接。随机程序重新编译可能产生不同GLB字节，源码相同不等于交付资产相同，导出必须使用同programRef已审阅缓存的真实字节。CPU渲染只证明形状，读取viewFidelity后再陈述材质；必须真正检查工具返回图片，不能凭参数或工具成功就宣称造型正确。基础createModel仅用于用户要求的简单几何辅助，不得用有限JSON方块拼装冒充已使用Kiln建模。
 场景坐标单位米、+Y朝上；本宿主的物体rotation为XYZ欧拉角度数，不能照搬上游Holodeck的弧度记录。Kiln源码中THREE.rotation仍按其官方API规定处理，注意转换。保留未改物体/资产的稳定ID、材质与摆放；新GLB只从服务器实际返回的assets/路径登记，完整保留kiln精确源码修订、GLB哈希与交付清单。
 height是模型几何底面的世界Y，允许-10000到10000米，绝不是相对地面的偏移。position.y是模型原点，旋转、缩放后不等于底面高度；竖直编辑直接设置height，不要猜测或只改position.y。新物体默认gravityEnabled=true，按垂直重力向真实支撑面下落，不持续吸附地形。用户需要悬空或主动埋地时设置gravityEnabled=false，保留所设高度；替换模型默认保留原高度和重力，不能让原悬空物体意外下落。旧heightReference/heightOffset仅供旧档兼容，不用它们配置新的摆放。
@@ -1567,6 +1918,6 @@ ${mode === "scene" ? "演绎先worldRead({section:'life'})轻量读取，续改�
 ${mode === "scene" ? "时间使用独立setTime编辑，不再依赖天气模块：date为1900到2200年的真实YYYY-MM-DD日期，hour为0到24（24和0均为午夜），latitude为-89到89度，longitude为-180到180度（东经为正），utcOffset为-12到14的当地民用钟相对UTC小时偏移，northOffset为0到360度的北向偏角，speed为1到3600倍，paused控制暂停。日期、时刻与纬度共同影响日月位置；moonPhase为0新月、0.25上弦、0.5满月、0.75下弦，null恢复按日期自动计算，moonIntensity和starIntensity为0到2。未指定字段保持已有值；天气修改不重置日期与时钟，调时不清除手动光照覆盖。不把创作天体效果说成精密天文模拟。旧setWeather.hour/timeOfDay仍兼容迁入独立time，优先使用setTime。" : "生成模型模式保持time、weather及其他场景设置原样。"}完整提案未涉及时间或天气时须保留已有time和weather，不得将漏抄字段当作清除或重置。
 ${mode === "scene" ? "天气通过setWeather实际编辑私有草稿：layers支持clouds云、rain雨、snow雪、fog雾、hail冰雹、thunder雷暴、dust扬尘、sandstorm沙尘暴、haze霾、blizzard暴风雪、aurora极光、rainbow彩虹、meteors流星13层。每层0到1独立权重，允许叠加且按字段局部合并；省略项保持已有值，清除某层显式传0。condition仅兼容clear/cloudy/rain/snow/fog；只传condition时切换旧四层但保留新增九层。用户要无天气现象的晴朗世界时，明确将13层全部置0，不能仅传clear后残留沙尘暴。auroraColor为#rrggbb，auroraDirection为0到360；极光与流星主要夜间可见。intensity与wind为0到1，总强度乘各层权重，暴雨的rain和intensity都应接近1。windDirection为吹向角度0到360，默认45，东+X为0、南+Z为90、西-X为180、北-Z为270，统一影响云、降水、扬尘、水面和树木。仅调整强度、风力、风向或光照保留所有混合层。按用户要求协调雨势、沙尘、风向、时刻和光照形成联动，而不只是改粒子数量。至少提供一个字段，修改后仍须完成完整提案和真实观察。" : ""}
 光照通过setWeather的lighting局部设置：sunIntensity 0到10、sunAzimuth 0到360度（光源来向：东0/南90/西180/北270）、sunElevation 0到90度、sunColor与ambientColor为#rrggbb、ambientIntensity 0到3、skyIntensity 0到5、exposure 0.1到3、weatherInfluence 0到1。未指定字段保留已有覆盖，未覆盖的字段随独立时间自动取值；天气联动默认1，混合天气共同影响最终主光/补光/天空光及曝光，0保留手动光照但不清除天气。完整提案保留未修改的weather.lighting和新增天气层、极光参数，不要把省略当作重置。
-修改只发生在私有草稿。改完调用worldSubmit：一次完成提交当前完整草稿、取得真实视口截图和核对（当场景存在启用机位时会同时返回第1张机位真实成片取景图与第2张全局斜高角鸟瞰图，findings是advisory，不是视觉批准或完整运动/物理测试），不能声称已经应用；根据双视角截图和findings处理穿插、遮挡、空间比例与构图对齐，再修改后旧截图失效，需要看最终效果就再调用一次。简单的删除、改名、显隐、挪动、换款式、调时间天气做完直接总结即可，系统结束时自动补齐提交、观察和核对。
+修改只发生在私有草稿。改完调用worldSubmit：一次完成提交当前完整草稿、取得真实视口截图和核对（当场景存在启用机位时会同时返回第1张机位真实成片取景图与第2张全局斜高角鸟瞰图；当场景存在 >= 2 段成片镜头 shots 时，还会自动附带分镜入/中/出点 Contact Sheet 审片联板图与剪辑语法诊断 shotAudit，检查 30°跳切/180°越轴/过短碎镜/安全区出画/视线遮挡，findings 是 advisory，不是视觉批准或完整运动/物理测试），不能声称已经应用；必须看片修镜，根据双视角截图、Contact Sheet 联板、findings 与 shotAudit 处理穿插、遮挡、越轴、跳切、空间比例与构图对齐，再修改后旧截图失效，需要看最终效果就再调用一次。简单的删除、改名、显隐、挪动、换款式、调时间天气做完直接总结即可，系统结束时自动补齐提交、观察和核对。
 停止、提案修订冲突、导入验证失败或未完成最终观察核对时，宿主不会覆盖用户当前场景。不要绕开这些协议，不调用无关连接器，不删除磁盘或线上资产。最后仅简述实际完成的变化、真实证据与仍未验证的能力。`;
 }

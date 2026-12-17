@@ -29,7 +29,11 @@
             <button type="button" role="radio" :aria-checked="navigationMode === 'fly'" :class="{ active: navigationMode === 'fly' }" title="漫游模式：按住右键第一人称环视 + WASD 移动、Shift 上升、空格下降、Ctrl/⌘+左键选中模型" @click="setNavigationMode('fly')">漫游</button>
           </div>
           <span class="modeDivider" aria-hidden="true" />
-          <button type="button" class="modeToggle" :class="{ active: clayMode }" :aria-pressed="clayMode" title="一键切换纯净白模（Clay）哑光石膏材质 / 分色材质" @click="toggleClayMode">纯净白模</button>
+          <div class="modeSegmented clayStyleSwitch" role="radiogroup" aria-label="材质与白模渲染风格">
+            <button type="button" role="radio" :aria-checked="clayStyle === 'off'" :class="{ active: clayStyle === 'off' }" title="实景材质：显示场景原始色彩与贴图" @click="setClayStyleMode('off')">实景</button>
+            <button type="button" role="radio" :aria-checked="clayStyle === 'pure'" :class="{ active: clayStyle === 'pure' }" title="纯净白模：统一哑光石膏棚拍质感，专注构图与空间体块" @click="setClayStyleMode('pure')">纯净白模</button>
+            <button type="button" role="radio" :aria-checked="clayStyle === 'director'" :class="{ active: clayStyle === 'director' }" title="导演灰阶：按主角/群演/建筑/道具/地面语义明度分层，并保留角色身份色带" @click="setClayStyleMode('director')">导演灰阶</button>
+          </div>
           <button type="button" class="modeToggle" :class="{ active: showCamerasInScene }" :aria-pressed="showCamerasInScene" title="在 3D 视口中显示/隐藏全部机位与视锥体" @click="showCamerasInScene = !showCamerasInScene"><icon-camera :size="14" />机位</button>
           <button type="button" class="modeToggle" :class="{ active: monitorWallOpen }" :aria-pressed="monitorWallOpen" :disabled="locked" title="展开/收起多机位同屏监看墙与实时导播切镜" @click="toggleMonitorWall"><icon-layout-grid :size="14" />监看墙</button>
         </div>
@@ -65,6 +69,16 @@
             <div class="qualitySwitch" role="radiogroup" :aria-label="translate('视频清晰度')">
               <button type="button" :class="{ active: videoEdge === 1280 }" :aria-checked="videoEdge === 1280" role="radio" title="720p（长边1280）：够看、导出快" @click="setVideoEdge(1280)">720p</button>
               <button type="button" :class="{ active: videoEdge === 1920 }" :aria-checked="videoEdge === 1920" role="radio" title="1080p（长边1920）：画质高、文件大、导出慢一些" @click="setVideoEdge(1920)">1080p</button>
+            </div>
+            <div class="exportOverlayOptions" role="group" :aria-label="translate('成片叠层选项')">
+              <label class="overlayOption" title="在画面顶部烧录镜号、机位名、焦段与 SMPTE 时间码">
+                <span>{{ translate("导演场记") }}<small>{{ translate("镜号/焦段/时间码") }}</small></span>
+                <el-switch v-model="exportDirectorSlate" size="small" />
+              </label>
+              <label class="overlayOption" title="自动提取各镜头备注与对白并烧录底部高清晰字幕条">
+                <span>{{ translate("台词字幕") }}<small>{{ translate("自动提取镜头对白") }}</small></span>
+                <el-switch v-model="exportDirectorSubtitles" size="small" />
+              </label>
             </div>
             <footer>
               <el-button v-if="exportTarget !== 'files'" size="small" text :title="effectiveExportMode === 'program' || activeCameras.length === 1 ? '直接下载视频文件' : '将全部机位视频打包为 ZIP 下载'" @click="startExport('files')">下载</el-button>
@@ -103,7 +117,7 @@
       <button type="button" :class="{ active: editorPanel === 'life', hinting: performanceHint && editorPanel !== 'life' }" :aria-expanded="editorPanel === 'life'" :disabled="locked" aria-label="场景演绎" :title="performanceHint ? '演绎：播放、一键分镜、导出镜头表' : '演绎'" @click="toggleLife"><icon-heartbeat :size="23" stroke="1.4" /><span>演绎</span></button>
     </nav>
     <transition v-bind="panelTransition">
-      <cameraMonitorWall v-if="monitorWallOpen && !filmPreview" :cameras="studioCameras" :selectedCameraId="selectedCameraId" :programCameraId="programCamera?.id ?? ''" :aspect="filmAspectValue" :running="timelineRunning" :disabled="cameraLocked" @bindCanvas="bindWallCanvas" @selectCamera="id => selectCameraFromViewport(id)" @cutToCamera="cutPlayheadToCamera" @addCamera="addCamera" @close="monitorWallOpen = false" />
+      <cameraMonitorWall v-if="monitorWallOpen && !filmPreview" :cameras="studioCameras" :selectedCameraId="selectedCameraId" :programCameraId="programCamera?.id ?? ''" :aspect="filmAspectValue" :running="timelineRunning" :disabled="cameraLocked" :autoLive="autoLiveEnabled" :liveReason="liveDirectorReason" @bindCanvas="bindWallCanvas" @selectCamera="id => selectCameraFromViewport(id)" @cutToCamera="cutPlayheadToCamera" @toggleAutoLive="toggleAutoLive" @generateAutoCut="generateAutoLiveCut" @addCamera="addCamera" @close="monitorWallOpen = false" />
     </transition>
     <transition v-bind="panelTransition">
       <cameraViewfinder v-if="viewfinderVisible && monitorCamera" class="cameraViewfinder" :aspect="filmAspectValue" :name="separateProgramMonitor ? monitorCamera.name : programLabel" :color="cameraColor(monitorCamera.id)" :focalLength="viewfinderFocalLength" :rangeLabel="separateProgramMonitor ? (monitorRangeLabel || filmClockLabel) : filmClockLabel" :format="filmFormat" :formats="filmFormatItems" @format="setFilmFormatChoice" :caption="separateProgramMonitor ? '' : programCaption" :recording="timelineRunning" :disabled="cameraLocked"
@@ -494,7 +508,8 @@ import { applySceneCoverage, extractSpeakers, findAxisCrossings, getRouteAxes, r
 import { stagePoseAt } from "./stageShots";
 import { IconPhoto, IconLayoutGrid, IconFileText } from "@tabler/icons-vue";
 import { createYielder, createZip, exportEta, yieldToBrowser, type CanvasExportBundle, type ExportProgress } from "./exportBundle";
-import { previsFps, renderCameraVideos, renderLiveProgramVideo } from "./exportRender";
+import { previsFps, renderCameraVideos, renderLiveProgramVideo, type DirectorOverlayOptions, type DirectorSubtitleCue } from "./exportRender";
+import { autoDirectLiveProgram, createLiveDirectorState, pickLiveCameraAtTime, recordManualLiveCut, type LiveDirectorState } from "./liveDirector";
 import { castInFrame, describeShotSize, lineOverrun, type ShotListRow } from "./shotList";
 import { builtinAssets } from "./assetLibrary";
 import { getAssetSearchText, isCatalogDerivative, matchesSearchToken } from "./assetCatalog";
@@ -531,7 +546,7 @@ import { performanceColor, type PerformanceLabel } from "./performanceOverlay";
 import worldTimePanel from "./worldTimePanel.vue";
 import { getSceneLife, type LifeStatus, type SceneLife } from "./lifeDocument";
 import { treeBrushAssets, type SceneBrushSettings, type SceneBrushStatus } from "./sceneBrushAssets";
-import { createSceneViewport, type AssetPlacement, type ObjectAnchor, type ObjectTransform } from "./sceneViewport";
+import { createSceneViewport, type AssetPlacement, type ClayRenderStyle, type ObjectAnchor, type ObjectTransform, type SceneViewport } from "./sceneViewport";
 import { createSceneDocument, createSceneObject, defaultAtmosphere, getObjectGravityEnabled, sharesSceneContent, type SceneAsset, type SceneAtmosphere, type SceneDocument, type SceneObject, type EditorTool, type SceneAnchor, type SceneTerrain, type SceneWeather, type SceneLighting, type SceneTime, type Vector3Value } from "./sceneDocument";
 import { getWeatherLighting } from "./worldWeather";
 import { getSceneTime } from "./worldTime";
@@ -603,10 +618,111 @@ function setNavigationMode(mode: "orbit" | "fly") {
   navigationMode.value = mode;
   viewport?.setNavigationMode(mode);
 }
-const clayMode = ref(false);
-function toggleClayMode() {
-  clayMode.value = !clayMode.value;
-  viewport?.setClayMode(clayMode.value);
+const clayStyle = ref<ClayRenderStyle>("off");
+function setClayStyleMode(style: ClayRenderStyle) {
+  clayStyle.value = style;
+  viewport?.setClayStyle(style);
+}
+const autoLiveEnabled = ref(false);
+const liveDirectorReason = ref("");
+let liveDirectorState: LiveDirectorState = createLiveDirectorState();
+let autoLiveFrame = 0;
+let autoLiveLastAt = 0;
+let autoLiveRecordedHistory = false;
+let autoLiveProbeCache: { objects: SceneDocument["objects"]; probe: ReturnType<SceneViewport["createStageProbe"]> } | undefined;
+function getLiveSightProbe(scene: SceneDocument) {
+  if (!viewport) return undefined;
+  if (!autoLiveProbeCache || autoLiveProbeCache.objects !== scene.objects) {
+    autoLiveProbeCache = { objects: scene.objects, probe: viewport.createStageProbe() };
+  }
+  return autoLiveProbeCache.probe;
+}
+function stopAutoLiveLoop() {
+  if (!autoLiveFrame) return;
+  cancelAnimationFrame(autoLiveFrame);
+  autoLiveFrame = 0;
+}
+function evaluateAutoLiveCut() {
+  if (disposed || !autoLiveEnabled.value || !timelineRunning.value || cameraLocked.value || timelineSeeking.value || aiPreviewDocument.value) return;
+  if (!activeCameras.value.length) return;
+  const scene = latestScene();
+  const time = roundTime(currentFilmTime());
+  const probe = getLiveSightProbe(scene);
+  const picked = pickLiveCameraAtTime(scene, time, liveDirectorState, {
+    ...(probe ? { sight: probe.sight } : {}),
+  });
+  liveDirectorState = picked.nextState;
+  if (picked.reason) liveDirectorReason.value = picked.reason;
+  const currentProgramId = getProgramCamera(scene.cameras ?? [], time)?.id;
+  if ((picked.switched || !currentProgramId) && picked.cameraId && picked.cameraId !== currentProgramId) {
+    try {
+      const cameras = cutProgramToCamera(scene.cameras ?? [], picked.cameraId, time, filmDuration.value, () => crypto.randomUUID()).map(camera => cameraTrackSchema.parse(camera));
+      commit({ ...scene, cameras }, !autoLiveRecordedHistory);
+      autoLiveRecordedHistory = true;
+    } catch { /* 自动导播切镜异常时不中断播放 */ }
+  }
+}
+function startAutoLiveLoop() {
+  if (autoLiveFrame || disposed) return;
+  autoLiveLastAt = 0;
+  const step = (now: number) => {
+    autoLiveFrame = 0;
+    if (disposed || !autoLiveEnabled.value || !timelineRunning.value || cameraLocked.value) return;
+    if (now - autoLiveLastAt >= 120) {
+      autoLiveLastAt = now;
+      evaluateAutoLiveCut();
+    }
+    autoLiveFrame = requestAnimationFrame(step);
+  };
+  autoLiveFrame = requestAnimationFrame(step);
+}
+function toggleAutoLive(enabled: boolean) {
+  if (cameraLocked.value) return;
+  if (enabled && !activeCameras.value.length) {
+    notice.value = translate("请先添加或启用机位，再开启 Auto-Live 自动导播");
+    return;
+  }
+  autoLiveEnabled.value = enabled;
+  autoLiveRecordedHistory = false;
+  autoLiveProbeCache = undefined;
+  if (enabled) {
+    const time = roundTime(currentFilmTime());
+    liveDirectorState = createLiveDirectorState({ activeCameraId: programCamera.value?.id, lastCutTime: time });
+    if (timelineRunning.value) {
+      evaluateAutoLiveCut();
+      startAutoLiveLoop();
+    } else {
+      liveDirectorReason.value = translate("Auto-Live 自动导播已开启，点击播放按剪辑语法实时切镜");
+    }
+  } else {
+    stopAutoLiveLoop();
+    liveDirectorReason.value = "";
+  }
+}
+function generateAutoLiveCut() {
+  if (cameraLocked.value) return;
+  if (!activeCameras.value.length) {
+    notice.value = translate("请先添加或启用机位，再执行一键自动剪辑");
+    return;
+  }
+  try {
+    const scene = latestScene();
+    const probe = getLiveSightProbe(scene);
+    const result = autoDirectLiveProgram(scene, {
+      duration: filmDuration.value,
+      ...(probe ? { sight: probe.sight } : {}),
+      createId: () => crypto.randomUUID(),
+    });
+    const cameras = result.updatedCameras.map(camera => cameraTrackSchema.parse(camera));
+    commit({ ...scene, cameras });
+    liveDirectorState = createLiveDirectorState({
+      activeCameraId: result.decisions[0]?.cameraId ?? programCamera.value?.id,
+      lastCutTime: roundTime(currentFilmTime()),
+    });
+    liveDirectorReason.value = result.summary.text;
+    notice.value = result.summary.text;
+    exportHint.value = true;
+  } catch (error) { fail(error); }
 }
 const showCamerasInScene = ref(true);
 const monitorWallOpen = ref(false);
@@ -768,6 +884,51 @@ const exportVideoMode = ref<ExportVideoMode>((() => { try { return (localStorage
 function setExportVideoMode(value: ExportVideoMode) { exportVideoMode.value = value; try { localStorage.setItem("wauleDirector.exportVideoMode", value); } catch { /* 存不下就只在本次生效 */ } }
 const videoEdge = ref((() => { try { return (localStorage.getItem("wauleDirector.videoEdge") ?? localStorage.getItem("yingMap.videoEdge") ?? localStorage.getItem("trumanMap.videoEdge")) === "1920" ? 1920 : 1280; } catch { return 1280; } })());
 function setVideoEdge(value: number) { videoEdge.value = value; try { localStorage.setItem("wauleDirector.videoEdge", String(value)); } catch { /* 存不下就只在本次生效 */ } }
+const exportDirectorSlate = ref((() => { try { return localStorage.getItem("wauleDirector.exportSlate") === "on"; } catch { return false; } })());
+const exportDirectorSubtitles = ref((() => { try { return localStorage.getItem("wauleDirector.exportSubtitles") === "on"; } catch { return false; } })());
+watch(exportDirectorSlate, value => { try { localStorage.setItem("wauleDirector.exportSlate", value ? "on" : "off"); } catch { /* 存不下就只在本次生效 */ } });
+watch(exportDirectorSubtitles, value => { try { localStorage.setItem("wauleDirector.exportSubtitles", value ? "on" : "off"); } catch { /* 存不下就只在本次生效 */ } });
+function parseSubtitleNote(note: string): { speaker?: string; text: string } {
+  const trimmed = note.trim();
+  const bracketed = /^【([^】]{1,24})】\s*(.+)$/.exec(trimmed);
+  if (bracketed) return { speaker: bracketed[1]!.trim(), text: bracketed[2]!.trim() };
+  const colon = /^([^：:\n]{1,20})[：:]\s*(.+)$/.exec(trimmed);
+  if (colon) return { speaker: colon[1]!.trim(), text: colon[2]!.trim() };
+  return { text: trimmed };
+}
+function extractProgramSubtitleTrack(cameras: readonly SceneCamera[], duration: number): DirectorSubtitleCue[] {
+  const segments = getProgramSegments(cameras, duration);
+  const cues: DirectorSubtitleCue[] = [];
+  for (const segment of segments) {
+    const camera = cameras.find(item => item.id === segment.cameraId);
+    const note = camera ? getCameraShotAt(camera, (segment.start + segment.end) / 2)?.note?.trim() : "";
+    if (!note) continue;
+    const parsed = parseSubtitleNote(note);
+    const previous = cues.at(-1);
+    if (previous && previous.text === parsed.text && previous.speaker === parsed.speaker && Math.abs(previous.end - segment.start) < 0.08) {
+      previous.end = segment.end;
+    } else {
+      cues.push({ start: segment.start, end: segment.end, text: parsed.text, ...(parsed.speaker ? { speaker: parsed.speaker } : {}) });
+    }
+  }
+  return cues;
+}
+function buildExportDirectorOverlay(cameras: readonly SceneCamera[], duration: number, includeProgramSubtitles: boolean): DirectorOverlayOptions | undefined {
+  if (!exportDirectorSlate.value && !exportDirectorSubtitles.value) return undefined;
+  const subtitleTrack = exportDirectorSubtitles.value && includeProgramSubtitles
+    ? extractProgramSubtitleTrack(cameras, duration)
+    : [];
+  const rawTitle = fileSceneName().replace(/^-/, "").trim();
+  return {
+    enabled: true,
+    slate: exportDirectorSlate.value,
+    subtitles: exportDirectorSubtitles.value,
+    letterbox: false,
+    ...(rawTitle ? { sceneTitle: rawTitle } : {}),
+    ...(subtitleTrack.length ? { subtitleTrack } : {}),
+    fps: previsFps,
+  };
+}
 const activeCameras = computed(() => studioCameras.value.filter(camera => camera.enabled !== false));
 const hasLiveProgram = computed(() => activeCameras.value.some(camera => (camera.shots ?? []).length > 0));
 const canExportLiveProgram = computed(() => hasLiveProgram.value || activeCameras.value.length === 1);
@@ -1692,10 +1853,15 @@ function cutPlayheadToCamera(cameraId: string) {
   if (!target) return;
   try {
     const scene = latestScene();
-    const cameras = cutProgramToCamera(scene.cameras ?? [], cameraId, roundTime(filmTime.value), filmDuration.value, () => crypto.randomUUID()).map(camera => cameraTrackSchema.parse(camera));
+    const cutTime = roundTime(currentFilmTime());
+    const cameras = cutProgramToCamera(scene.cameras ?? [], cameraId, cutTime, filmDuration.value, () => crypto.randomUUID()).map(camera => cameraTrackSchema.parse(camera));
     commit({ ...scene, cameras });
+    liveDirectorState = recordManualLiveCut(liveDirectorState, cameraId, cutTime);
+    if (autoLiveEnabled.value) {
+      liveDirectorReason.value = t`人工导播接管：${target.name}（4秒保护窗）`;
+    }
     selectCameraFromViewport(cameraId);
-    notice.value = t`已在 ${filmTime.value.toFixed(1)}s 切入 ${target.name}`;
+    notice.value = t`已在 ${cutTime.toFixed(1)}s 切入 ${target.name}`;
   } catch (error) { fail(error); }
 }
 function switchProgramSegment(start: number, end: number, cameraId: string) {
@@ -2397,9 +2563,11 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
     const durationText = duration.toFixed(1);
     let items: { path: string; file: File; label: string }[];
     if (mode === "program") {
+      const directorOverlay = buildExportDirectorOverlay(cameras, duration, true);
       const video = await renderLiveProgramVideo(view, cameras, range, {
         longEdge: width,
         signal,
+        ...(directorOverlay ? { directorOverlay } : {}),
         step: async (frame, cameraName) => {
           showExportPreview(frame);
           advanceExport(t`LIVE 合成 · ${cameraName}`);
@@ -2410,9 +2578,11 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
       const file = new File([video.blob], filename, { type: video.mimeType });
       items = [{ path: filename, file, label: `白模成片 · ${durationText}秒` }];
     } else {
+      const directorOverlay = buildExportDirectorOverlay(cameras, duration, false);
       const rendered = await renderCameraVideos(view, cameras, range, {
         longEdge: width,
         signal,
+        ...(directorOverlay ? { directorOverlay } : {}),
         step: async (frame, cameraIndex, cameraCount) => {
           showExportPreview(frame);
           advanceExport(t`机位 ${cameraIndex + 1}/${cameraCount} · ${cameras[cameraIndex]!.name}`);
@@ -5363,7 +5533,7 @@ function mountViewport() {
     });
     viewport.setNavigationEnabled(navigationEnabled.value);
     viewport.setNavigationMode(navigationMode.value);
-    viewport.setClayMode(clayMode.value);
+    viewport.setClayStyle(clayStyle.value);
     viewport.setShowAllCameras(true);
     if (viewfinderCanvas) viewport.setViewfinder(viewfinderCanvas);
     if (monitorCanvas) viewport.setMonitor(monitorCanvas);
@@ -5444,7 +5614,15 @@ watch(reasoningLevels, levels => { if (thinkingLevel.value && !levels.includes(t
 watch(showObjectHandles, shown => { if (!shown) abortObjectHandleDrag(); });
 watch(locked, disabled => { if (disabled) finishVoiceInput(); });
 onMounted(() => { void loadSessions(); mountViewport(); if (chatBox.value) { const element = chatBox.value; chatObserver = new ResizeObserver(() => { chatHeight.value = Math.ceil(element.offsetHeight); }); chatObserver.observe(element); }assetDragWindow = canvas.value?.ownerDocument.defaultView ?? null; window.document.addEventListener("visibilitychange", handleVoiceVisibility); emit("loadModels"); });
-onBeforeUnmount(() => { if (aiController.value) saveSessions(); compactionController.value?.abort(); toolbarObserver?.disconnect(); chatObserver?.disconnect();finishVoiceInput(); clearAiTimers(); pendingAiProgress.clear(); window.document.removeEventListener("visibilitychange", handleVoiceVisibility); disposed = true; assetDropVersion++; sceneBrushVersion++; cancelAssetPlacement(); operationController.abort(); aiController.value?.abort(); viewport?.dispose(); });
+watch([autoLiveEnabled, timelineRunning, cameraLocked], ([enabled, running, lockedNow]) => {
+  if (enabled && running && !lockedNow) {
+    startAutoLiveLoop();
+  } else {
+    stopAutoLiveLoop();
+    if (!running) autoLiveRecordedHistory = false;
+  }
+});
+onBeforeUnmount(() => { stopAutoLiveLoop(); autoLiveProbeCache = undefined; if (aiController.value) saveSessions(); compactionController.value?.abort(); toolbarObserver?.disconnect(); chatObserver?.disconnect(); finishVoiceInput(); clearAiTimers(); pendingAiProgress.clear(); window.document.removeEventListener("visibilitychange", handleVoiceVisibility); disposed = true; assetDropVersion++; sceneBrushVersion++; cancelAssetPlacement(); operationController.abort(); aiController.value?.abort(); viewport?.dispose(); });
 // ===== ACT: 外部总Agent事件桥 =====
 // 画布上的总Agent通过节点函数（index.vue 按 editorEvents.ts 逐个注册成 nodeTools）操作编辑器：每个界面操作一个入口，
 // 像用户点一样立即生效、可撤销；返回结果，执行期间界面报的错（fail）作为调用失败抛出。参数用名字（物体名、机位名、第N镜），这里换成id。
@@ -6217,12 +6395,12 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
   .worldHeader { position: absolute; z-index: 4; inset: 16px 16px auto; display: flex; align-items: center; justify-content: space-between; gap: 10px; pointer-events: none;
     .worldHeaderLeft { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .worldInfo { display: flex; flex-direction: column; flex-shrink: 0; gap: 3px; color: #fff; font-size: 12px; font-weight: 500; line-height: 1.5; font-variant-numeric: tabular-nums; white-space: nowrap; text-shadow: 0 1px 2px rgb(0 0 0 / 55%), 0 0 8px rgb(0 0 0 / 25%); }
-    .viewportModes { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; padding: 3px 5px; border-radius: 11px; pointer-events: auto;
-      .modeSegmented { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--studioControlBackground);
-        > button { min-height: 26px; padding: 3px 8px; border-radius: 6px; font-size: 11px; color: var(--el-text-color-regular); &.active { background: var(--el-color-primary); color: #fff; } }
+    .viewportModes { display: inline-flex; align-items: center; flex-shrink: 0; gap: 4px; min-height: 36px; padding: 3px 5px; border-radius: 11px; white-space: nowrap; pointer-events: auto;
+      .modeSegmented { display: inline-flex; flex-shrink: 0; gap: 2px; padding: 2px; border-radius: 8px; background: var(--studioControlBackground);
+        > button { min-height: 26px; padding: 3px 8px; border-radius: 6px; font-size: 11px; white-space: nowrap; color: var(--el-text-color-regular); &.active { background: var(--el-color-primary); color: #fff; } }
       }
       .modeDivider { width: 1px; height: 16px; margin-inline: 2px; background: var(--el-border-color-light); }
-      .modeToggle { min-height: 28px; padding: 4px 8px; gap: 4px; border-radius: 7px; font-size: 11px; color: var(--el-text-color-regular); &.active { color: var(--el-color-primary); background: var(--studioActiveBackground); font-weight: 600; } }
+      .modeToggle { min-height: 28px; padding: 4px 8px; gap: 4px; border-radius: 7px; font-size: 11px; white-space: nowrap; color: var(--el-text-color-regular); &.active { color: var(--el-color-primary); background: var(--studioActiveBackground); font-weight: 600; } }
     }
     .viewportToolBar { display: inline-flex; align-items: center; gap: 2px; min-height: 38px; padding: 3px 5px; border-radius: 11px; pointer-events: auto;
       > button { min-height: 30px; padding: 4px 8px; gap: 4px; border-radius: 7px; font-size: 11px; color: var(--el-text-color-regular);
@@ -6509,6 +6687,7 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
   .quickCreation { --performanceBottom: 0px; }
 } }
 @keyframes worldContentEnter { from { opacity: 0; translate: 0 4px; } to { opacity: 1; translate: 0 0; } }
+@media (max-width: 1400px) { .sceneStudio .worldHeader .viewportModes .clayStyleSwitch > button { padding: 3px 6px; } }
 @media (max-width: 1320px) { .sceneStudio .worldHeader .viewportToolBar > button > span { display: none; } }
 @media (max-width: 1100px) { .sceneStudio .worldHeader { .worldActions .saveStatus, .worldInfo { display: none; } } }
 @media (max-width: 700px) { .sceneStudio {
@@ -6543,6 +6722,14 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
 </style>
 
 <style lang="scss">
+/* 导出面板：导演场记与台词字幕开关（Element Plus 弹层挂在 body 上，不能用 scoped 样式）。 */
+.exportMenuPopover .exportPanel .exportOverlayOptions { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--el-border-color-lighter);
+  .overlayOption { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; user-select: none;
+    > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; color: var(--el-text-color-primary); font-size: 12px; font-weight: 500; line-height: 1.25;
+      small { color: var(--el-text-color-secondary); font-size: 10px; font-weight: 400; }
+    }
+  }
+}
 /* 粘贴剧本弹层（Element Plus 弹层挂在 body 上，不能用 scoped 样式）。 */
 .pasteScriptPopover.el-popover.el-popper { padding: 10px; }
 .pasteScriptPopover .pasteScript { display: grid; gap: 8px;
