@@ -15,8 +15,11 @@ import {
   setCameraTakePath,
   shotSizeKinds,
   updateCameraTake,
+  type CameraComposition,
+  type CameraEasing,
   type CameraFraming,
   type CameraMovePreset,
+  type CameraShakeStyle,
   type CameraTake,
   type CameraTracking,
   type FilmFormat,
@@ -488,7 +491,38 @@ function applyParsedStageMove(
   return { take: applyTakeMove(next, move as MoveKind, createId), track };
 }
 
-export type StageShotInput = { who?: string; size?: string; angle?: string; side?: string; move?: string; seconds?: number; start?: number; line?: string };
+export type StageShotCinematicOptions = {
+  composition?: CameraComposition;
+  damping?: number;
+  shake?: number;
+  shakeRate?: number;
+  shakeStyle?: CameraShakeStyle;
+  easing?: CameraEasing;
+  movePreset?: CameraMovePreset;
+};
+
+function applyShotCinematicOverrides(take: CameraTake, options: StageShotCinematicOptions): CameraTake {
+  const hasOverride = !!(
+    options.composition
+    || options.damping !== undefined
+    || options.shake !== undefined
+    || options.shakeRate !== undefined
+    || options.shakeStyle
+    || options.easing
+  );
+  if (!hasOverride) return take;
+  return {
+    ...take,
+    ...(options.composition ? { composition: { ...take.composition, ...options.composition } } : {}),
+    ...(options.damping !== undefined ? { damping: options.damping } : {}),
+    ...(options.shake !== undefined ? { shake: options.shake } : {}),
+    ...(options.shakeRate !== undefined ? { shakeRate: options.shakeRate } : {}),
+    ...(options.shakeStyle ? { shakeStyle: options.shakeStyle } : {}),
+    ...(options.easing ? { easing: options.easing } : {}),
+  };
+}
+
+export type StageShotInput = StageShotCinematicOptions & { who?: string; size?: string; angle?: string; side?: string; move?: string; seconds?: number; start?: number; line?: string };
 const sizeDistance: Record<SizeKind, number> = { extremeWide: 18, wide: 7, medium: 3.4, close: 2, closeUp: 1.3 };
 const sizeSeconds: Record<SizeKind, number> = { extremeWide: 4, wide: 4, medium: 3.5, close: 3, closeUp: 2.5 };
 const aimHeight: Record<SizeKind, number> = { extremeWide: 0.5, wide: 0.55, medium: 0.78, close: 0.9, closeUp: 0.93 };
@@ -601,8 +635,10 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
     const angle = parseShotAngle(input.angle);
     if (input.angle && !angle) notes.push(`${tag}：不认识角度“${input.angle}”（平视、俯拍、仰拍、顶拍、倾斜）`);
     if (angle) take = applyTakeAngle(take, angle);
-    const move = parseShotMove(input.move);
-    if (input.move && !move) notes.push(`${tag}：不认识运镜“${input.move}”，用固定机位（可用：推、慢推、拉、拉远揭示、希区柯克变焦、左移、右移、摇臂升、摇臂降、左摇、右摇、甩镜、环绕、弧线环绕、变焦、跟拍、斯坦尼康跟拍、过肩三分、手持）`);
+    const explicitPreset = input.movePreset && movePresetSet.has(input.movePreset) ? input.movePreset : undefined;
+    const move = explicitPreset ?? parseShotMove(input.move);
+    const moveLabel = input.move || explicitPreset;
+    if (input.move && !explicitPreset && !move) notes.push(`${tag}：不认识运镜“${input.move}”，用固定机位（可用：推、慢推、拉、拉远揭示、希区柯克变焦、左移、右移、摇臂升、摇臂降、左摇、右摇、甩镜、环绕、弧线环绕、变焦、跟拍、斯坦尼康跟拍、过肩三分、手持）`);
     if (move) {
       const applied = applyParsedStageMove(take, move, options.createId, { track, sideSign: otsSideSign });
       take = applied.take;
@@ -626,6 +662,7 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
       return take.frame.target;
     };
     take = guardTakeCollisionFree(take, aimAtProgress, sight, { inside: options.geometry?.inside, candidateAngles });
+    take = applyShotCinematicOverrides(take, input);
     key = options.bySubject ? subject?.id ?? "establish" : `${key}|${angle ?? ""}|${move ?? ""}`;
     // 按人分机位时，紧挨着的两镜拍同一个人就换到他的第二台机位：同一台机位上首尾相接的两段在成片行里会合成一段、共用一个镜号。
     if (options.bySubject && byKey.has(key) && (cameras[byKey.get(key)!]!.shots ?? []).some(other => Math.abs(other.end - start) < 0.05)) key += "|b";
@@ -653,14 +690,14 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
     }
     const camera = cameras[cameraIndex]!;
     cameras[cameraIndex] = { ...camera, shots: [...(camera.shots ?? []), shot].sort((a, b) => a.start - b.start) };
-    done.push(`${r2(start)}–${r2(end)}秒 ${subject ? labels.get(subject.id) : "全景"} ${sizeName}${angle ? "·" + input.angle : ""}${move ? "·" + input.move : ""}${input.line ? `「${input.line.slice(0, 20)}」` : ""}`);
+    done.push(`${r2(start)}–${r2(end)}秒 ${subject ? labels.get(subject.id) : "全景"} ${sizeName}${angle ? "·" + input.angle : ""}${moveLabel ? "·" + moveLabel : ""}${input.line ? `「${input.line.slice(0, 20)}」` : ""}`);
     cursor = Math.max(cursor, end);
   }
   if (cameras.length > 24) throw new Error("机位最多24个：镜头太多了，请分几次摆，或先用clear清掉旧镜头");
   return { cameras: cameras.map(camera => cameraTrackSchema.parse(camera)), notes, done, end: cursor };
 }
 
-export type StageShotEdit = { shot: number; size?: string; angle?: string; move?: string; seconds?: number; remove?: boolean; line?: string };
+export type StageShotEdit = StageShotCinematicOptions & { shot: number; size?: string; angle?: string; move?: string; seconds?: number; remove?: boolean; line?: string };
 /** 按成片镜号改镜头：景别/角度/运镜套用界面同一套算法；改时长、删镜头后面的镜头整体前后挪（波纹剪辑）。 */
 export function editProgramShots(document: SceneDocument, program: readonly ProgramRow[], edits: readonly StageShotEdit[], createId: () => string, geometry?: StageGeometry) {
   let cameras: SceneCamera[] = [...(document.cameras ?? [])];
@@ -684,10 +721,11 @@ export function editProgramShots(document: SceneDocument, program: readonly Prog
     }
     const subject = document.objects.find(object => object.id === (shot.track ?? camera.track)?.objectId);
     const height = subject ? (footprintOf(subject.asset)?.height ?? 1.75) * subject.scale.y : 1.75;
-    const size = parseShotSize(edit.size), angle = parseShotAngle(edit.angle), move = parseShotMove(edit.move);
+    const explicitPreset = edit.movePreset && movePresetSet.has(edit.movePreset) ? edit.movePreset : undefined;
+    const size = parseShotSize(edit.size), angle = parseShotAngle(edit.angle), move = explicitPreset ?? parseShotMove(edit.move);
     if (edit.size && !size) notes.push(`第${edit.shot}镜：不认识景别“${edit.size}”（大全景、全景、中景、近景、特写）`);
     if (edit.angle && !angle) notes.push(`第${edit.shot}镜：不认识角度“${edit.angle}”（平视、俯拍、仰拍、顶拍、倾斜）`);
-    if (edit.move && !move) notes.push(`第${edit.shot}镜：不认识运镜“${edit.move}”`);
+    if (edit.move && !explicitPreset && !move) notes.push(`第${edit.shot}镜：不认识运镜“${edit.move}”`);
     let updated = updateCameraTake(camera, shot.id, take => {
       let next = size ? applyTakeSize(take, size[1], height) : take;
       if (angle) next = applyTakeAngle(next, angle);
@@ -714,11 +752,20 @@ export function editProgramShots(document: SceneDocument, program: readonly Prog
         };
         next = guardTakeCollisionFree(next, aimAtProgress, sight, { inside: geometry?.inside, candidateAngles: [0, 18, -18, 35, -35] });
       }
-      return next;
+      return applyShotCinematicOverrides(next, edit);
     });
     if (edit.line) updated = { ...updated, shots: updated.shots?.map(item => item.id === shot.id ? { ...item, note: edit.line!.slice(0, 500) } : item) };
     cameras[cameraIndex] = updated;
-    const changes = [size?.[2], angle ? edit.angle : "", move ? edit.move : "", edit.line ? "改台词" : ""].filter(Boolean) as string[];
+    const changes = [
+      size?.[2],
+      angle ? edit.angle : "",
+      move ? (edit.move || explicitPreset) : "",
+      edit.composition ? "构图" : "",
+      edit.damping !== undefined ? "阻尼" : "",
+      edit.shake !== undefined || edit.shakeStyle ? "手持" : "",
+      edit.easing ? `缓动(${edit.easing})` : "",
+      edit.line ? "改台词" : "",
+    ].filter(Boolean) as string[];
     if (edit.seconds && edit.seconds >= 0.2) {
       const delta = edit.seconds - (shot.end - shot.start);
       shift(shot.end, delta, shot.id);

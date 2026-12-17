@@ -21,12 +21,12 @@ import { getPerformanceClips, getPerformanceClipDuration, performanceClipSchema,
 import { personBoneNames, type SkeletalMotion } from "./skeletalMotion";
 import { reviewSkeletalMotion } from "./skeletalMotionReview";
 import { characterAnimationCatalog, getCharacterAnimation } from "./characterAnimations";
-import { applyTakeMove, applyTakeMovePreset, applyTakeSize, applyTakeAngle, cameraAngleKinds, cameraCompositionSchema, cameraEasingKinds, cameraMoveKinds, cameraMovePresets, cameraShakeStyles, cameraTrackSchema, filmFormats, setFilmFormat, getCameraFocalLength, getCameraFov, getCamerasDuration, getCameraShotAt, getProgramSegments, maxFilmSeconds, minFilmSeconds, numberProgramSegments, shotSizeKinds, updateCameraTake, type CameraComposition, type CameraEasing, type CameraMovePreset, type CameraShakeStyle, type SceneCamera } from "./cameraDocument";
+import { applyTakeMove, applyTakeMovePreset, applyTakeSize, applyTakeAngle, cameraAngleKinds, cameraCompositionSchema, cameraEasingKinds, cameraMoveKinds, cameraMovePresets, cameraShakeStyles, cameraTrackSchema, filmFormats, setFilmFormat, getCameraFocalLength, getCameraFov, getCamerasDuration, getCameraShotAt, getProgramSegments, maxFilmSeconds, minFilmSeconds, numberProgramSegments, shotSizeKinds, updateCameraTake, type CameraEasing, type CameraMovePreset, type CameraShakeStyle, type SceneCamera } from "./cameraDocument";
 import { autoDirectLiveProgram, type DirectorBeat } from "./liveDirector";
 import { auditProgramShots, type ProgramShotAuditReport, type ShotContactSheetCaptureOptions, type ShotContactSheetResult } from "./sceneObservation";
 import { measureAssetFootprint } from "./setDressing";
 import { describeStage, diagnoseWalk, planStageActs, resolveStageRef, stageLabels, stageVerbNames, type StageActInput } from "./stageDirector";
-import { editProgramShots, parseFilmFormat, parsePace, performanceBeats, planExplicitShots, planPerformanceCoverage, stagePoseAt, tidyShotOverlaps } from "./stageShots";
+import { editProgramShots, parseFilmFormat, parsePace, performanceBeats, planExplicitShots, planPerformanceCoverage, stagePoseAt, tidyShotOverlaps, type StageShotCinematicOptions } from "./stageShots";
 import type { StageGeometry } from "./stageSeats";
 
 // ACT: 成片段带上镜号（和时间轴成片行、导出的镜头表同一套编号）和这一段对应的镜头段id、备注：用户说“第5镜改成特写”时直接按number找到cameraId+shotId改。
@@ -283,6 +283,7 @@ const stageShotSchema = z.looseObject({
   angle: z.string().trim().max(20).optional().describe("角度：平视/俯拍/仰拍/顶拍/倾斜"),
   side: z.string().trim().max(40).optional().describe("机位在人的哪边：正面/左侧/右侧/背面/过肩:对手名"),
   move: z.string().trim().max(32).optional().describe("运镜：推/拉/慢推(pushIn)/拉远揭示(pullReveal)/希区柯克变焦(dollyZoom)/左甩镜/右甩镜(whipPan)/过肩三分(overShoulder)/斯坦尼康跟拍(steadicamFollow)/摇臂升(craneUp)/摇臂降(craneDown)/左移/右移/左摇/右摇/环绕/变焦/跟拍/呼吸手持/步行手持/冲击手持"),
+  movePreset: z.enum(cameraMovePresets).optional().describe("显式电影运镜原语预设（优先于 move）"),
   composition: cameraCompositionSchema.optional().describe("三分法与运动提前量构图：{offsetX,offsetY,headroom,leadRoom}"),
   damping: z.number().finite().min(0).max(2).optional().describe("临界阻尼弹簧时间常数 0–2s（斯坦尼康柔和启停）"),
   shake: z.number().finite().min(0).max(1).optional().describe("手持晃动强度 0–1"),
@@ -343,6 +344,7 @@ export const holodeckSchemas = {
       size: z.string().trim().max(20).optional(),
       angle: z.string().trim().max(20).optional(),
       move: z.string().trim().max(32).optional(),
+      movePreset: z.enum(cameraMovePresets).optional(),
       composition: cameraCompositionSchema.optional(),
       damping: z.number().finite().min(0).max(2).optional(),
       shake: z.number().finite().min(0).max(1).optional(),
@@ -1234,55 +1236,26 @@ export function createHolodeckDraft(options: DraftOptions) {
       autoCoverageNote = script ? "没有镜头，已按台词自动分镜。" : "没有镜头，已按表演自动一键分镜。";
     } catch { /* 分镜不了（比如没有人）就保留表演，不影响交付 */ }
   }
-  type ShotCinematicPatch = {
-    composition?: CameraComposition;
-    damping?: number;
-    shake?: number;
-    shakeRate?: number;
-    shakeStyle?: CameraShakeStyle;
-    easing?: CameraEasing;
-  };
-  function extractShotCinematicPatch(value: Record<string, unknown>): ShotCinematicPatch | undefined {
+  function extractShotCinematicOptions(value: Record<string, unknown>): StageShotCinematicOptions {
     const parsedComposition = value.composition !== undefined ? cameraCompositionSchema.safeParse(value.composition) : undefined;
     const damping = number(value.damping);
     const shake = number(value.shake);
     const shakeRate = number(value.shakeRate);
     const shakeStyle = typeof value.shakeStyle === "string" && (cameraShakeStyles as readonly string[]).includes(value.shakeStyle) ? value.shakeStyle as CameraShakeStyle : undefined;
     const easing = typeof value.easing === "string" && (cameraEasingKinds as readonly string[]).includes(value.easing) ? value.easing as CameraEasing : undefined;
-    const patch: ShotCinematicPatch = {
+    const movePreset = typeof value.movePreset === "string" && (cameraMovePresets as readonly string[]).includes(value.movePreset) ? value.movePreset as CameraMovePreset : undefined;
+    return {
       ...(parsedComposition?.success ? { composition: parsedComposition.data } : {}),
       ...(damping !== undefined && damping >= 0 && damping <= 2 ? { damping } : {}),
       ...(shake !== undefined && shake >= 0 && shake <= 1 ? { shake } : {}),
       ...(shakeRate !== undefined && shakeRate >= 0.25 && shakeRate <= 4 ? { shakeRate } : {}),
       ...(shakeStyle ? { shakeStyle } : {}),
       ...(easing ? { easing } : {}),
+      ...(movePreset ? { movePreset } : {}),
     };
-    return Object.keys(patch).length ? patch : undefined;
-  }
-  function applyCinematicPatchToCameras(cameras: SceneCamera[], targets: ReadonlyMap<string, ShotCinematicPatch>) {
-    if (!targets.size) return cameras;
-    return cameras.map(camera => {
-      if (!camera.shots?.some(shot => targets.has(shot.id))) return camera;
-      return cameraTrackSchema.parse({
-        ...camera,
-        shots: camera.shots.map(shot => {
-          const patch = targets.get(shot.id);
-          if (!patch) return shot;
-          return {
-            ...shot,
-            ...(patch.composition ? { composition: { ...shot.composition, ...patch.composition } } : {}),
-            ...(patch.damping !== undefined ? { damping: patch.damping } : {}),
-            ...(patch.shake !== undefined ? { shake: patch.shake } : {}),
-            ...(patch.shakeRate !== undefined ? { shakeRate: patch.shakeRate } : {}),
-            ...(patch.shakeStyle ? { shakeStyle: patch.shakeStyle } : {}),
-            ...(patch.easing ? { easing: patch.easing } : {}),
-          };
-        }),
-      });
-    });
   }
 
-  const stageShots = tool("stageShots", "摆镜头（首选）：auto一键分镜——who给要拍的人名（两人=对话正反打，3到6人=群戏，一人=围着他拍），script给台词（每行“角色：台词”，按台词切到说话的人），pace节奏快/正常/慢。shots逐个摆镜头，按顺序接在成片后面：{who拍谁, size景别 大全景/全景/中景/近景/特写, angle角度 平视/俯拍/仰拍/顶拍/倾斜, side机位在哪 正面/左侧/右侧/背面/过肩:对手名, move运镜 推/拉/慢推(pushIn)/拉远揭示(pullReveal)/希区柯克变焦(dollyZoom)/左甩镜/右甩镜(whipPan)/过肩三分(overShoulder)/斯坦尼康跟拍(steadicamFollow)/摇臂升(craneUp)/摇臂降(craneDown)/左移/右移/左摇/右摇/环绕/变焦/跟拍/呼吸手持/步行手持/冲击手持, composition三分法与提前量, damping阻尼, shakeStyle手持风格, easing缓动, seconds时长, line台词字幕}。edit按镜号改已有镜头（全路径自动防穿墙）。format画幅 横屏/竖屏/宽银幕。clear:true先删掉所有旧镜头。多机位架好后也可用worldAutoDirect按电影剪辑语法自动切镜。", holodeckSchemas.stageShots, async ({ auto, shots, edit, format, clear }) => {
+  const stageShots = tool("stageShots", "摆镜头（首选）：auto一键分镜——who给要拍的人名（两人=对话正反打，3到6人=群戏，一人=围着他拍），script给台词（每行“角色：台词”，按台词切到说话的人），pace节奏快/正常/慢。shots逐个摆镜头，按顺序接在成片后面：{who拍谁, size景别 大全景/全景/中景/近景/特写, angle角度 平视/俯拍/仰拍/顶拍/倾斜, side机位在哪 正面/左侧/右侧/背面/过肩:对手名, move运镜 推/拉/慢推(pushIn)/拉远揭示(pullReveal)/希区柯克变焦(dollyZoom)/左甩镜/右甩镜(whipPan)/过肩三分(overShoulder)/斯坦尼康跟拍(steadicamFollow)/摇臂升(craneUp)/摇臂降(craneDown)/左移/右移/左摇/右摇/环绕/变焦/跟拍/呼吸手持/步行手持/冲击手持, movePreset显式原语, composition三分法与提前量, damping阻尼, shakeStyle手持风格, easing缓动, seconds时长, line台词字幕}。edit按镜号改已有镜头（全路径自动防穿墙）。format画幅 横屏/竖屏/宽银幕。clear:true先删掉所有旧镜头。多机位架好后也可用worldAutoDirect按电影剪辑语法自动切镜。", holodeckSchemas.stageShots, async ({ auto, shots, edit, format, clear }) => {
     read = true;
     stageShotsUsed = true;
     const done: string[] = [], notes: string[] = [];
@@ -1319,43 +1292,40 @@ export function createHolodeckDraft(options: DraftOptions) {
     }
     if (shots?.length) {
       // 花哨运镜太多画面会晕（2026-11-16 用户：镜头有点迷幻、不够清晰）：提醒模型收着用。
-      const fancy = shots.filter(item => /环绕|绕|倾斜|荷兰|斜|手持|晃|变焦|甩镜|dolly ?zoom|whip ?pan/i.test(`${(item as Record<string, unknown>).move ?? ""}${(item as Record<string, unknown>).angle ?? ""}`)).length;
+      const fancy = shots.filter(item => /环绕|绕|倾斜|荷兰|斜|手持|晃|变焦|甩镜|dolly ?zoom|whip ?pan/i.test(`${(item as Record<string, unknown>).move ?? ""}${(item as Record<string, unknown>).movePreset ?? ""}${(item as Record<string, unknown>).angle ?? ""}`)).length;
       if (fancy >= 3) notes.push(`环绕、倾斜、手持、变焦、甩镜用了${fancy}次，画面容易晕、看不清；没特别要求时只留一两个关键镜头用，其余用固定机位、慢推或跟拍`);
       const rows = programRows();
       const view = draft.view;
-      const beforeShotIds = new Set((draft.cameras ?? []).flatMap(camera => (camera.shots ?? []).map(shot => shot.id)));
-      const patches = shots.map(item => extractShotCinematicPatch(item as Record<string, unknown>));
       const plan = planExplicitShots(draft, shots.map(item => {
         const value = item as Record<string, unknown>;
-        return { who: text(pick(value, "who", "subject", "name", "target")), size: text(pick(value, "size", "shotSize", "景别")), angle: text(pick(value, "angle", "角度")), side: text(pick(value, "side", "position", "from")), move: text(pick(value, "move", "movement", "motion", "运镜")), seconds: number(pick(value, "seconds", "duration", "length")), start: number(value.start), line: text(pick(value, "line", "text", "note", "dialogue")) };
+        return {
+          who: text(pick(value, "who", "subject", "name", "target")),
+          size: text(pick(value, "size", "shotSize", "景别")),
+          angle: text(pick(value, "angle", "角度")),
+          side: text(pick(value, "side", "position", "from")),
+          move: text(pick(value, "move", "movement", "motion", "运镜")),
+          seconds: number(pick(value, "seconds", "duration", "length")),
+          start: number(value.start),
+          line: text(pick(value, "line", "text", "note", "dialogue")),
+          ...extractShotCinematicOptions(value),
+        };
       }), { geometry: options.stageGeometry?.(), createId: () => crypto.randomUUID(), startAt: clear || !rows.length ? 0 : rows.at(-1)!.end, view: { position: { ...view.position }, target: { ...view.target }, focalLength: getCameraFocalLength(view.fov ?? 50, 16 / 9) } });
-      let nextCameras = plan.cameras;
-      if (patches.some(Boolean)) {
-        const createdShots = nextCameras
-          .flatMap(camera => (camera.shots ?? []).filter(shot => !beforeShotIds.has(shot.id)))
-          .sort((a, b) => a.start - b.start);
-        const patchMap = new Map<string, ShotCinematicPatch>();
-        createdShots.forEach((shot, index) => {
-          const patch = patches[index];
-          if (patch) patchMap.set(shot.id, patch);
-        });
-        nextCameras = applyCinematicPatchToCameras(nextCameras, patchMap);
-      }
-      commitCameras(tidyShotOverlaps(nextCameras));
+      commitCameras(tidyShotOverlaps(plan.cameras));
       done.push(...plan.done); notes.push(...plan.notes);
     }
     if (edit?.length) {
       const currentRows = programRows();
-      const plan = editProgramShots(draft, currentRows, edit.map(item => ({ shot: item.shot, ...(item.size ? { size: item.size } : {}), ...(item.angle ? { angle: item.angle } : {}), ...(item.move ? { move: item.move } : {}), ...(item.seconds ? { seconds: item.seconds } : {}), ...(item.remove ? { remove: true } : {}), ...(item.line ? { line: item.line } : {}) })), () => crypto.randomUUID(), options.stageGeometry?.());
-      const patchMap = new Map<string, ShotCinematicPatch>();
-      for (const item of edit) {
-        if (item.remove) continue;
-        const patch = extractShotCinematicPatch(item as Record<string, unknown>);
-        const row = currentRows.find(entry => entry.number === item.shot);
-        if (patch && row?.shotId) patchMap.set(row.shotId, patch);
-      }
-      const patchedCameras = applyCinematicPatchToCameras(plan.cameras, patchMap);
-      commitCameras(tidyShotOverlaps(patchedCameras));
+      const plan = editProgramShots(draft, currentRows, edit.map(item => ({
+        shot: item.shot,
+        ...(item.size ? { size: item.size } : {}),
+        ...(item.angle ? { angle: item.angle } : {}),
+        ...(item.move ? { move: item.move } : {}),
+        ...(item.seconds ? { seconds: item.seconds } : {}),
+        ...(item.remove ? { remove: true } : {}),
+        ...(item.line ? { line: item.line } : {}),
+        ...extractShotCinematicOptions(item as Record<string, unknown>),
+      })), () => crypto.randomUUID(), options.stageGeometry?.());
+      commitCameras(tidyShotOverlaps(plan.cameras));
       done.push(...plan.done); notes.push(...plan.notes);
     }
     if (!done.length && !notes.length) return { ok: false, hint: "没有要做的：给auto（一键分镜）、shots（逐个镜头）、edit（按镜号改）、format或clear之一。" };
