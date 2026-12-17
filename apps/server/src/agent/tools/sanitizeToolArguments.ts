@@ -41,6 +41,10 @@ type ResolvedSchema =
   | { status: "unresolved" };
 
 const maxDepth = 64;
+const maxEnvelopeUnwrapDepth = 3;
+const envelopeNameKeys = ["name", "tool", "toolName", "tool_name"] as const;
+const envelopePayloadKeys = ["parameters", "arguments", "args", "input", "params"] as const;
+const envelopeTypeValues = new Set(["function", "tool", "tool_call", "toolCall"]);
 const wrappedPrepareArguments = new WeakSet<NonNullable<ToolDefinition["prepareArguments"]>>();
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -649,6 +653,125 @@ function sanitizeValue(value: unknown, schema: JsonSchema, root: JsonSchema, dep
   return value;
 }
 
+function parseJsonObject(value: unknown): Record<string, unknown> | undefined {
+  if (isPlainObject(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseEnvelopePayload(value: unknown, rules: ObjectRule[]): Record<string, unknown> | undefined {
+  const object = parseJsonObject(value);
+  if (object) return object;
+  if ((value === null || value === undefined || (typeof value === "string" && value.trim() === ""))
+    && rules.length > 0 && rules.some(rule => rule.required.size === 0)) {
+    return {};
+  }
+  return undefined;
+}
+
+function isFreeObjectRule(rule: ObjectRule): boolean {
+  return rule.properties.size === 0 && !rule.additionalProperties.includes(false);
+}
+
+function isExplicitlyAllowedByRules(value: Record<string, unknown>, rules: ObjectRule[], root: JsonSchema): boolean {
+  return rules.some(rule => {
+    if (isFreeObjectRule(rule)) return true;
+    for (const requiredKey of rule.required) {
+      if (!(requiredKey in value)) return false;
+    }
+    for (const [key, item] of Object.entries(value)) {
+      const propertySchemas = rule.properties.get(key);
+      if (!propertySchemas || propertySchemas.length === 0) return false;
+      if (matchesLiteralConstraints(item, propertySchemas, root) === "conflict") return false;
+    }
+    return true;
+  });
+}
+
+function extractNamedEnvelopePayload(value: Record<string, unknown>, toolName: string, rules: ObjectRule[]): Record<string, unknown> | undefined {
+  let matchedNameKey: string | undefined;
+  let matchedPayloadKey: string | undefined;
+  for (const [key, item] of Object.entries(value)) {
+    if ((envelopeNameKeys as readonly string[]).includes(key)) {
+      if (matchedNameKey || typeof item !== "string" || item.trim() !== toolName) return undefined;
+      matchedNameKey = key;
+      continue;
+    }
+    if ((envelopePayloadKeys as readonly string[]).includes(key)) {
+      if (matchedPayloadKey) return undefined;
+      matchedPayloadKey = key;
+      continue;
+    }
+    if (key === "type" && typeof item === "string" && envelopeTypeValues.has(item)) continue;
+    return undefined;
+  }
+  if (!matchedNameKey || !matchedPayloadKey) return undefined;
+  return parseEnvelopePayload(value[matchedPayloadKey], rules);
+}
+
+function unwrapSingleEnvelopeStep(
+  value: Record<string, unknown>,
+  toolName: string | undefined,
+  schema: JsonSchema | undefined,
+  rules: ObjectRule[],
+): Record<string, unknown> | undefined {
+  if (schema && rules.length > 0 && isExplicitlyAllowedByRules(value, rules, schema)) return undefined;
+  const trimmedToolName = typeof toolName === "string" ? toolName.trim() : "";
+  if (trimmedToolName) {
+    const keys = Object.keys(value);
+    const hasOnlyFunctionEnvelopeKeys = keys.includes("function")
+      && keys.every(key => key === "function" || (key === "type" && typeof value.type === "string" && envelopeTypeValues.has(value.type)));
+    if (hasOnlyFunctionEnvelopeKeys) {
+      const fn = parseJsonObject(value.function);
+      const unwrapped = fn ? extractNamedEnvelopePayload(fn, trimmedToolName, rules) : undefined;
+      if (unwrapped) return unwrapped;
+    }
+    const namedPayload = extractNamedEnvelopePayload(value, trimmedToolName, rules);
+    if (namedPayload) return namedPayload;
+  }
+  if (schema && rules.length > 0) {
+    const keys = Object.keys(value);
+    if (keys.length === 1) {
+      const onlyKey = keys[0]!;
+      if ((envelopePayloadKeys as readonly string[]).includes(onlyKey) && rules.every(rule => !rule.properties.has(onlyKey))) {
+        const candidate = parseEnvelopePayload(value[onlyKey], rules);
+        if (candidate && (
+          rules.some(rule => rule.additionalProperties.includes(false))
+          || Object.keys(candidate).some(key => rules.some(rule => rule.properties.has(key)))
+        )) {
+          return candidate;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+export function unwrapToolArgumentsEnvelope(args: unknown, toolName?: string, schema?: unknown): unknown {
+  const schemaObject = isSchemaObject(schema) ? schema : undefined;
+  let initial: unknown = args;
+  if (typeof initial === "string" && (!schemaObject || allowsType("object", schemaObject, schemaObject, new Set()))) {
+    const parsed = parseJsonObject(initial);
+    if (parsed) initial = parsed;
+  }
+  if (!isPlainObject(initial)) return initial;
+  let current: Record<string, unknown> = initial;
+  const rules = schemaObject ? collectObjectRules(schemaObject, schemaObject, new Set()) : [];
+  for (let depth = 0; depth < maxEnvelopeUnwrapDepth; depth++) {
+    const next = unwrapSingleEnvelopeStep(current, toolName, schemaObject, rules);
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
 export function sanitizeToolArguments(args: unknown, schema: unknown): unknown {
   if (!isSchemaObject(schema) || (!isPlainObject(args) && !Array.isArray(args))) return args;
   return sanitizeValue(args, schema, schema, 0);
@@ -658,7 +781,8 @@ export function wrapToolArguments<T extends ToolDefinition>(tool: T): T {
   const originalPrepare = tool.prepareArguments;
   if (originalPrepare && wrappedPrepareArguments.has(originalPrepare)) return tool;
   const prepareArguments: NonNullable<ToolDefinition["prepareArguments"]> = rawArgs => {
-    const prepared = originalPrepare ? originalPrepare(rawArgs) : rawArgs;
+    const unwrapped = unwrapToolArgumentsEnvelope(rawArgs, tool.name, tool.parameters);
+    const prepared = originalPrepare ? originalPrepare(unwrapped) : unwrapped;
     return sanitizeToolArguments(prepared, tool.parameters);
   };
   wrappedPrepareArguments.add(prepareArguments);

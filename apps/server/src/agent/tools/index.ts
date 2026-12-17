@@ -21,7 +21,7 @@ import { listNodeServerTools, loadNodeServerTool } from "@/utils/plugins/nodes";
 import { createPluginModelContext } from "@/utils/plugins/modelContext";
 import { createSkillContext } from "@/agent/skills";
 import { createAssetContext } from "@/agent/assets";
-import { sanitizeToolArguments, wrapToolArguments } from "./sanitizeToolArguments";
+import { sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments } from "./sanitizeToolArguments";
 import { readDocument } from "@/utils/documents";
 import { createMcpAgentTools } from "@/utils/mcp/servers";
 import { fetchCloudJson } from "@/utils/auth";
@@ -228,4 +228,4 @@ export async function createAgentTools(cwd: string, canvas?: CanvasContext, ques
   return tools;
 }
 
-export { sanitizeToolArguments, wrapToolArguments };
+export { sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments };

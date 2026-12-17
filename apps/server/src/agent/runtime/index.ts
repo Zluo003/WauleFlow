@@ -10,7 +10,7 @@ import type { CanvasContext, QuestionContext } from "@wauleflow/tools-scaffold/r
 import type { AgentAutomationSource, AgentEvent, AgentMention, AgentPeerMessage, AgentToolCall } from "@/agent/runtime/types";
 import { agentMentionsSchema, mentionPrompt, snapshotMentions, validateMentionTokens } from "@/agent/runtime/mentions";
 import { readAiReferences, referenceContent } from "@/utils/ai";
-import { createAgentTools } from "@/agent/tools";
+import { createAgentTools, wrapToolArguments } from "@/agent/tools";
 import { createAgentResources } from "@/agent/runtime/resources";
 import { resolveSlashSkillPrompt } from "@/agent/skills";
 import { replyLanguageInstruction } from "@/agent/runtime/prompt";
@@ -236,7 +236,7 @@ export async function run(
         }
         for (const tool of modeTools) {
           if (tools.some(existing => existing.name === tool.name)) throw new Error(t`工具名称 ${tool.name} 已被内置会话工具占用`);
-          tools.push(tool);
+          tools.push(wrapToolArguments(tool));
         }
       }
     }

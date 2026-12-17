@@ -8,7 +8,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import type { CanvasContext } from "@wauleflow/tools-scaffold/runtime";
 import { canvasOperations } from "@wauleflow/tool-canvas/runtime";
 import type { McpTool, McpToolContext } from "@wauleflow/mcp";
-import { createAgentToolContext, createAgentTools, sanitizeToolArguments, wrapToolArguments } from "@/agent/tools";
+import { createAgentToolContext, createAgentTools, sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments } from "@/agent/tools";
 import { createSkillContext } from "@/agent/skills";
 import { run as runAgent } from "@/agent";
 import conf from "@/utils/conf";
@@ -165,11 +165,12 @@ function wrapTool(
         else next.target = cleanedTarget;
       }
       const rawArgs = next.args === null || next.args === undefined ? {} : next.args;
-      if (isPlainObject(rawArgs)) {
-        const prepared = prepareArgs ? prepareArgs(rawArgs) : rawArgs;
+      const unwrappedArgs = unwrapToolArgumentsEnvelope(rawArgs, name, schema);
+      if (isPlainObject(unwrappedArgs)) {
+        const prepared = prepareArgs ? prepareArgs(unwrappedArgs) : unwrappedArgs;
         next.args = sanitizeToolArguments(prepared, schema);
       } else {
-        next.args = rawArgs;
+        next.args = unwrappedArgs;
       }
       return next;
     },

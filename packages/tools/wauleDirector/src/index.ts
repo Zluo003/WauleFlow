@@ -4,6 +4,7 @@ import type { ToolContext, ToolDefinition, ToolPlugin } from "@wauleflow/tools-s
 import {
   describeKilnArgsError,
   extractSharedKilnSchemas,
+  kilnOperationNames,
   normalizeKilnOperationArgs,
   prepareKilnExportArgs,
   prepareKilnPrepareArgs,
@@ -14,7 +15,7 @@ import {
 import { ensureKilnRuntime, evaluateKiln, prepareKiln, type KilnHost, type KilnRenderResult, type KilnRuntime } from "./kilnRuntime";
 import { validateSourcePolicy } from "./sourcePolicy";
 
-const operationNames = ["kiln_discover", "kiln_validate", "kiln_source", "kiln_edit", "kiln_render", "kiln_inspect", "kiln_screenshot_animation", "kiln_view_interior"] as const;
+const operationNames = kilnOperationNames;
 const sourcePrefix = "assets/wauleDirector/kiln/source";
 const legacySourcePrefixes = ["assets/yingMap/kiln/source", "assets/trumanMap/kiln/source"] as const;
 const modelsPrefix = "assets/wauleDirector/kiln/models";
@@ -114,15 +115,22 @@ const plugin: ToolPlugin = {
     let activeCallEvaluations: Map<string, string> | undefined;
     function rememberArtifact(reference: string, rendered: KilnRenderResult, cacheKey?: string) {
       const previous = artifacts.get(reference);
+      const preservedReviewed = Boolean(previous?.reviewed && previous.rendered.artifactGlbSha256 === rendered.artifactGlbSha256);
       if (previous) artifactBytes -= previous.rendered.glb.byteLength;
       artifacts.delete(reference);
-      artifacts.set(reference, { rendered, reviewed: false, cacheKey });
+      artifacts.set(reference, { rendered, reviewed: preservedReviewed, cacheKey });
       artifactBytes += rendered.glb.byteLength;
-      // ACT: 同一会话只保留4份/32MiB精确构建；编译复用和导出共用这份预算，不另存一套GLB。
-      while (artifacts.size > 4 || artifactBytes > 32 * 1024 * 1024) {
-        const oldest = artifacts.keys().next().value!;
-        artifactBytes -= artifacts.get(oldest)!.rendered.glb.byteLength;
-        artifacts.delete(oldest);
+      // ACT: 同一会话最多保留24份且总计32MiB精确构建；优先淘汰未审阅草稿，避免多资产建模时刚审阅的模型被后续迭代顶掉。
+      while (artifacts.size > 24 || (artifacts.size > 1 && artifactBytes > 32 * 1024 * 1024)) {
+        let evictKey: string | undefined;
+        for (const [key, entry] of artifacts) {
+          if (key === reference) continue;
+          if (!entry.reviewed) { evictKey = key; break; }
+          evictKey ??= key;
+        }
+        if (!evictKey) break;
+        artifactBytes -= artifacts.get(evictKey)!.rendered.glb.byteLength;
+        artifacts.delete(evictKey);
       }
     }
     function buildHostState(runtime: KilnRuntime): HostState {

@@ -27,6 +27,26 @@ export type SharedKilnSchemas = {
   shot?: JsonSchemaNode;
 };
 
+export const kilnOperationNames = [
+  "kiln_discover",
+  "kiln_validate",
+  "kiln_source",
+  "kiln_edit",
+  "kiln_render",
+  "kiln_inspect",
+  "kiln_screenshot_animation",
+  "kiln_view_interior",
+] as const;
+
+const kilnOperationNameSet = new Set<string>(kilnOperationNames);
+const kilnToolTargetNames = new Set<string>(["schemas", ...kilnOperationNames]);
+const kilnEnvelopeNameKeys = ["name", "tool", "toolName", "tool_name"] as const;
+const kilnEnvelopePayloadKeys = ["parameters", "arguments", "args", "input", "params"] as const;
+const kilnArgsAliasKeys = ["parameters", "arguments", "params", "input"] as const;
+const kilnNameAliasKeys = ["operation", "tool", "toolName", "tool_name"] as const;
+const kilnEnvelopeTypeValues = new Set(["function", "tool", "tool_call", "toolCall"]);
+const maxKilnEnvelopeDepth = 3;
+
 const programReferenceOperations = new Set([
   "kiln_validate",
   "kiln_render",
@@ -151,7 +171,7 @@ function selectObjectBranch(value: Record<string, unknown>, branches: JsonSchema
     .filter(branch => branch.properties || schemaTypes(branch).includes("object"));
   if (objectBranches.length === 0) return undefined;
   if (objectBranches.length === 1) return objectBranches[0];
-  // 优先按 const / enum 判别字段（如 camera.type、capture.version）精确匹配分支。
+  // 优先按 const / enum 判别字段（如 camera.type、capture.version、capture.preset）精确匹配分支。
   for (const branch of objectBranches) {
     if (!branch.properties) continue;
     for (const [key, prop] of Object.entries(branch.properties)) {
@@ -160,15 +180,31 @@ function selectObjectBranch(value: Record<string, unknown>, branches: JsonSchema
       if (key in value && Array.isArray(resolved.enum) && resolved.enum.includes(value[key]) && branch.required?.includes(key)) return branch;
     }
   }
-  // 退而求其次：按输入键是否命中某分支独有属性匹配。
+  // 其次按非空占位值命中分支独有 enum / 属性的数量评分，避免空占位键喧宾夺主。
   let best: JsonSchemaNode | undefined;
   let bestScore = -1;
   for (const branch of objectBranches) {
-    const props = branch.properties ? Object.keys(branch.properties) : [];
-    const score = Object.keys(value).filter(key => props.includes(key)).length;
+    if (!branch.properties) continue;
+    let score = 0;
+    for (const [key, item] of Object.entries(value)) {
+      const prop = branch.properties[key];
+      if (!prop || isCrossBranchPlaceholder(item)) continue;
+      const resolved = resolveRef(prop, root);
+      score += (Array.isArray(resolved.enum) && resolved.enum.includes(item)) ? 2 : 1;
+    }
     if (score > bestScore) { bestScore = score; best = branch; }
   }
   return bestScore > 0 ? best : undefined;
+}
+
+function isCrossBranchPlaceholder(value: unknown): boolean {
+  return value === undefined
+    || value === null
+    || isBlankString(value)
+    || value === 0
+    || value === false
+    || (Array.isArray(value) && value.length === 0)
+    || (isPlainObject(value) && Object.keys(value).length === 0);
 }
 
 function cleanBySchema(value: unknown, rawSchema: JsonSchemaNode | undefined, root: JsonSchemaNode, isOptional: boolean): unknown {
@@ -186,10 +222,14 @@ function cleanBySchema(value: unknown, rawSchema: JsonSchemaNode | undefined, ro
   const properties = active.properties;
   if (!properties) return value;
   const required = new Set(active.required ?? []);
+  const siblingBranchProperties = branches.length > 1
+    ? new Set(branches.flatMap(branch => (branch !== active && branch.properties ? Object.keys(branch.properties) : [])))
+    : undefined;
   const result: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     const propSchema = properties[key];
     if (!propSchema) {
+      if (siblingBranchProperties?.has(key) && isCrossBranchPlaceholder(item)) continue;
       // 保留未知键，交由严格校验报错，不静默吞掉拼写错误。
       result[key] = item;
       continue;
@@ -222,12 +262,48 @@ function cleanCameraShotExtras(shot: Record<string, unknown>) {
 }
 
 function cleanCaptureExtras(capture: Record<string, unknown>) {
-  if (Array.isArray(capture.cells) && capture.cells.length === 0) delete capture.cells;
+  if (Array.isArray(capture.cells)) {
+    for (const cell of capture.cells) {
+      if (!isPlainObject(cell)) continue;
+      if (isBlankString(cell.name)) delete cell.name;
+      if (cell.zoom === 0 || cell.zoom === null) delete cell.zoom;
+    }
+    if (capture.cells.length === 0) delete capture.cells;
+  }
   if (Array.isArray(capture.shots)) {
     for (const shot of capture.shots) {
       if (isPlainObject(shot)) cleanCameraShotExtras(shot);
     }
   }
+}
+
+function normalizeEditEntry(entry: unknown): unknown {
+  if (!isPlainObject(entry)) return entry;
+  const next: Record<string, unknown> = { ...entry };
+  if (next.oldString === undefined) {
+    for (const alias of ["old_string", "old", "search"] as const) {
+      if (typeof next[alias] === "string") {
+        next.oldString = next[alias];
+        delete next[alias];
+        break;
+      }
+    }
+  }
+  if (next.newString === undefined) {
+    for (const alias of ["new_string", "new", "replace"] as const) {
+      if (typeof next[alias] === "string") {
+        next.newString = next[alias];
+        delete next[alias];
+        break;
+      }
+    }
+  }
+  if (next.replaceAll === undefined && "replace_all" in next) {
+    next.replaceAll = next.replace_all;
+    delete next.replace_all;
+  }
+  if (next.replaceAll === null) delete next.replaceAll;
+  return next;
 }
 
 export function extractSharedKilnSchemas(renderSchema: JsonSchemaNode | undefined): SharedKilnSchemas {
@@ -262,8 +338,11 @@ export function normalizeKilnOperationArgs(
     }
     if (patched) effectiveSchema = { ...operationSchema, properties: patchedProperties };
   }
-  const cleaned = cleanBySchema(rawArgs, effectiveSchema, effectiveSchema ?? {}, false);
-  const result: Record<string, unknown> = isPlainObject(cleaned) ? { ...cleaned } : { ...rawArgs };
+  const preparedRawArgs = operationName === "kiln_edit" && Array.isArray(rawArgs.edits)
+    ? { ...rawArgs, edits: rawArgs.edits.map(normalizeEditEntry) }
+    : rawArgs;
+  const cleaned = cleanBySchema(preparedRawArgs, effectiveSchema, effectiveSchema ?? {}, false);
+  const result: Record<string, unknown> = isPlainObject(cleaned) ? { ...cleaned } : { ...preparedRawArgs };
 
   // 源引用三选一（code / programRef / file）：已给出 programRef 或 file 时，去掉占位空串 code:""。
   if (programReferenceOperations.has(operationName)
@@ -313,34 +392,148 @@ export function normalizeKilnOperationArgs(
   return result;
 }
 
+function parseJsonObject(value: unknown): Record<string, unknown> | undefined {
+  if (isPlainObject(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseKilnEnvelopePayload(value: unknown, allowEmptyObject: boolean): Record<string, unknown> | undefined {
+  const object = parseJsonObject(value);
+  if (object) return object;
+  if (allowEmptyObject && (value === null || value === undefined || isBlankString(value))) return {};
+  return undefined;
+}
+
+function extractKilnNamedEnvelope(value: Record<string, unknown>, toolName: string, allowEmptyObject: boolean): Record<string, unknown> | undefined {
+  let matchedNameKey: string | undefined;
+  let matchedPayloadKey: string | undefined;
+  for (const [key, item] of Object.entries(value)) {
+    if ((kilnEnvelopeNameKeys as readonly string[]).includes(key)) {
+      if (matchedNameKey || typeof item !== "string" || item.trim() !== toolName) return undefined;
+      matchedNameKey = key;
+      continue;
+    }
+    if ((kilnEnvelopePayloadKeys as readonly string[]).includes(key)) {
+      if (matchedPayloadKey) return undefined;
+      matchedPayloadKey = key;
+      continue;
+    }
+    if (key === "type" && typeof item === "string" && kilnEnvelopeTypeValues.has(item)) continue;
+    return undefined;
+  }
+  if (!matchedNameKey || !matchedPayloadKey) return undefined;
+  return parseKilnEnvelopePayload(value[matchedPayloadKey], allowEmptyObject);
+}
+
+function unwrapKilnEnvelope(raw: unknown, toolName: "kilnPrepare" | "kilnTool" | "kilnExport"): unknown {
+  const allowEmptyObject = toolName === "kilnPrepare";
+  const initial = parseJsonObject(raw) ?? raw;
+  if (!isPlainObject(initial)) return initial;
+  let current: Record<string, unknown> = initial;
+  for (let depth = 0; depth < maxKilnEnvelopeDepth; depth++) {
+    const keys = Object.keys(current);
+    const hasFunctionEnvelope = keys.includes("function")
+      && keys.every(key => key === "function" || (key === "type" && typeof current.type === "string" && kilnEnvelopeTypeValues.has(current.type)));
+    if (hasFunctionEnvelope) {
+      const fn = parseJsonObject(current.function);
+      const unwrapped = fn ? extractKilnNamedEnvelope(fn, toolName, allowEmptyObject) : undefined;
+      if (unwrapped) {
+        current = unwrapped;
+        continue;
+      }
+    }
+    const namedPayload = extractKilnNamedEnvelope(current, toolName, allowEmptyObject);
+    if (namedPayload) {
+      current = namedPayload;
+      continue;
+    }
+    if (keys.length === 1 && (kilnArgsAliasKeys as readonly string[]).includes(keys[0]!)) {
+      const candidate = parseKilnEnvelopePayload(current[keys[0]!], allowEmptyObject);
+      if (candidate) {
+        current = candidate;
+        continue;
+      }
+    }
+    break;
+  }
+  return current;
+}
+
 export function prepareKilnPrepareArgs(raw: unknown): Record<string, unknown> {
-  if (raw == null) return {};
-  return raw as Record<string, unknown>;
+  if (raw == null || isBlankString(raw)) return {};
+  const unwrapped = unwrapKilnEnvelope(raw, "kilnPrepare");
+  if (unwrapped == null || isBlankString(unwrapped)) return {};
+  return unwrapped as Record<string, unknown>;
 }
 
 export function prepareKilnToolArgs(raw: unknown): Record<string, unknown> {
-  if (!isPlainObject(raw)) return raw as Record<string, unknown>;
-  const next: Record<string, unknown> = { ...raw };
+  const unwrapped = unwrapKilnEnvelope(raw, "kilnTool");
+  if (!isPlainObject(unwrapped)) return unwrapped as Record<string, unknown>;
+  let next: Record<string, unknown> = { ...unwrapped };
+  if (next.name === undefined && Object.keys(next).length === 1 && "args" in next) {
+    const nested = parseJsonObject(next.args);
+    if (nested && typeof nested.name === "string" && kilnToolTargetNames.has(nested.name.trim())) {
+      next = { ...nested };
+    }
+  }
+  if (next.name === undefined) {
+    for (const aliasKey of kilnNameAliasKeys) {
+      const value = next[aliasKey];
+      if (typeof value === "string" && kilnToolTargetNames.has(value.trim())) {
+        next.name = value.trim();
+        delete next[aliasKey];
+        break;
+      }
+    }
+  }
   if (typeof next.name === "string" && next.name.trim()) next.name = next.name.trim();
+  if (next.args === null || isBlankString(next.args)) delete next.args;
+  if (next.args === undefined) {
+    const extraKeys = Object.keys(next).filter(key => key !== "name");
+    if (extraKeys.length === 1 && (kilnArgsAliasKeys as readonly string[]).includes(extraKeys[0]!)) {
+      const aliasKey = extraKeys[0]!;
+      next.args = next[aliasKey];
+      delete next[aliasKey];
+    } else if (extraKeys.length > 0 && typeof next.name === "string" && kilnOperationNameSet.has(next.name)) {
+      const flattenedArgs: Record<string, unknown> = {};
+      for (const key of extraKeys) {
+        flattenedArgs[key] = next[key];
+        delete next[key];
+      }
+      next.args = flattenedArgs;
+    }
+  }
   if (next.args === null || isBlankString(next.args)) {
     delete next.args;
   } else if (typeof next.args === "string") {
-    const trimmed = next.args.trim();
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (isPlainObject(parsed)) next.args = parsed;
-      } catch { /* 非法 JSON 字符串原样保留，交由参数校验明确报错。 */ }
-    }
+    const parsed = parseJsonObject(next.args);
+    if (parsed) next.args = parsed;
   }
   return next;
 }
 
+const placeholderProgramIds = new Set(["00000000-0000-0000-0000-000000000000", "null", "undefined", "none"]);
+
 export function prepareKilnExportArgs(raw: unknown): Record<string, unknown> {
-  if (!isPlainObject(raw)) return raw as Record<string, unknown>;
-  const next: Record<string, unknown> = { ...raw };
+  const unwrapped = unwrapKilnEnvelope(raw, "kilnExport");
+  if (!isPlainObject(unwrapped)) return unwrapped as Record<string, unknown>;
+  const next: Record<string, unknown> = { ...unwrapped };
   if (next.name === null || isBlankString(next.name)) delete next.name;
-  if (next.programId === null || isBlankString(next.programId)) delete next.programId;
+  if (next.programId === null || isBlankString(next.programId)) {
+    delete next.programId;
+  } else if (typeof next.programId === "string") {
+    const trimmed = next.programId.trim();
+    if (placeholderProgramIds.has(trimmed.toLowerCase())) delete next.programId;
+    else next.programId = trimmed;
+  }
   return next;
 }
 
