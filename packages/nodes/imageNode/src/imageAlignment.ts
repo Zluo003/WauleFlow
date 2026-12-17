@@ -9,31 +9,42 @@ export const imageAlignmentTool: MediaTool = { id: "alignReference", modelId: "x
 
 interface Point { x: number; y: number; vector: Float32Array }
 interface Match { a: Point; b: Point }
-function tensorFloats(tensor: LocalModelTensor | undefined, shape: string) {
-  if (tensor?.type !== "float32" || tensor.dims.join(",") !== shape) throw new Error("XFeat 特征图尺寸无效");
+function tensorFloats(tensor: LocalModelTensor | undefined, dims: readonly number[]) {
+  if (tensor?.type !== "float32" || tensor.dims.length !== dims.length || dims.some((v, i) => v !== tensor.dims[i])) {
+    throw new Error("XFeat 特征图尺寸无效");
+  }
+  const count = dims.reduce((a, b) => a * b, 1);
   const bytes = unpackLocalTensor(tensor);
-  return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  if (bytes.byteLength !== count * 4) throw new Error("XFeat 特征图数据不完整");
+  const values = new Float32Array(bytes.buffer, bytes.byteOffset, count);
+  for (let i = 0; i < count; i++) if (!Number.isFinite(values[i])) throw new Error("XFeat 返回了无效的特征值");
+  return values;
 }
 async function features(image: ImageBitmap, context: MediaToolContext) {
   const canvas = document.createElement("canvas");
   canvas.width = 640; canvas.height = 480;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("无法读取图像");
-  ctx.drawImage(image, 0, 0, 640, 480);
-  const pixels = ctx.getImageData(0, 0, 640, 480).data;
+  let pixels: Uint8ClampedArray;
+  try {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("无法读取图像");
+    ctx.drawImage(image, 0, 0, 640, 480);
+    pixels = ctx.getImageData(0, 0, 640, 480).data;
+  } finally { canvas.width = canvas.height = 0; }
   const area = 640 * 480, rgb = new Float32Array(area * 3);
   for (let c = 0; c < 3; c++) for (let i = 0; i < area; i++) rgb[c * area + i] = pixels[4 * i + c]! / 255;
   const { outputs } = await context.model.run({ id: "xfeat", inputs: { image: packLocalTensor("float32", [1, 3, 480, 640], rgb) } }, context.signal);
-  const desc = tensorFloats(outputs.descriptor_map, "1,64,60,80"), logits = tensorFloats(outputs.keypoint_logits, "1,65,60,80");
-  const reliability = tensorFloats(outputs.reliability, "1,1,60,80");
+  const desc = tensorFloats(outputs.descriptor_map, [1, 64, 60, 80]), logits = tensorFloats(outputs.keypoint_logits, [1, 65, 60, 80]);
+  const reliability = tensorFloats(outputs.reliability, [1, 1, 60, 80]);
   const cells = 60 * 80, candidates = [];
   for (let i = 0; i < cells; i++) {
     let best = 0;
     for (let j = 1; j < 64; j++) if (logits[j * cells + i]! > logits[best * cells + i]!) best = j;
+    const peak = Math.max(logits[best * cells + i]!, logits[64 * cells + i]!);
     let sum = 0;
-    for (let j = 0; j < 65; j++) sum += Math.exp(logits[j * cells + i]! - logits[best * cells + i]!);
-    const score = reliability[i]! / sum;
-    if (1 / sum > 0.05 && score > 0.005) candidates.push({ i, best, score });
+    for (let j = 0; j < 65; j++) sum += Math.exp(logits[j * cells + i]! - peak);
+    const prob = Math.exp(logits[best * cells + i]! - peak) / sum;
+    const score = reliability[i]! * prob;
+    if (prob > 0.05 && score > 0.005) candidates.push({ i, best, score });
   }
   return candidates.sort((a, b) => b.score - a.score).slice(0, 384).map(({ i, best }) => {
     const vector = new Float32Array(64);
@@ -71,7 +82,9 @@ function fit(pairs: Match[]) {
     const x = a.x - ax, y = a.y - ay;
     dot += x * (b.x - bx) + y * (b.y - by); cross += x * (b.y - by) - y * (b.x - bx); sum += x * x + y * y;
   }
-  const c = dot / sum, s = cross / sum;
+  if (!(sum > 1e-6)) return;
+  const c = dot / sum, s = cross / sum, scale = Math.hypot(c, s);
+  if (!Number.isFinite(scale) || scale < 0.1 || scale > 10) return;
   return { c, s, dx: bx - c * ax + s * ay, dy: by - s * ax - c * ay };
 }
 
@@ -89,18 +102,24 @@ export async function runImageAlignment(context: MediaToolContext) {
     const tolerance = Math.max(3, Math.hypot(reference.width, reference.height) / 130) ** 2;
     // ACT: 两点确定平移、旋转及一致缩放。对前 48 个互相匹配的特征完整枚举，避免重复纹理支配变换。
     for (let i = 0; i < Math.min(matches.length, 48); i++) for (let j = 0; j < i; j++) {
-      const { c, s, dx, dy } = fit([matches[i]!, matches[j]!]);
+      const transform = fit([matches[i]!, matches[j]!]);
+      if (!transform) continue;
+      const { c, s, dx, dy } = transform;
       const valid = matches.filter(({ a, b }) => (c * a.x - s * a.y + dx - b.x) ** 2 + (s * a.x + c * a.y + dy - b.y) ** 2 <= tolerance);
       if (valid.length > inliers.length) inliers = valid;
     }
-    if (inliers.length < 5 || inliers.length < matches.length / 4) throw new Error("可靠的共同特征不足，请选择视角更接近的参考图");
-    const { c, s, dx, dy } = fit(inliers);
+    const finalTransform = inliers.length >= 5 && inliers.length >= matches.length / 4 ? fit(inliers) : undefined;
+    if (!finalTransform) throw new Error("可靠的共同特征不足，请选择视角更接近的参考图");
+    const { c, s, dx, dy } = finalTransform;
     const canvas = document.createElement("canvas");
-    canvas.width = reference.width; canvas.height = reference.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("无法创建对齐画面");
-    ctx.setTransform(c, s, -s, c, dx, dy); ctx.drawImage(image, 0, 0);
-    const png = await new Promise<Blob>((resolve, reject) => canvas.toBlob(data => data ? resolve(data) : reject(new Error("图片编码失败")), "image/png"));
+    let png: Blob;
+    try {
+      canvas.width = reference.width; canvas.height = reference.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("无法创建对齐画面");
+      ctx.setTransform(c, s, -s, c, dx, dy); ctx.drawImage(image, 0, 0);
+      png = await new Promise<Blob>((resolve, reject) => canvas.toBlob(data => data ? resolve(data) : reject(new Error("图片编码失败")), "image/png"));
+    } finally { canvas.width = canvas.height = 0; }
     context.signal.throwIfAborted();
     const path = context.outputDirectory + "/aligned.png";
     await context.workspace.write(path, png, true);

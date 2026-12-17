@@ -8,6 +8,6 @@ export function configureModelRunners(resolve?: ResolveModelRunner) {
 }
 
 export function getDeploymentModelRunner({ id, version, fileName, sha256 }: Parameters<ResolveModelRunner>[0]) {
-  if (id === "onnxRuntime" || id === "directMl" || id === "whisperRuntime") return;
+  if (id === "onnxRuntime" || id === "directMl") return;
   return resolveDeploymentRunner?.({ id, version, fileName, sha256 });
 }

@@ -135,9 +135,8 @@ export async function getStatus(): Promise<LocalModelsStatus> {
     const { id, name, displayName, description, owner, version, fileName, size, sources } = asset;
     const installed = installedIds.has(id);
     const onnx = fileName.toLowerCase().endsWith(".onnx");
-    const native = id === "deepFilterNet" || id === "whisper";
+    const native = id === "deepFilterNet";
     const requiredAssetIds = onnx && !remoteIds.has(id) ? [runtimeAsset.id] : [];
-    if (id === "whisper" && !remoteIds.has(id) && !Bun.which("whisper-cli")) requiredAssetIds.push("whisperRuntime");
     if (id === "handPose" && !remoteIds.has("palmDetection")) requiredAssetIds.push("palmDetection");
     if (id === "ppOcrV5Rec" && !remoteIds.has("ppOcrV5Det")) requiredAssetIds.push("ppOcrV5Det");
     if (requiredAssetIds.some(dep => dep === "palmDetection" || dep === "ppOcrV5Det") && !requiredAssetIds.includes(runtimeAsset.id)) requiredAssetIds.push(runtimeAsset.id);
@@ -175,8 +174,9 @@ async function* streamAsset(source: ModelAsset["sources"][number], size: number,
   for (let redirects = 0; redirects <= 5; redirects++) {
     const address = new URL(url);
     const hubRedirect = modelHub && (address.hostname === "huggingface.co" || address.hostname.endsWith(".hf.co") || address.hostname.endsWith(".huggingface.co"));
-    const modelScopeCdn = source.id === "modelScope" && /^cdn-lfs-[a-z]+-\d+\.modelscope\.cn$/.test(address.hostname);
-    const githubCdn = ["github", "ghfast", "ghproxy"].includes(source.id) && ["github.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com", "media.githubusercontent.com"].includes(address.hostname);
+    const modelScopeCdn = source.id === "modelScope" && /^cdn-lfs(?:-[a-z]+-\d+)?\.modelscope\.cn$/.test(address.hostname);
+    const githubCdn = ["github", "ghProxyCom", "ghProxyOrg", "ghfast", "ghproxy"].includes(source.id)
+      && ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "raw.githubusercontent.com", "media.githubusercontent.com", "codeload.github.com"].includes(address.hostname);
     if (address.protocol !== "https:" || address.username || address.password || address.port || (address.origin !== origin.origin && !hubRedirect && !modelScopeCdn && !githubCdn)) break;
     const response = await fetch(address, { redirect: "manual", credentials: "omit", signal });
     const location = response.headers.get("location");
@@ -256,6 +256,6 @@ export async function installModel(id: string | undefined, input: string | Async
   } finally {
     installing.delete(asset.id);
     notifyModelChange(asset.id);
-    if (temporary) await unlink(tempPath);
+    if (temporary) await unlink(tempPath).catch(() => {});
   }
 }

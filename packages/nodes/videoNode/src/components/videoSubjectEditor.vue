@@ -66,7 +66,7 @@ watch(video, (el, _, onCleanup) => {
 function loaded(event: Event) { clearPreview(); video.value = event.target as HTMLVideoElement; }
 async function inspect() {
   const el = video.value;
-  if (!el || pending.value) return;
+  if (!el || pending.value || el.readyState < 2 || el.seeking || !el.videoWidth || !el.videoHeight) return;
   if (sample.value) { showResult.value = !showResult.value; return; }
   el.pause();
   const ctl = new AbortController();
@@ -98,7 +98,8 @@ watch([sample, options, canvas], ([data, value, surface]) => {
   if (!data || !surface) return;
   try {
     const size = value.operation === "reframe" ? getSubjectFrameSize(data.width, data.height, value.aspect) : data;
-    const scaled = value.operation === "blurBackground" ? { ...value, radius: Math.max(2, Math.round(value.radius * data.width / video.value!.videoWidth)) } : value;
+    const sourceWidth = video.value?.videoWidth || data.width;
+    const scaled = value.operation === "blurBackground" ? { ...value, radius: Math.max(2, Math.round(value.radius * data.width / sourceWidth)) } : value;
     const frame = createSubjectRenderer(data.width, data.height, scaled)(data.frame, data.mask);
     surface.width = size.width; surface.height = size.height;
     const ctx = surface.getContext("2d");

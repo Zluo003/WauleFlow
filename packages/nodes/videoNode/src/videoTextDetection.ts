@@ -9,16 +9,27 @@ export function pixelRect(width: number, height: number, area: PercentRect): Pix
 }
 
 export function imageTensor(frame: Uint8Array | Uint8ClampedArray, width: number, height: number, rect: PixelRect, w: number, h: number,
-  normalize: "imagenet" | "symmetric", channels = 3, paddedWidth = w) {
+  normalize: "imagenet" | "symmetric", channels = 3, paddedWidth = w, order: "bgr" | "rgb" = "bgr", padColor?: readonly [number, number, number]) {
   const plane = paddedWidth * h, values = new Float32Array(3 * plane);
   const means = [0.485, 0.456, 0.406], deviations = [0.229, 0.224, 0.225];
+  const pad = padColor ?? [0, 0, 0];
   for (let y = 0; y < h; y++) {
-    const sy = rect.y + Math.min(rect.h - 1, Math.floor((y + 0.5) * rect.h / h));
+    const fy = (y + 0.5) * rect.h / h - 0.5;
+    const iy = Math.floor(fy), wy = Math.max(0, Math.min(1, fy - iy));
+    const y0 = rect.y + Math.max(0, Math.min(rect.h - 1, iy));
+    const y1 = rect.y + Math.max(0, Math.min(rect.h - 1, iy + 1));
     for (let x = 0; x < w; x++) {
-      const sx = rect.x + Math.min(rect.w - 1, Math.floor((x + 0.5) * rect.w / w));
+      const fx = (x + 0.5) * rect.w / w - 0.5;
+      const ix = Math.floor(fx), wx = Math.max(0, Math.min(1, fx - ix));
+      const x0 = rect.x + Math.max(0, Math.min(rect.w - 1, ix));
+      const x1 = rect.x + Math.max(0, Math.min(rect.w - 1, ix + 1));
       for (let c = 0; c < 3; c++) {
-        const bgr = sx < 0 || sx >= width || sy < 0 || sy >= height ? 0 : frame[(sy * width + sx) * channels + 2 - c]! / 255;
-        values[c * plane + y * paddedWidth + x] = normalize === "imagenet" ? (bgr - means[c]!) / deviations[c]! : bgr * 2 - 1;
+        const channel = order === "rgb" ? c : 2 - c;
+        const at = (px: number, py: number) => (px < 0 || px >= width || py < 0 || py >= height ? pad[channel]! : frame[(py * width + px) * channels + channel]!) / 255;
+        const top = at(x0, y0) * (1 - wx) + at(x1, y0) * wx;
+        const bottom = at(x0, y1) * (1 - wx) + at(x1, y1) * wx;
+        const sample = top * (1 - wy) + bottom * wy;
+        values[c * plane + y * paddedWidth + x] = normalize === "imagenet" ? (sample - means[c]!) / deviations[c]! : sample * 2 - 1;
       }
     }
   }
@@ -29,7 +40,25 @@ export function floats(tensor: LocalModelTensor | undefined) {
   if (tensor?.type !== "float32") throw new Error("模型输出格式无效");
   const bytes = unpackLocalTensor(tensor);
   if (bytes.byteLength !== tensor.dims.reduce((a, b) => a * b, 4)) throw new Error("模型输出数据不完整");
-  return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  const values = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i]!)) throw new Error("模型输出包含无效数值");
+  return values;
+}
+
+export function sameTextLine(a: PixelRect, b: PixelRect) {
+  const overlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  const shorter = Math.max(1, Math.min(a.h, b.h));
+  return overlap >= shorter * 0.5 || Math.abs((a.y + a.h / 2) - (b.y + b.h / 2)) < shorter * 0.5;
+}
+
+function sortTextBoxes(boxes: PixelRect[]) {
+  const rows: PixelRect[][] = [];
+  for (const box of [...boxes].sort((a, b) => (a.y + a.h / 2) - (b.y + b.h / 2) || a.x - b.x)) {
+    const row = rows.find(group => sameTextLine(group[0]!, box));
+    if (row) row.push(box);
+    else rows.push([box]);
+  }
+  return rows.flatMap(row => row.sort((a, b) => a.x - b.x));
 }
 
 export async function detectSubtitleLines(frame: Uint8Array | Uint8ClampedArray, width: number, height: number, area: PercentRect,
@@ -61,5 +90,5 @@ export async function detectSubtitleLines(frame: Uint8Array | Uint8ClampedArray,
     boxes.push({ x: rect.x + x, y: rect.y + y, w: Math.min(rect.w, Math.ceil((right + pad + 1) * rect.w / w)) - x,
       h: Math.min(rect.h, Math.ceil((bottom + pad + 1) * rect.h / h)) - y });
   }
-  return boxes.sort((a, b) => a.y - b.y || a.x - b.x);
+  return sortTextBoxes(boxes);
 }

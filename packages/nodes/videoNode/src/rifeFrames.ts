@@ -5,6 +5,8 @@ const timestep = packLocalTensor("float32", [1, 1, 1, 1], new Float32Array([0.5]
 
 export async function interpolateFramePair(first: Uint8Array, second: Uint8Array, width: number, height: number,
   run: LocalModelClient["run"], signal: AbortSignal) {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1
+    || first.length !== width * height * 3 || second.length !== width * height * 3) throw new Error("补帧需要完整的 RGB 视频帧");
   const middle = new Uint8Array(width * height * 3);
   // 两个 RGB 张量共用推理请求的容量上限。较大的画面保留相邻块的上下文，只写回中心区域。
   const single = Math.ceil(width / 64) * 64 * Math.ceil(height / 64) * 64 * 24 + 4 <= localModelTensorBytes;
@@ -21,7 +23,7 @@ export async function interpolateFramePair(first: Uint8Array, second: Uint8Array
           const start = Math.min(top + row, bottom - 1) * width;
           for (let col = 0; col < w; col++) {
             const src = 3 * (start + Math.min(left + col, right - 1)), dst = row * w + col;
-            for (let c = 0; c < 3; c++) values[c * area + dst] = pixels[src + c] / 255;
+            for (let c = 0; c < 3; c++) values[c * area + dst] = pixels[src + c]! / 255;
           }
         }
         return packLocalTensor("float32", [1, 3, h, w], values);
@@ -31,11 +33,16 @@ export async function interpolateFramePair(first: Uint8Array, second: Uint8Array
       const frame = result.outputs.frame;
       if (!frame || frame.type !== "float32" || frame.dims.join(",") !== [1, 3, h, w].join(",")) throw new Error("补帧模型返回的画面尺寸无效");
       const bytes = unpackLocalTensor(frame);
+      if (bytes.byteLength !== area * 12) throw new Error("补帧模型返回的数据不完整");
       const values = new Float32Array(bytes.buffer, bytes.byteOffset, area * 3);
       for (let row = y; row < Math.min(y + stepY, height); row++) {
         for (let col = x; col < Math.min(x + stepX, width); col++) {
           const src = (row - top) * w + col - left, dst = (row * width + col) * 3;
-          for (let c = 0; c < 3; c++) middle[dst + c] = Math.round(255 * Math.min(1, Math.max(0, values[c * area + src])));
+          for (let c = 0; c < 3; c++) {
+            const value = values[c * area + src]!;
+            if (!Number.isFinite(value)) throw new Error("补帧模型返回了无效的像素");
+            middle[dst + c] = Math.round(255 * Math.min(1, Math.max(0, value)));
+          }
         }
       }
     }

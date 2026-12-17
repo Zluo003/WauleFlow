@@ -38,13 +38,24 @@ export async function runDeepFilterNet(request: LocalModelRunRequest, signal?: A
     const result = await readFile(join(temporary, "out", "input.wav"));
     const length = frames * channels * 2;
     if (result.toString("ascii", 0, 4) === "RIFF" && result.toString("ascii", 8, 12) === "WAVE") {
+      let validFormat = false;
+      let pcmSlice: Uint8Array | undefined;
       for (let offset = 12; offset + 8 <= result.length;) {
+        const chunkId = result.toString("ascii", offset, offset + 4);
         const size = result.readUInt32LE(offset + 4), start = offset + 8;
         if (size > result.length - start) break;
-        if (result.toString("ascii", offset, offset + 4) === "data" && size >= length) {
-          return { provider: "DeepFilterNet CPU", outputs: { enhanced: packLocalTensor("int16", [frames, channels], result.subarray(start, start + length)) } };
+        if (chunkId === "fmt " && size >= 16) {
+          validFormat = result.readUInt16LE(start) === 1
+            && result.readUInt16LE(start + 2) === channels
+            && result.readUInt32LE(start + 4) === 48000
+            && result.readUInt16LE(start + 14) === 16;
+        } else if (chunkId === "data" && size >= length) {
+          pcmSlice = result.subarray(start, start + length);
         }
         offset = start + size + size % 2;
+      }
+      if (validFormat && pcmSlice) {
+        return { provider: "DeepFilterNet CPU", outputs: { enhanced: packLocalTensor("int16", [frames, channels], pcmSlice) } };
       }
     }
     throw new Error("对白降噪未生成完整音轨");

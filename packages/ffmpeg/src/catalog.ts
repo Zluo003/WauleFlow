@@ -24,14 +24,6 @@ export const downloadSources = [
     urlPrefix: "https://gh-proxy.org/https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/",
   },
   {
-    id: "ghFast",
-    label: "GHFast 加速",
-    description: "第三方 GitHub 加速渠道，下载后会验证文件完整性",
-    available: true,
-    homepage: "https://ghfast.top/",
-    urlPrefix: "https://ghfast.top/https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/",
-  },
-  {
     id: "ghProxyNet",
     label: "GHProxy.net 加速",
     description: "第三方 GitHub 加速渠道，下载后会验证文件完整性",

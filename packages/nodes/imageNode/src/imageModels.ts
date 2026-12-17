@@ -81,29 +81,40 @@ export async function estimateImageMap(context: Pick<MediaToolContext, "model" |
   const w = depth ? Math.max(14, Math.round(width * scale / 14) * 14) : 1024;
   const h = depth ? Math.max(14, Math.round(height * scale / 14) * 14) : 1024;
   const input = surface(w, h);
-  input.drawImage(image, 0, 0, w, h);
-  const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
-  const rgb = planarRgb(input.getImageData(0, 0, w, h).data, (value, c) => depth ? (value / 255 - mean[c]!) / std[c]! : value / 255);
-  const tensor = packLocalTensor("float32", [1, 3, h, w], rgb);
-  const map = depth
-    ? await infer(context, id, { pixel_values: tensor }, "predicted_depth", "float32", [1, h, w])
-    : await infer(context, id, { input: tensor }, "output", "float32", [1, 1, h, w]);
-  let min = Infinity, max = -Infinity;
-  for (const value of map) { min = Math.min(value, min); max = Math.max(value, max); }
-  if (!Number.isFinite(min) || !Number.isFinite(max)) throw new Error("模型返回了无效的像素");
-  const pixels = input.createImageData(w, h);
-  for (let i = 0; i < map.length; i++) {
-    const value = 255 * (max > min ? (map[i]! - min) / (max - min) : depth ? 0 : Math.max(0, Math.min(1, min)));
-    const gray = depth && direction === "farWhite" ? 255 - value : value;
-    pixels.data[i * 4] = pixels.data[i * 4 + 1] = pixels.data[i * 4 + 2] = depth ? gray : 255;
-    pixels.data[i * 4 + 3] = depth ? 255 : value;
+  let target: CanvasRenderingContext2D | undefined;
+  try {
+    input.drawImage(image, 0, 0, w, h);
+    const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+    const rgb = planarRgb(input.getImageData(0, 0, w, h).data, (value, c) => depth ? (value / 255 - mean[c]!) / std[c]! : value / 255);
+    const tensor = packLocalTensor("float32", [1, 3, h, w], rgb);
+    const map = depth
+      ? await infer(context, id, { pixel_values: tensor }, "predicted_depth", "float32", [1, h, w])
+      : await infer(context, id, { input: tensor }, "output", "float32", [1, 1, h, w]);
+    let min = Infinity, max = -Infinity;
+    for (const value of map) { min = Math.min(value, min); max = Math.max(value, max); }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) throw new Error("模型返回了无效的像素");
+    // ORMBG 末尾已含 Sigmoid 概率；仅在同时具备明确背景与前景时轻度归一化，避免无主体纯背景被拉出噪点或纯前景抠洞。
+    const stretch = depth ? max > min : min < 0.2 && max > 0.8;
+    const pixels = input.createImageData(w, h);
+    for (let i = 0; i < map.length; i++) {
+      const normalized = stretch ? (map[i]! - min) / (max - min) : depth ? 0 : Math.max(0, Math.min(1, map[i]!));
+      const value = 255 * normalized;
+      const gray = depth && direction === "farWhite" ? 255 - value : value;
+      pixels.data[i * 4] = pixels.data[i * 4 + 1] = pixels.data[i * 4 + 2] = depth ? gray : 255;
+      pixels.data[i * 4 + 3] = depth ? 255 : value;
+    }
+    input.putImageData(pixels, 0, 0);
+    target = surface(width, height);
+    target.drawImage(image, 0, 0);
+    target.globalCompositeOperation = depth ? "source-in" : "destination-in";
+    target.drawImage(input.canvas, 0, 0, width, height);
+    return target.canvas;
+  } catch (error) {
+    if (target) target.canvas.width = target.canvas.height = 0;
+    throw error;
+  } finally {
+    input.canvas.width = input.canvas.height = 0;
   }
-  input.putImageData(pixels, 0, 0);
-  const target = surface(width, height);
-  target.drawImage(image, 0, 0);
-  target.globalCompositeOperation = depth ? "source-in" : "destination-in";
-  target.drawImage(input.canvas, 0, 0, width, height);
-  return target.canvas;
 }
 
 async function repair(context: MediaToolContext, image: ImageBitmap) {
@@ -113,14 +124,19 @@ async function repair(context: MediaToolContext, image: ImageBitmap) {
   mask.src = maskUrl;
   await mask.decode();
   const selection = surface(mask.naturalWidth, mask.naturalHeight);
-  selection.drawImage(mask, 0, 0);
-  const { width, height } = selection.canvas;
-  const alpha = selection.getImageData(0, 0, width, height).data;
-  let left = width, top = height, right = -1, bottom = -1;
-  for (let i = 0; i < alpha.length / 4; i++) {
-    if (!alpha[i * 4 + 3]) continue;
-    const x = i % width, y = Math.floor(i / width);
-    left = Math.min(left, x); right = Math.max(right, x); top = Math.min(top, y); bottom = Math.max(bottom, y);
+  let width: number, height: number, left: number, top: number, right: number, bottom: number;
+  try {
+    selection.drawImage(mask, 0, 0);
+    ({ width, height } = selection.canvas);
+    const alpha = selection.getImageData(0, 0, width, height).data;
+    left = width; top = height; right = -1; bottom = -1;
+    for (let i = 0; i < alpha.length / 4; i++) {
+      if (!alpha[i * 4 + 3]) continue;
+      const x = i % width, y = Math.floor(i / width);
+      left = Math.min(left, x); right = Math.max(right, x); top = Math.min(top, y); bottom = Math.max(bottom, y);
+    }
+  } finally {
+    selection.canvas.width = selection.canvas.height = 0;
   }
   if (right < left || bottom < top) throw new Error("请先涂抹要修复的区域");
   const sx = image.width / width, sy = image.height / height;
@@ -131,29 +147,37 @@ async function repair(context: MediaToolContext, image: ImageBitmap) {
   const scale = Math.min(1, 1024 / Math.max(cw, ch));
   const w = Math.max(1, Math.round(cw * scale)), h = Math.max(1, Math.round(ch * scale));
   const crop = surface(w, h);
-  crop.drawImage(image, x, y, cw, ch, 0, 0, w, h);
-  const rgb = planarRgb(crop.getImageData(0, 0, w, h).data);
-  crop.clearRect(0, 0, w, h);
-  crop.drawImage(mask, x / sx, y / sy, cw / sx, ch / sy, 0, 0, w, h);
-  const maskData = crop.getImageData(0, 0, w, h).data;
-  // MI-GAN 的 uint8 蒙版白色表示保留，黑色表示修复。
-  const keep = Uint8Array.from({ length: w * h }, (_, i) => maskData[4 * i + 3] ? 0 : 255);
-  const out = await infer(context, "migan", {
-    image: packLocalTensor("uint8", [1, 3, h, w], rgb), mask: packLocalTensor("uint8", [1, 1, h, w], keep),
-  }, "result", "uint8", [1, 3, h, w]);
-  const patch = crop.createImageData(w, h);
-  for (let i = 0; i < w * h; i++) {
-    for (let c = 0; c < 3; c++) patch.data[i * 4 + c] = out[c * w * h + i]!;
-    patch.data[i * 4 + 3] = 255;
+  let target: CanvasRenderingContext2D | undefined;
+  try {
+    crop.drawImage(image, x, y, cw, ch, 0, 0, w, h);
+    const rgb = planarRgb(crop.getImageData(0, 0, w, h).data);
+    crop.clearRect(0, 0, w, h);
+    crop.drawImage(mask, x / sx, y / sy, cw / sx, ch / sy, 0, 0, w, h);
+    const maskData = crop.getImageData(0, 0, w, h).data;
+    // MI-GAN 的 uint8 蒙版白色表示保留，黑色表示修复。
+    const keep = Uint8Array.from({ length: w * h }, (_, i) => maskData[4 * i + 3] ? 0 : 255);
+    const out = await infer(context, "migan", {
+      image: packLocalTensor("uint8", [1, 3, h, w], rgb), mask: packLocalTensor("uint8", [1, 1, h, w], keep),
+    }, "result", "uint8", [1, 3, h, w]);
+    const patch = crop.createImageData(w, h);
+    for (let i = 0; i < w * h; i++) {
+      for (let c = 0; c < 3; c++) patch.data[i * 4 + c] = out[c * w * h + i]!;
+      patch.data[i * 4 + 3] = 255;
+    }
+    crop.putImageData(patch, 0, 0);
+    target = surface(image.width, image.height);
+    target.drawImage(crop.canvas, x, y, cw, ch);
+    target.globalCompositeOperation = "destination-in";
+    target.drawImage(mask, 0, 0, image.width, image.height);
+    target.globalCompositeOperation = "destination-over";
+    target.drawImage(image, 0, 0);
+    return target.canvas;
+  } catch (error) {
+    if (target) target.canvas.width = target.canvas.height = 0;
+    throw error;
+  } finally {
+    crop.canvas.width = crop.canvas.height = 0;
   }
-  crop.putImageData(patch, 0, 0);
-  const target = surface(image.width, image.height);
-  target.drawImage(crop.canvas, x, y, cw, ch);
-  target.globalCompositeOperation = "destination-in";
-  target.drawImage(mask, 0, 0, image.width, image.height);
-  target.globalCompositeOperation = "destination-over";
-  target.drawImage(image, 0, 0);
-  return target.canvas;
 }
 
 async function encodeCanvas(canvas: HTMLCanvasElement) {

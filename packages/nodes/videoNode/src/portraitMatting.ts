@@ -42,17 +42,28 @@ export function createPortraitMatting(width: number, height: number, mode: "tran
     const foreground = mode === "transparent" ? outputPlane(tensors.fgr, 3, w, h) : undefined;
     for (const [i, key] of (["r1i", "r2i", "r3i", "r4i"] as const).entries()) {
       const next = tensors[`r${i + 1}o`];
-      if (next?.type !== "float32" || next.dims.length !== 4 || next.dims[0] !== 1) throw new Error("人像抠像模型未返回连续帧状态");
+      if (next?.type !== "float32" || next.dims.length !== 4 || next.dims[0] !== 1 || next.dims.some(axis => !Number.isSafeInteger(axis) || axis < 1)) {
+        throw new Error("人像抠像模型未返回连续帧状态");
+      }
       state[key] = next;
     }
     const pixels = new Uint8ClampedArray(width * height * (foreground ? 4 : 1));
     // 在缩小图上取得前景与原色的差值，再放大这一修正，保留原始分辨率的头发和衣物纹理。
-    if (foreground && !originalSize) for (let i = 0; i < foreground.length; i++) foreground[i] = foreground[i]! - input[i]!;
+    if (foreground) {
+      for (let i = 0; i < foreground.length; i++) {
+        if (!Number.isFinite(foreground[i]!)) throw new Error("人像抠像模型返回了无效的前景像素");
+        if (!originalSize) foreground[i] = foreground[i]! - input[i]!;
+      }
+    }
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
       const i = y * width + x, a = originalSize ? alpha[i]! : sample(alpha, w, ux, uy, x, y, 1, 0);
       if (!Number.isFinite(a)) throw new Error("人像抠像模型返回了无效的透明度");
       if (foreground) {
-        for (let c = 0; c < 3; c++) pixels[i * 4 + c] = originalSize ? foreground[c * area + i]! * 255 : frame[i * 3 + c]! + 255 * sample(foreground, w, ux, uy, x, y, 1, c * area);
+        for (let c = 0; c < 3; c++) {
+          const value = originalSize ? foreground[c * area + i]! * 255 : frame[i * 3 + c]! + 255 * sample(foreground, w, ux, uy, x, y, 1, c * area);
+          if (!Number.isFinite(value)) throw new Error("人像抠像模型返回了无效的前景像素");
+          pixels[i * 4 + c] = value;
+        }
         pixels[i * 4 + 3] = 255 * a;
       } else pixels[i] = 255 * a;
     }

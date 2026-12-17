@@ -36,31 +36,71 @@ async function enhance(file: AudioFile, target: AudioFile, signal: AbortSignal, 
     const { outputs } = await runLocalModel({ id: "deepFilterNet", inputs: { audio: packLocalTensor("int16", [right - left, 2], samples) }, outputs: ["enhanced"] }, signal);
     const result = outputs.enhanced;
     if (result?.type !== "int16" || result.dims.join(",") !== [right - left, 2].join(",")) throw new Error("对白降噪模型返回的音轨尺寸无效");
-    await target.writeFile(unpackLocalTensor(result).subarray((start - left) * 4, (end - left) * 4));
+    const resultBytes = unpackLocalTensor(result);
+    if (resultBytes.byteLength !== (right - left) * 4) throw new Error("对白降噪模型返回的音轨尺寸无效");
+    await target.writeFile(resultBytes.subarray((start - left) * 4, (end - left) * 4));
     progress(end, frames);
+  }
+}
+
+function readFiniteFloats(tensor: LocalModelTensor | undefined, expectedCount: number, errorMessage: string) {
+  if (tensor?.type !== "float32") throw new Error(errorMessage);
+  const bytes = unpackLocalTensor(tensor);
+  if (bytes.byteLength !== expectedCount * 4) throw new Error(errorMessage);
+  const values = new Float32Array(bytes.buffer, bytes.byteOffset, expectedCount);
+  for (let i = 0; i < expectedCount; i++) {
+    if (!Number.isFinite(values[i]!)) throw new Error(errorMessage);
+  }
+  return values;
+}
+
+// 对剪辑切点施加 8 ms 线性微淡入/淡出，消除硬切拼接的咔哒声。
+function applyEdgeFade(bytes: Uint8Array, chunkStartFrame: number, rangeStartFrame: number, rangeEndFrame: number, fadeIn: boolean, fadeOut: boolean) {
+  const fadeFrames = Math.min(384, Math.floor((rangeEndFrame - rangeStartFrame) / 2));
+  if (!fadeFrames) return;
+  const chunkFrames = bytes.byteLength / 4;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < chunkFrames; i++) {
+    const frame = chunkStartFrame + i;
+    let gain = 1;
+    if (fadeIn && frame < rangeStartFrame + fadeFrames) gain = Math.min(gain, (frame - rangeStartFrame + 1) / (fadeFrames + 1));
+    if (fadeOut && frame >= rangeEndFrame - fadeFrames) gain = Math.min(gain, (rangeEndFrame - frame) / (fadeFrames + 1));
+    if (gain < 1) {
+      const offset = i * 4;
+      view.setInt16(offset, Math.round(view.getInt16(offset, true) * gain), true);
+      view.setInt16(offset + 2, Math.round(view.getInt16(offset + 2, true) * gain), true);
+    }
   }
 }
 
 async function tighten(file: AudioFile, voice: AudioFile, target: AudioFile, pauseMs: number, signal: AbortSignal, progress: Progress) {
   const sampleCount = (await voice.stat()).size / 4, stereoBytes = (await file.stat()).size;
+  if (!Number.isSafeInteger(sampleCount) || !sampleCount || stereoBytes % 4) throw new Error("未能读取有效的音频采样");
+  const totalStereoFrames = stereoBytes / 4;
   const frames = Math.ceil(sampleCount / 512);
   const ranges: [number, number][] = [];
   let previous = new Float32Array(64);
   let hidden = packLocalTensor("float32", [1, 1, 128], new Float32Array(128)), cell = hidden;
   let start = -1, quiet = -1;
   function closeSpeech(end: number) {
-    if (end - start >= 5) ranges.push([Math.max(0, start - 3), Math.min(frames, end + 3)]);
+    if (end - start >= 5) {
+      const from = Math.max(0, start - 3), to = Math.min(frames, end + 3);
+      const last = ranges.at(-1);
+      if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+      else ranges.push([from, to]);
+    }
     start = quiet = -1;
   }
   function state(tensor: LocalModelTensor | undefined) {
     if (tensor?.type !== "float32" || tensor.dims.join(",") !== "1,1,128") throw new Error("语音检测模型返回的状态无效");
+    readFiniteFloats(tensor, 128, "语音检测模型返回的状态无效");
     return tensor;
   }
   for (let first = 0; first < frames; first += 512) {
     signal.throwIfAborted();
     const count = Math.min(512, frames - first), offset = first * 512;
     const bytes = await readSamples(voice, offset * 4, Math.min(sampleCount - offset, count * 512) * 4);
-    const samples = new Float32Array(bytes.buffer);
+    const samples = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
     const block = new Float32Array(count * 576);
     for (let index = 0; index < count; index++) {
       const pos = index * 576;
@@ -75,25 +115,34 @@ async function tighten(file: AudioFile, voice: AudioFile, target: AudioFile, pau
     cell = state(outputs.cn);
     const probabilities = outputs.speech_probs;
     if (probabilities?.type !== "float32" || probabilities.dims.reduce((a, b) => a * b, 1) !== count) throw new Error("语音检测模型返回的片段数无效");
-    const values = new Float32Array(unpackLocalTensor(probabilities).buffer);
+    const values = readFiniteFloats(probabilities, count, "语音检测模型返回的片段数无效");
     for (let index = 0; index < count; index++) {
       const pos = first + index, value = values[index]!;
       if (value >= 0.5) { if (start < 0) start = pos; quiet = -1; }
-      else if (start >= 0 && value < 0.35) {
-        if (quiet < 0) quiet = pos;
-        if ((pos - quiet + 1) * 32 >= pauseMs) closeSpeech(quiet);
+      else if (start >= 0) {
+        if (value >= 0.35) quiet = -1;
+        else {
+          if (quiet < 0) quiet = pos;
+          if ((pos - quiet + 1) * 32 >= pauseMs) closeSpeech(quiet);
+        }
       }
     }
     progress(first + count, frames);
   }
   if (start >= 0) closeSpeech(quiet < 0 ? frames : quiet);
   if (!ranges.length) throw new Error("未检测到可保留的对白");
-  for (const [from, to] of ranges) {
+  for (const [index, [from, to]] of ranges.entries()) {
     // 16 kHz / 512 点的时间戳映射回 48 kHz 原声立体声采样，避免对检测用单声道进行剪辑。
-    const end = Math.min(stereoBytes, to * 1536 * 4);
-    for (let offset = from * 1536 * 4; offset < end; offset += 1024 * 1024) {
+    const rangeStartFrame = from * 1536;
+    const rangeEndFrame = Math.min(totalStereoFrames, to * 1536);
+    const fadeIn = index > 0 || rangeStartFrame > 0;
+    const fadeOut = index < ranges.length - 1 || rangeEndFrame < totalStereoFrames;
+    const end = rangeEndFrame * 4;
+    for (let offset = rangeStartFrame * 4; offset < end; offset += 1024 * 1024) {
       signal.throwIfAborted();
-      await target.writeFile(await readSamples(file, offset, Math.min(1024 * 1024, end - offset)));
+      const chunk = await readSamples(file, offset, Math.min(1024 * 1024, end - offset));
+      applyEdgeFade(chunk, offset / 4, rangeStartFrame, rangeEndFrame, fadeIn, fadeOut);
+      await target.writeFile(chunk);
     }
   }
 }

@@ -10,7 +10,9 @@ export async function predictUpscaleTile(input: Float32Array, run: LocalModelCli
   if (output?.type !== "float32" || output.dims.join(",") !== "1,3,256,256") throw new Error("模型输出尺寸或格式与图片不符");
   const bytes = unpackLocalTensor(output);
   if (bytes.byteLength !== 3 * 256 * 256 * 4) throw new Error("模型输出数据不完整");
-  return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  const values = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) throw new Error("超分模型返回了无效像素");
+  return values;
 }
 
 export function fitsUpscaleSize(width: number, height: number, scale: number) {
@@ -109,7 +111,11 @@ export async function* upscaleTiles(pixels: Uint8Array | Uint8ClampedArray, widt
       for (let py = 0; py < y.size * 4; py++) {
         for (let px = 0; px < x.size * 4; px++) {
           const i = (py * x.size * 4 + px) * 3, j = (top + py) * 256 + left + px;
-          for (let c = 0; c < 3; c++) native[i + c] = prediction[c * 65536 + j]! * 255;
+          for (let c = 0; c < 3; c++) {
+            const value = prediction[c * 65536 + j]!;
+            if (!Number.isFinite(value)) throw new Error("超分模型返回了无效像素");
+            native[i + c] = value * 255;
+          }
         }
       }
       yield { x: x.start * scale, y: y.start * scale, width: x.size * scale, height: y.size * scale,

@@ -10,7 +10,7 @@ function sampleCrop(image: ImagePixels, side: number, crop: Crop) {
   for (let row = 0; row < side; row++) for (let col = 0; col < side; col++) {
     const x = crop.x + (col + 0.5) * crop.xx + (row + 0.5) * crop.yx - 0.5;
     const y = crop.y + (col + 0.5) * crop.xy + (row + 0.5) * crop.yy - 0.5;
-    if (x < -0.5 || y < -0.5 || x >= width - 0.5 || y >= height - 0.5) continue;
+    if (x < -0.5 || y < -0.5 || x > width - 0.5 || y > height - 0.5) continue;
     const px = Math.max(0, x), py = Math.max(0, y), left = Math.floor(px), top = Math.floor(py), dx = px - left, dy = py - top;
     for (let ky = 0; ky < 2; ky++) for (let kx = 0; kx < 2; kx++) {
       const src = (Math.min(height - 1, top + ky) * width + Math.min(width - 1, left + kx)) * 4;
@@ -26,7 +26,9 @@ function floats(tensor: LocalModelTensor | undefined, count: number) {
   if (tensor?.type !== "float32" || tensor.dims.reduce((a, b) => a * b, 1) !== count) throw new Error("手部模型返回的关键点尺寸无效");
   const bytes = unpackLocalTensor(tensor);
   if (bytes.byteLength !== count * 4) throw new Error("手部模型返回的数据不完整");
-  return new Float32Array(bytes.buffer, bytes.byteOffset, count);
+  const values = new Float32Array(bytes.buffer, bytes.byteOffset, count);
+  for (let i = 0; i < count; i++) if (!Number.isFinite(values[i])) throw new Error("手部模型返回了无效数据");
+  return values;
 }
 
 async function detectPalms(image: ImagePixels, run: LocalModelClient["run"], signal: AbortSignal) {

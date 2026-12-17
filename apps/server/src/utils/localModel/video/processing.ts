@@ -29,6 +29,20 @@ function ratio(value: string | undefined, separator: string) {
   return Number.isSafeInteger(top) && top > 0 && Number.isSafeInteger(bottom) && bottom > 0 ? [top, bottom] : undefined;
 }
 
+function resolveFrameRate(video: FfprobeData["streams"][number], duration: number): [number, number] | undefined {
+  const average = ratio(video.avg_frame_rate, "/");
+  if (average && average[0]! / average[1]! <= 240) return [average[0]!, average[1]!];
+  const real = ratio(video.r_frame_rate, "/");
+  if (real && real[0]! / real[1]! <= 240) return [real[0]!, real[1]!];
+  // VFR 容器可能把 timebase（如 1000/1、90000/1）写入 r_frame_rate，优先按帧数与时长推算，避免拆出海量帧。
+  const frames = Number(video.nb_frames);
+  if (Number.isSafeInteger(frames) && frames > 0 && Number.isFinite(duration) && duration > 0) {
+    const scaled = Math.round(frames / duration * 1000);
+    if (scaled >= 1000 && scaled <= 240_000) return [scaled, 1000];
+  }
+  return average || real ? [30, 1] : undefined;
+}
+
 async function probeSource(ffprobe: string, source: string, signal: AbortSignal) {
   const { stdout } = await promisify(execFile)(ffprobe, ["-v", "error", ...mediaOptions, "-show_entries",
     "stream=index,codec_type,codec_name,avg_frame_rate,r_frame_rate,width,height,duration,nb_frames,start_time,sample_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=rotate:format=start_time,duration",
@@ -40,13 +54,15 @@ async function probeSource(ffprobe: string, source: string, signal: AbortSignal)
   const swapped = Math.abs(rotation % 180) === 90;
   const width = Number(swapped ? video.height : video.width), height = Number(swapped ? video.width : video.height);
   const offset = Number(video.start_time ?? format.start_time ?? 0) - Number(format.start_time ?? 0);
-  const rate = ratio(video.avg_frame_rate, "/") ?? ratio(video.r_frame_rate, "/");
+  const rawDuration = Number(video.duration) || Number(format.duration);
+  const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
+  const rate = resolveFrameRate(video, duration);
   if (!rate || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
     || width * height * 3 > 100 * 1024 * 1024 || !Number.isFinite(offset)) throw new Error("无法取得视频帧率或画面尺寸");
   const aspect = ratio(video.sample_aspect_ratio, ":") ?? [1, 1];
-  const estimatedFrames = Number(video.nb_frames) || Math.round((Number(video.duration) || Number(format.duration)) * rate[0] / rate[1]);
+  const estimatedFrames = Number(video.nb_frames) || Math.round(duration * rate[0] / rate[1]);
   const copyAudio = streams.filter(stream => stream.codec_type === "audio").every(stream => ["aac", "mp3", "alac", "ac3", "eac3"].includes(stream.codec_name ?? ""));
-  return { width, height, offset, index: video.index, rate, sar: swapped ? aspect.reverse().join("/") : aspect.join("/"),
+  return { width, height, offset, duration, index: video.index, rate, sar: swapped ? aspect.reverse().join("/") : aspect.join("/"),
     estimatedFrames: Number.isSafeInteger(estimatedFrames) && estimatedFrames > 0 ? estimatedFrames : 0, copyAudio };
 }
 
@@ -101,9 +117,17 @@ async function upscaleFrame(frame: Uint8Array, width: number, height: number, sc
 
 async function readVideoFrame(ffmpeg: string, source: string, media: Awaited<ReturnType<typeof probeSource>>, time: number, signal: AbortSignal) {
   const size = media.width * media.height * 3;
-  const { stdout } = await promisify(execFile)(ffmpeg, ["-v", "error", "-nostdin", ...mediaOptions, "-ss", Math.max(0, time - 0.000001).toFixed(6), "-i", source,
-    "-map", `0:${media.index}`, "-frames:v", "1", "-an", "-sn", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
+  const run = (seekArgs: string[]) => promisify(execFile)(ffmpeg, ["-v", "error", "-nostdin", ...mediaOptions, ...seekArgs, "-i", source,
+    "-map", `0:${media.index}`, "-frames:v", "1", "-an", "-sn", "-vf", `scale=${media.width}:${media.height}`, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
     { encoding: "buffer", maxBuffer: size + 65536, signal, windowsHide: true, killSignal: "SIGKILL" });
+  let { stdout } = await run(["-ss", Math.max(0, time - 0.000001).toFixed(6)]);
+  if (!stdout.length && time > 0) {
+    // 停在视频末尾时，播放头时间可能晚于最后一帧 PTS，回退至末帧前再读一次。
+    const frameTime = media.rate[1] / media.rate[0];
+    const fallback = Math.max(0, (media.duration > 0 ? Math.min(time, media.duration) : time) - frameTime - 0.001);
+    ({ stdout } = await run(["-ss", fallback.toFixed(6)]));
+    if (!stdout.length) ({ stdout } = await run(["-sseof", `-${Math.max(0.1, frameTime * 2).toFixed(3)}`]));
+  }
   if (stdout.length !== size) throw new Error("无法读取视频帧");
   return stdout;
 }
@@ -141,31 +165,40 @@ function cueTime(seconds: number) {
 async function writeSubtitles(ffmpeg: string, source: string, staged: string, media: Awaited<ReturnType<typeof probeSource>>,
   options: Extract<VideoModelOptions, { operation: "readSubtitles" }>, onProgress: (done: number, total: number) => void, signal: AbortSignal) {
   const stop = new AbortController(), lifetime = AbortSignal.any([signal, stop.signal]);
-  const decoder = startFfmpeg(ffmpeg, [...mediaOptions, "-i", source, "-map", `0:${media.index}`, "-an", "-sn", "-dn", "-vf", "setpts=PTS-STARTPTS,fps=4",
-    "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], lifetime);
+  const decoder = startFfmpeg(ffmpeg, [...mediaOptions, "-i", source, "-map", `0:${media.index}`, "-an", "-sn", "-dn", "-vf",
+    `setpts=PTS-STARTPTS,fps=4,scale=${media.width}:${media.height}`, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], lifetime);
   decoder.child.stdin.end();
   const cues: string[] = [];
   let text = "", start = 0, samples = 0;
-  const duration = media.estimatedFrames * media.rate[1] / media.rate[0];
+  let workError: unknown;
+  const duration = media.duration || media.estimatedFrames * media.rate[1] / media.rate[0];
   function change(next: string, time: number) {
     if (next === text) return;
-    if (text) cues.push(cueTime(start) + " --> " + cueTime(time) + "\n" + text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+    if (text && time > start) cues.push(cueTime(start) + " --> " + cueTime(time) + "\n" + text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
     text = next; start = time;
   }
   async function collect() {
-    for await (const frame of readFrames(decoder.child.stdout, media.width * media.height * 3)) {
-      lifetime.throwIfAborted();
-      const value = await recognizeSubtitles(frame, media.width, media.height, options, runLocalModel, lifetime);
-      change(value, samples / 4);
-      onProgress(++samples, Math.max(1, samples, Math.ceil(duration * 4)));
+    try {
+      for await (const frame of readFrames(decoder.child.stdout, media.width * media.height * 3)) {
+        lifetime.throwIfAborted();
+        const value = await recognizeSubtitles(frame, media.width, media.height, options, runLocalModel, lifetime);
+        change(value, samples / 4);
+        onProgress(++samples, Math.max(1, samples, Math.ceil(duration * 4)));
+      }
+      const endTime = duration > 0 ? Math.max(start + 0.25, Math.min(samples / 4, duration)) : samples / 4;
+      change("", endTime);
+    } catch (error) {
+      workError = error;
+      throw error;
     }
-    change("", duration > 0 ? Math.min(samples / 4, duration) : samples / 4);
   }
   const work = collect();
   try {
     await Promise.all([decoder.finished, work]);
     if (!cues.length) throw new Error("选区内没有识别到字幕，请选择清晰且包含字幕的区域");
     await writeFile(staged, "WEBVTT\n\n" + cues.join("\n\n") + "\n", { flag: "wx", signal: lifetime });
+  } catch (error) {
+    throw !signal.aborted && workError ? workError : error;
   } finally { stop.abort(); await Promise.allSettled([decoder.finished, work]); }
 }
 
@@ -186,6 +219,7 @@ async function processVideo(ffmpeg: string, source: string, temporary: string, m
     ? createSubjectProcessor(width, height, options, runLocalModel, lifetime) : undefined;
   const matting = options.operation === "portraitMatting" ? options.outputMode : undefined;
   const matteFrame = matting ? createPortraitMatting(width, height, matting, runLocalModel, lifetime) : undefined;
+  let workError: unknown;
   try {
     const decoder = startFfmpeg(ffmpeg, [...mediaOptions, "-i", source, "-map", `0:${media.index}`, "-an", "-sn", "-dn",
       "-vf", `setpts=PTS-STARTPTS,fps=${rate.join("/")}:eof_action=pass,scale=${width}:${height}`, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], lifetime);
@@ -204,51 +238,58 @@ async function processVideo(ffmpeg: string, source: string, temporary: string, m
     encoder.child.stdout.resume();
     async function* transformFrames() {
       let previous: Buffer | undefined, completed = 0, repaired = false;
-      for await (const current of readFrames(decoder.child.stdout, width * height * 3)) {
-        lifetime.throwIfAborted();
-        const total = media.estimatedFrames ? Math.max(media.estimatedFrames, completed + 1) : 0;
-        if (options.operation === "restoreSubtitles") {
-          const restored = await restoreSubtitleFrame(current, width, height, options, runLocalModel, lifetime);
-          repaired ||= restored !== current;
-          yield restored;
-        } else if (tracker) {
-          yield await tracker(current);
-        } else if (options.operation === "repairBadFrame") {
-          if (completed !== badFrame) {
-            if (completed === badFrame + 1 && previous) {
-              yield await interpolateFramePair(previous, current, width, height, runLocalModel, lifetime);
-              repaired = true;
+      try {
+        for await (const current of readFrames(decoder.child.stdout, width * height * 3)) {
+          lifetime.throwIfAborted();
+          const total = media.estimatedFrames ? Math.max(media.estimatedFrames, completed + 1) : 0;
+          if (options.operation === "restoreSubtitles") {
+            const restored = await restoreSubtitleFrame(current, width, height, options, runLocalModel, lifetime);
+            repaired ||= restored !== current;
+            yield restored;
+          } else if (tracker) {
+            yield await tracker(current);
+          } else if (options.operation === "repairBadFrame") {
+            if (completed !== badFrame) {
+              if (completed === badFrame + 1 && previous) {
+                yield await interpolateFramePair(previous, current, width, height, runLocalModel, lifetime);
+                repaired = true;
+              }
+              yield current;
+              if (completed === badFrame - 1) previous = current;
             }
-            yield current;
-            if (completed === badFrame - 1) previous = current;
+          } else if (options.operation === "upscale") {
+            yield await upscaleFrame(current, width, height, scale, lifetime, fraction => onProgress(completed + fraction, total));
+          } else if (matteFrame) {
+            yield await matteFrame(current);
+          } else if (processSubject) {
+            yield await processSubject(current);
+          } else if (previous) {
+            yield previous;
+            const middle = await interpolateFramePair(previous, current, width, height, runLocalModel, lifetime);
+            if (factor === 4) yield await interpolateFramePair(previous, middle, width, height, runLocalModel, lifetime);
+            yield middle;
+            if (factor === 4) yield await interpolateFramePair(middle, current, width, height, runLocalModel, lifetime);
           }
-        } else if (options.operation === "upscale") {
-          yield await upscaleFrame(current, width, height, scale, lifetime, fraction => onProgress(completed + fraction, total));
-        } else if (matteFrame) {
-          yield await matteFrame(current);
-        } else if (processSubject) {
-          yield await processSubject(current);
-        } else if (previous) {
-          yield previous;
-          const middle = await interpolateFramePair(previous, current, width, height, runLocalModel, lifetime);
-          if (factor === 4) yield await interpolateFramePair(previous, middle, width, height, runLocalModel, lifetime);
-          yield middle;
-          if (factor === 4) yield await interpolateFramePair(middle, current, width, height, runLocalModel, lifetime);
+          if (options.operation === "interpolate") previous = current;
+          completed++;
+          onProgress(completed, total);
         }
-        if (options.operation === "interpolate") previous = current;
-        completed++;
-        onProgress(completed, total);
-      }
-      if (!completed) throw new Error("没有可处理的视频帧");
-      if (options.operation === "restoreSubtitles" && !repaired) throw new Error("选区内没有找到可擦除的字幕，请调整选区后重试");
-      if (options.operation === "repairBadFrame" && !repaired) throw new Error("所选画面缺少相邻好帧，请选取片段中间的一帧");
-      if (previous && options.operation === "interpolate") {
-        if (completed < 2) throw new Error("视频至少需要两帧才能补帧");
-        for (let i = 0; i < factor; i++) yield previous;
+        if (!completed) throw new Error("没有可处理的视频帧");
+        if (options.operation === "restoreSubtitles" && !repaired) throw new Error("选区内没有找到可擦除的字幕，请调整选区后重试");
+        if (options.operation === "repairBadFrame" && !repaired) throw new Error("所选画面缺少相邻好帧，请选取片段中间的一帧");
+        if (previous && options.operation === "interpolate") {
+          if (completed < 2) throw new Error("视频至少需要两帧才能补帧");
+          for (let i = 0; i < factor; i++) yield previous;
+        }
+      } catch (error) {
+        workError = error;
+        throw error;
       }
     }
     tasks.push(pipeline(transformFrames(), encoder.child.stdin, { signal: lifetime }));
     await Promise.all(tasks);
+  } catch (error) {
+    throw !signal.aborted && workError ? workError : error;
   } finally {
     stop.abort();
     await Promise.allSettled(tasks);

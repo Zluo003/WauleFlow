@@ -4,7 +4,6 @@ import { localModelElementBytes, localModelTensorBytes, type LocalModelRunReques
 import { getRegisteredModel } from "@/utils/localModel";
 import { getDeploymentModelRunner } from "@/utils/localModel/runners";
 import { runOnnxModel } from "@/utils/localModel/onnx/runner";
-import { runWhisper } from "@/utils/localModel/audio/whisper";
 import { runDeepFilterNet } from "@/utils/localModel/audio/deepFilterNet";
 
 const name = z.string().min(1).max(1024).refine(value => !value.includes("\0") && !["__proto__", "constructor", "prototype"].includes(value));
@@ -42,7 +41,7 @@ export async function runLocalModel(request: LocalModelRunRequest, signal?: Abor
   if (inputError) throw Object.assign(new Error(inputError), { status: 400 });
 
   const model = await getRegisteredModel(parsed.data.id);
-  const run = getDeploymentModelRunner(model) ?? (model.id === "whisper" ? runWhisper : model.id === "deepFilterNet" ? runDeepFilterNet : runOnnxModel);
+  const run = getDeploymentModelRunner(model) ?? (model.id === "deepFilterNet" ? runDeepFilterNet : runOnnxModel);
   signal?.throwIfAborted();
   const result = await run(parsed.data, signal);
   signal?.throwIfAborted();

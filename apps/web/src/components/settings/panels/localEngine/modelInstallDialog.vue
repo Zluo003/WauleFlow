@@ -64,7 +64,6 @@ const dependencies = computed(() => requiredIds.value.flatMap(id => status.value
 const shownItems = computed(() => target.value ? [target.value, ...dependencies.value.filter(item => !item.installed)] : []);
 const unavailable = computed(() => {
   if (!target.value || target.value.canRun) return "";
-  if (requiredIds.value.includes("whisperRuntime") && !dependencies.value.some(item => item.id === "whisperRuntime")) return translate("请安装 whisper.cpp 的 whisper-cli 并加入 PATH");
   if (dependencies.value.some(item => item.id === "onnxRuntime" && !item.fileName)) return translate("当前平台暂不支持安装 ONNX Runtime。");
   if ((!target.value.fileName && !target.value.remoteAvailable) || dependencies.value.length !== requiredIds.value.length || dependencies.value.some(item => !item.fileName)
     || ((target.value.installed || target.value.remoteAvailable) && dependencies.value.every(item => item.installed))) return translate("此模型缺少可用的运行方式。");

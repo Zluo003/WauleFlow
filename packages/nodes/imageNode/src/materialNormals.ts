@@ -11,7 +11,9 @@ export async function predictNormals(gray: Float32Array, run: LocalModelClient["
   if (tensor?.type !== "float32" || tensor.dims.join(",") !== "1,3,256,256") throw new Error("法线模型返回了无效的贴图尺寸");
   const bytes = unpackLocalTensor(tensor);
   if (bytes.length !== area * 12) throw new Error("法线贴图数据不完整");
-  return new Float32Array(bytes.buffer, bytes.byteOffset, area * 3);
+  const values = new Float32Array(bytes.buffer, bytes.byteOffset, area * 3);
+  for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) throw new Error("法线贴图包含无效像素");
+  return values;
 }
 
 export function storeNormal(output: Uint8ClampedArray, at: number, x: number, y: number, z: number, options: NormalOptions) {

@@ -5,25 +5,90 @@ import { readFile } from "@wauleflow/file";
 import { localModelElementBytes, localModelTensorBytes, type LocalModelRunRequest, type LocalModelRunResult, type LocalModelTensorType } from "@wauleflow/plugin-server/localModelInference";
 import { validateEmbeddedModel } from "./format";
 
-interface ProcessInput { request: LocalModelRunRequest; runtimePath: string; modelPath: string; sha256: string }
+type FallbackReason = "unavailable" | "error" | "nonFinite";
+interface ProcessInput { request: LocalModelRunRequest; runtimePath: string; directMlPath?: string; modelPath: string; sha256: string }
+interface RunOutcome { result: LocalModelRunResult; fallbackToCpu?: boolean; fallbackReason?: FallbackReason }
 const elementTypes: Record<LocalModelTensorType, number> = {
   float32: 1, uint8: 2, int8: 3, uint16: 4, int16: 5, int32: 6, int64: 7,
   bool: 9, float16: 10, float64: 11, uint32: 12, uint64: 13,
 };
+
+class GpuInferenceError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
+function hasNonFiniteFloat(type: LocalModelTensorType, buffer: Buffer): boolean {
+  if (!buffer.byteLength) return false;
+  if (type === "float32") {
+    if (buffer.byteOffset % 4 === 0) {
+      const values = new Float32Array(buffer.buffer, buffer.byteOffset, buffer.byteLength >>> 2);
+      for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i]!)) return true;
+      return false;
+    }
+    const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    for (let i = 0; i < buffer.byteLength; i += 4) if (!Number.isFinite(view.getFloat32(i, true))) return true;
+    return false;
+  }
+  if (type === "float64") {
+    if (buffer.byteOffset % 8 === 0) {
+      const values = new Float64Array(buffer.buffer, buffer.byteOffset, buffer.byteLength >>> 3);
+      for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i]!)) return true;
+      return false;
+    }
+    const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    for (let i = 0; i < buffer.byteLength; i += 8) if (!Number.isFinite(view.getFloat64(i, true))) return true;
+    return false;
+  }
+  if (type === "float16") {
+    if (buffer.byteOffset % 2 === 0) {
+      const values = new Uint16Array(buffer.buffer, buffer.byteOffset, buffer.byteLength >>> 1);
+      for (let i = 0; i < values.length; i++) if ((values[i]! & 0x7c00) === 0x7c00) return true;
+      return false;
+    }
+    const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    for (let i = 0; i < buffer.byteLength; i += 2) if ((view.getUint16(i, true) & 0x7c00) === 0x7c00) return true;
+    return false;
+  }
+  return false;
+}
 
 // ACT: onnxruntime.dll 依赖 VC++ 运行库，桌面包把它放在 bun.exe 旁；Bun 的 dlopen 不在程序目录查找依赖，
 // 先按绝对路径预加载，ORT 按模块名复用已加载的副本。文件不存在时（如开发环境）沿用系统已安装的运行库。
 function preloadVcRuntime() {
   if (process.platform !== "win32") return;
   const kernel = dlopen("kernel32.dll", { LoadLibraryW: { args: ["ptr"], returns: "ptr" } });
-  for (const name of ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"]) {
-    kernel.symbols.LoadLibraryW(Buffer.from(join(dirname(process.execPath), name) + "\0", "utf16le"));
+  try {
+    for (const name of ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"]) {
+      kernel.symbols.LoadLibraryW(Buffer.from(join(dirname(process.execPath), name) + "\0", "utf16le"));
+    }
+  } finally {
+    kernel.close();
   }
-  kernel.close();
 }
 
-function openRuntime(path: string) {
+let preloadedDirectMl: string | undefined;
+
+// ACT: Windows System32 自带的 DirectML.dll 版本偏旧，onnxruntime.dll 默认搜索会误加载系统副本导致特性不足或崩溃。
+// 仅在需要启用 DirectML 时按已校验的绝对路径预加载内置副本，无 GPU / CPU 模式完全不触碰 DirectML.dll。
+function preloadDirectMl(path?: string): Error | undefined {
+  if (process.platform !== "win32" || !path || preloadedDirectMl === path) return;
+  const kernel = dlopen("kernel32.dll", { LoadLibraryW: { args: ["ptr"], returns: "ptr" } });
+  try {
+    const handle = kernel.symbols.LoadLibraryW(Buffer.from(path + "\0", "utf16le"));
+    if (!handle) return new Error("无法加载 DirectML 运行库");
+    preloadedDirectMl = path;
+  } catch (cause) {
+    return cause instanceof Error ? cause : new Error(String(cause));
+  } finally {
+    kernel.close();
+  }
+}
+
+function openRuntime(path: string, directMlPath?: string) {
   preloadVcRuntime();
+  const directMlError = preloadDirectMl(directMlPath);
   const library = dlopen(path, { OrtGetApiBase: { args: [], returns: "ptr" } });
   const base = library.symbols.OrtGetApiBase();
   if (!base) throw new Error("无法加载 ONNX Runtime");
@@ -36,7 +101,7 @@ function openRuntime(path: string) {
     CFunction({ ptr: read.u64(api, slot * 8), args, returns });
   const p = "ptr", n = "usize", i = "i32";
   return {
-    library, errorCode: bind(1, [p], i), message: bind(2, [p]), createEnv: bind(3, [i, p, p]), disableTelemetry: bind(6, [p]),
+    library, directMlError, errorCode: bind(1, [p], i), message: bind(2, [p]), createEnv: bind(3, [i, p, p]), disableTelemetry: bind(6, [p]),
     load: bind(8, [p, p, n, p, p]), run: bind(9, [p, p, p, p, n, p, n, p]),
     options: bind(10, [p]), disableMemPattern: bind(17, [p]), threads: bind(24, [p, i]),
     outputCount: bind(31, [p, p]), outputName: bind(37, [p, n, p, p]),
@@ -51,11 +116,15 @@ function openRuntime(path: string) {
 
 function cString(text: string) { return Buffer.from(text + "\0"); }
 
-async function createSession({ request, runtimePath, modelPath, sha256 }: ProcessInput) {
-  const model = await readFile(modelPath);
-  if (createHash("sha256").update(model).digest("hex") !== sha256) throw new Error("模型文件已变更，请重新检查本地模型");
-  validateEmbeddedModel(model);
-  const ort = openRuntime(runtimePath);
+async function createSession({ request, runtimePath, directMlPath, modelPath, sha256 }: ProcessInput) {
+  async function readVerifiedModel() {
+    const bytes = await readFile(modelPath);
+    if (createHash("sha256").update(bytes).digest("hex") !== sha256) throw new Error("模型文件已变更，请重新检查本地模型");
+    validateEmbeddedModel(bytes);
+    return bytes;
+  }
+  const initialModel = await readVerifiedModel();
+  const ort = openRuntime(runtimePath, request.device === "cpu" ? undefined : directMlPath);
   const releases: (() => void)[] = [];
   function check(status: number | bigint | null) {
     if (!status) return;
@@ -80,25 +149,33 @@ async function createSession({ request, runtimePath, modelPath, sha256 }: Proces
     const env = own(result(ort.createEnv, 3, cString("WauleFlow")), ort.releaseEnv);
     check(ort.disableTelemetry(env));
     const allocator = result(ort.allocator);
-    function load(device: "cpu" | "gpu") {
+    const envHandles = releases.length;
+    const allowCpuFallback = request.device !== "gpu";
+    let session = 0;
+    let provider = "CPU";
+    let sessionHandles = envHandles;
+    let fallbackReason: FallbackReason | undefined;
+
+    function load(device: "cpu" | "gpu", model: Buffer) {
       const options = result(ort.options);
-      let provider = "CPU";
+      let nextProvider = "CPU";
       try {
         check(ort.threads(options, 2));
         if (device === "gpu") {
-          if (request.device === "gpu") check(ort.option(options, cString("session.disable_cpu_ep_fallback"), cString("1")));
+          if (!allowCpuFallback) check(ort.option(options, cString("session.disable_cpu_ep_fallback"), cString("1")));
           if (process.platform === "win32") {
+            if (ort.directMlError) throw ort.directMlError;
             check(ort.disableMemPattern(options));
             const dml = result(ort.providerApi, cString("DML"), 22);
-            // DML2 的 HighPerformance + Gpu 选真实显卡，虚拟显示器也可能占用 DXGI 第 0 号适配器。
+            // DML2 的 HighPerformance + Gpu 选真实硬件显卡，自动跳过 Microsoft Basic Render Driver 等软件渲染器。
             const append = CFunction({ ptr: read.u64(dml, 5 * 8), args: ["ptr", "ptr"], returns: "ptr" });
             check(append(options, new Uint32Array([1, 1])));
-            provider = "DirectML";
+            nextProvider = "DirectML";
           } else if (process.platform === "darwin") {
             const driver = dlopen(runtimePath, { OrtSessionOptionsAppendExecutionProvider_CoreML: { args: ["ptr", "i32"], returns: "ptr" } });
             try { check(driver.symbols.OrtSessionOptionsAppendExecutionProvider_CoreML(options, 0)); }
             finally { driver.close(); }
-            provider = "CoreML";
+            nextProvider = "CoreML";
           } else {
             // ACT: npm 版 Linux 运行库不含 CUDA 提供程序（需另装 libonnxruntime_providers_cuda.so 及 CUDA 12、cuDNN 9），
             // 此处直接失败，auto 立即回退 CPU。以后要支持 Linux 显卡时，增加 CUDA 运行库资产并恢复 AppendExecutionProvider_CUDA_V2。
@@ -106,35 +183,51 @@ async function createSession({ request, runtimePath, modelPath, sha256 }: Proces
           }
         }
         // 仅传已验证的内存字节，运行库不会得到工作区或模型库的路径作为外部权重目录。
-        return { session: own(result(ort.load, env, model, model.byteLength, options), ort.releaseSession), provider };
+        session = own(result(ort.load, env, model, model.byteLength, options), ort.releaseSession);
+        provider = nextProvider;
+        sessionHandles = releases.length;
       } finally { ort.releaseOptions(options); }
     }
-    function selectDevice() {
-      if (request.device === "cpu") return load("cpu");
-      try { return load("gpu"); }
+
+    if (request.device === "cpu") {
+      load("cpu", initialModel);
+    } else {
+      try { load("gpu", initialModel); }
       catch (cause) {
-        if (request.device === "gpu") throw Object.assign(new Error("无法使用 GPU 执行此模型：{0}"), { detail: cause instanceof Error ? cause.message : String(cause) });
-        return load("cpu");
+        if (!allowCpuFallback) throw Object.assign(new Error("无法使用 GPU 执行此模型：{0}"), { detail: cause instanceof Error ? cause.message : String(cause) });
+        releaseTo(envHandles);
+        session = 0;
+        sessionHandles = envHandles;
+        load("cpu", initialModel);
+        fallbackReason = "unavailable";
       }
     }
-    const { session, provider } = selectDevice();
-    const sessionHandles = releases.length;
-    function run(request: LocalModelRunRequest): LocalModelRunResult {
-      const inputs = Object.entries(request.inputs);
+
+    async function switchToCpu(reason: FallbackReason) {
+      releaseTo(envHandles);
+      session = 0;
+      sessionHandles = envHandles;
+      const bytes = await readVerifiedModel();
+      load("cpu", bytes);
+      fallbackReason = reason;
+    }
+
+    function runOnce(input: LocalModelRunRequest, checkNonFinite: boolean): { result?: LocalModelRunResult; nonFiniteOutput?: string } {
+      const inputs = Object.entries(input.inputs);
       const inputValues = new BigUint64Array(Math.max(1, inputs.length));
-      for (const [index, [, input]] of inputs.entries()) {
-        const dims = BigInt64Array.from(input.dims.length ? input.dims : [0], BigInt);
-        const value = own(result(ort.tensor, allocator, dims, input.dims.length, elementTypes[input.type]), ort.releaseTensor);
-        const bytes = Buffer.from(input.data, "base64");
+      for (const [index, [, tensor]] of inputs.entries()) {
+        const dims = BigInt64Array.from(tensor.dims.length ? tensor.dims : [0], BigInt);
+        const value = own(result(ort.tensor, allocator, dims, tensor.dims.length, elementTypes[tensor.type]), ort.releaseTensor);
+        const bytes = Buffer.from(tensor.data, "base64");
         if (bytes.length) {
-          if (input.type === "bool" && bytes.some(v => v > 1)) throw new Error("布尔张量的元素只能为 0 或 1");
+          if (tensor.type === "bool" && bytes.some(v => v > 1)) throw new Error("布尔张量的元素只能为 0 或 1");
           bytes.copy(toBuffer(result(ort.tensorData, value), 0, bytes.length));
         }
         inputValues[index] = BigInt(value);
       }
       const count = result(ort.outputCount, session);
-      if (!request.outputs && count > 64) throw new Error("模型输出超过 64 个，请指定需要的输出名称");
-      const outputNames = request.outputs ?? Array.from({ length: count }, (_, index) => {
+      if (!input.outputs && count > 64) throw new Error("模型输出超过 64 个，请指定需要的输出名称");
+      const outputNames = input.outputs ?? Array.from({ length: count }, (_, index) => {
         const name = result(ort.outputName, session, index, allocator);
         try { return new CString(name).toString(); } finally { check(ort.free(allocator, name)); }
       });
@@ -143,9 +236,14 @@ async function createSession({ request, runtimePath, modelPath, sha256 }: Proces
       const outputStrings = outputNames.map(cString);
       const pointers = (strings: Buffer[]) => BigUint64Array.from(strings.length ? strings.map(s => BigInt(ptr(s))) : [0n]);
       const values = new BigUint64Array(outputNames.length);
-      check(ort.run(session, null, pointers(inputStrings), inputValues, inputs.length, pointers(outputStrings), outputNames.length, values));
-      // 保持底层 C 字符串在同步 Run 完成前均可达。
-      inputStrings.length = outputStrings.length = 0;
+      try {
+        check(ort.run(session, null, pointers(inputStrings), inputValues, inputs.length, pointers(outputStrings), outputNames.length, values));
+      } catch (cause) {
+        throw provider !== "CPU" ? new GpuInferenceError(cause) : cause;
+      } finally {
+        // 保持底层 C 字符串在同步 Run 完成前均可达。
+        inputStrings.length = outputStrings.length = 0;
+      }
       for (const value of values) own(Number(value), ort.releaseTensor);
       const outputs: LocalModelRunResult["outputs"] = Object.create(null);
       let totalBytes = 0;
@@ -163,14 +261,44 @@ async function createSession({ request, runtimePath, modelPath, sha256 }: Proces
         const length = dims.reduce((size, axis) => size * axis, localModelElementBytes[type] as number);
         totalBytes += length;
         if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > localModelTensorBytes) throw new Error("输出张量总大小超过 64 MiB");
-        outputs[name] = { type, dims, data: length ? toBuffer(result(ort.tensorData, value), 0, length).toString("base64") : "" };
+        const raw = length ? toBuffer(result(ort.tensorData, value), 0, length) : Buffer.alloc(0);
+        if (checkNonFinite && hasNonFiniteFloat(type, raw)) return { nonFiniteOutput: name };
+        outputs[name] = { type, dims, data: length ? raw.toString("base64") : "" };
       }
-      return { provider, outputs };
+      return { result: { provider, outputs } };
     }
-    return { close, run(input: LocalModelRunRequest) {
-      try { return run(input); }
-      finally { releaseTo(sessionHandles); }
-    } };
+
+    async function run(input: LocalModelRunRequest): Promise<RunOutcome> {
+      const usingGpu = provider !== "CPU";
+      let gpuFailure: unknown;
+      let nonFiniteOutput: string | undefined;
+      try {
+        const outcome = runOnce(input, usingGpu);
+        if (outcome.result) return { result: outcome.result, fallbackToCpu: fallbackReason ? true : undefined, fallbackReason };
+        nonFiniteOutput = outcome.nonFiniteOutput;
+      } catch (cause) {
+        if (!usingGpu || !(cause instanceof GpuInferenceError)) throw cause;
+        gpuFailure = cause.cause;
+      } finally {
+        releaseTo(sessionHandles);
+      }
+      if (!allowCpuFallback) {
+        const detail = nonFiniteOutput
+          ? `输出张量 "${nonFiniteOutput}" 包含无效数值（NaN/Infinity），请改用 CPU 模式`
+          : gpuFailure instanceof Error ? gpuFailure.message : String(gpuFailure);
+        throw Object.assign(new Error("无法使用 GPU 执行此模型：{0}"), { detail });
+      }
+      const reason: FallbackReason = nonFiniteOutput ? "nonFinite" : "error";
+      await switchToCpu(reason);
+      try {
+        const fallback = runOnce(input, false);
+        return { result: fallback.result!, fallbackToCpu: true, fallbackReason: reason };
+      } finally {
+        releaseTo(sessionHandles);
+      }
+    }
+
+    return { close, run };
   } catch (error) {
     close();
     throw error;
@@ -189,8 +317,11 @@ if (process.send) {
   process.on("message", async (input: ProcessInput) => {
     try {
       session ??= await createSession(input);
-      process.send?.({ result: session.run(input.request) });
+      const outcome = await session.run(input.request);
+      process.send?.(outcome);
     } catch (cause) {
+      session?.close();
+      session = undefined;
       process.send?.({ error: describeError(cause) });
     }
   });
@@ -201,8 +332,10 @@ if (process.send) {
     for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
     const input: ProcessInput = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     const session = await createSession(input);
-    try { process.stdout.write(JSON.stringify(session.run(input.request))); }
-    finally { session.close(); }
+    try {
+      const outcome = await session.run(input.request);
+      process.stdout.write(JSON.stringify(outcome.result));
+    } finally { session.close(); }
   } catch (cause) {
     const error = describeError(cause);
     if (error.detail !== undefined) process.stdout.write(JSON.stringify(error));

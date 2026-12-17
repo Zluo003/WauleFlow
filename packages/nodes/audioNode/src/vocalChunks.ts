@@ -8,11 +8,19 @@ export const sampleRate = 44100;
 const windowSamples = 343980;
 export const stride = windowSamples * 3 / 4;
 
+function assertFiniteSamples(samples: Float32Array) {
+  for (let i = 0; i < samples.length; i++) {
+    if (!Number.isFinite(samples[i]!)) throw new Error("人声分离模型输出了无效的采样数据");
+  }
+}
+
 function outputSamples(tensor: LocalModelTensor | undefined, shape: number[]) {
   if (tensor?.type !== "float32" || tensor.dims.join(",") !== shape.join(",")) throw new Error("人声分离模型返回的音轨尺寸无效");
   const bytes = unpackLocalTensor(tensor);
   if (bytes.byteLength !== shape.reduce((n, dim) => n * dim, 4)) throw new Error("人声分离模型返回的音轨尺寸无效");
-  return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  const samples = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  assertFiniteSamples(samples);
+  return samples;
 }
 
 async function predictVocals(run: LocalModelClient["run"], signal: AbortSignal, current: Float32Array, next: Float32Array) {
@@ -41,13 +49,17 @@ async function predictVocals(run: LocalModelClient["run"], signal: AbortSignal, 
   const voice = standaloneIspec({ leftReal: channel(0), leftImag: channel(1), rightReal: channel(2), rightImag: channel(3) }, windowSamples);
   const vocals = new Float32Array(Math.min(source.length, current.length + next.length));
   for (let i = 0; i < vocals.length / 2; i++) {
-    vocals[i * 2] = voice.left[i]! + time[6 * windowSamples + i]!;
-    vocals[i * 2 + 1] = voice.right[i]! + time[7 * windowSamples + i]!;
+    const leftSample = voice.left[i]! + time[6 * windowSamples + i]!;
+    const rightSample = voice.right[i]! + time[7 * windowSamples + i]!;
+    if (!Number.isFinite(leftSample) || !Number.isFinite(rightSample)) throw new Error("人声分离模型输出了无效的采样数据");
+    vocals[i * 2] = leftSample;
+    vocals[i * 2 + 1] = rightSample;
   }
   return vocals;
 }
 
 export async function* separateVocalChunks(count: number, readChunk: (index: number) => Promise<Float32Array>, run: LocalModelClient["run"], signal: AbortSignal) {
+  if (count < 1) return;
   let current = await readChunk(0);
   let tail: Float32Array = new Float32Array();
   for (let index = 0; index < count; index++) {
@@ -63,7 +75,11 @@ export async function* separateVocalChunks(count: number, readChunk: (index: num
     }
     tail = vocals.slice(current.length);
     const accompaniment = new Float32Array(current.length);
-    for (let i = 0; i < current.length; i++) accompaniment[i] = current[i]! - vocals[i]!;
+    for (let i = 0; i < current.length; i++) {
+      const diff = current[i]! - vocals[i]!;
+      if (!Number.isFinite(diff)) throw new Error("人声分离模型输出了无效的采样数据");
+      accompaniment[i] = diff;
+    }
     const wavFormat = { sampleRate, channels: 2, format: "f32le" } as const;
     signal.throwIfAborted();
     yield {

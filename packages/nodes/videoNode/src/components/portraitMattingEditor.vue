@@ -1,10 +1,10 @@
 <template>
   <div class="portraitEditor">
-    <videoPlayer :src="src" readOnly label="原始人像视频" @loadedmetadata="loaded" @ready="emit('ready', $event)">
+    <videoPlayer :src="src" readOnly label="原始人像视频" @loadedmetadata="loaded" @ready="ready = $event; emit('ready', $event)">
       <template #frameOverlay><canvas v-show="show && sample" ref="canvas" aria-label="人像抠像预览" /></template>
     </videoPlayer>
     <div class="tools">
-      <el-button size="small" :disabled="!video" :loading="!!pending" @click="preview">{{ show ? '查看原画面' : '预览当前帧' }}</el-button>
+      <el-button size="small" :disabled="!video || !ready || seeking" :loading="!!pending" @click="preview">{{ show ? '查看原画面' : '预览当前帧' }}</el-button>
       <el-radio-group :modelValue="values.outputMode" size="small" aria-label="输出内容" @update:modelValue="v => emit('updateValues', { outputMode: String(v) })">
         <el-radio-button value="transparent">保留人物，背景透明</el-radio-button><el-radio-button value="mask">黑白遮罩</el-radio-button>
       </el-radio-group>
@@ -25,19 +25,23 @@ const props = defineProps<{ src: string; values: Record<string, string | number>
 const emit = defineEmits<{ ready: [value: boolean]; updateValues: [values: Record<string, string | number>] }>();
 const video = shallowRef<HTMLVideoElement>(), canvas = shallowRef<HTMLCanvasElement>(), pending = shallowRef<AbortController>();
 const sample = shallowRef<{ width: number; height: number; data: Uint8Array }>(), show = ref(false), error = ref("");
+const ready = ref(false), seeking = ref(false);
 const model = useNodeModel();
 function clear() { pending.value?.abort(); pending.value = undefined; sample.value = undefined; show.value = false; error.value = ""; }
 function loaded(event: Event) { video.value = event.target as HTMLVideoElement; }
-watch(() => props.src, () => { clear(); video.value = undefined; emit("ready", false); });
+watch(() => props.src, () => { clear(); video.value = undefined; ready.value = false; seeking.value = false; emit("ready", false); });
 watch(video, (element, _, cleanup) => {
   if (!element) return;
-  element.addEventListener("seeking", clear); element.addEventListener("play", clear);
-  cleanup(() => { element.removeEventListener("seeking", clear); element.removeEventListener("play", clear); });
+  const startSeek = () => { seeking.value = true; clear(); };
+  const endSeek = () => { seeking.value = false; };
+  seeking.value = element.seeking;
+  element.addEventListener("seeking", startSeek); element.addEventListener("seeked", endSeek); element.addEventListener("play", clear);
+  cleanup(() => { element.removeEventListener("seeking", startSeek); element.removeEventListener("seeked", endSeek); element.removeEventListener("play", clear); });
 });
 onScopeDispose(clear);
 async function preview() {
   const element = video.value;
-  if (!element || pending.value) return;
+  if (!element || pending.value || element.readyState < 2 || element.seeking || !element.videoWidth || !element.videoHeight) return;
   if (sample.value) { show.value = !show.value; return; }
   element.pause();
   const controller = new AbortController();
