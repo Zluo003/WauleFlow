@@ -12,6 +12,7 @@ import {
   type JsonSchemaNode,
   type SharedKilnSchemas,
 } from "./kilnArgs";
+import { buildKilnCheatsheet } from "./kilnCheatsheet";
 import { ensureKilnRuntime, evaluateKiln, prepareKiln, type KilnHost, type KilnRenderResult, type KilnRuntime } from "./kilnRuntime";
 import { validateSourcePolicy } from "./sourcePolicy";
 
@@ -202,7 +203,7 @@ const plugin: ToolPlugin = {
     const tools: ToolDefinition[] = [{
       name: "kilnPrepare",
       label: "准备 Holodeck / Kiln 运行环境",
-      description: "显式准备固定 @instruktlabs/kiln 1.6.0 服务端运行环境。首次下载依赖到插件私有 pluginResources；不写作品、不删除文件。需要 Node.js 22.2+。通常每次安装或升级插件只需调用一次；未就绪时先调用此工具再调用 kilnTool。",
+      description: "显式准备固定 @instruktlabs/kiln 1.6.0 服务端运行环境，并在返回中内联建模速查表（cheatsheet）及 kiln_render/kiln_discover 参数 schema。首次下载依赖到插件私有 pluginResources；不写作品、不删除文件。需要 Node.js 22.2+。就绪后优先直接按返回的 cheatsheet 与 advertised tools schema 一次性编写源码调用 kiln_render，仅需生僻 helper 或高级组合件时再按需调用 kiln_discover，避免重复 discover。",
       parameters: z.toJSONSchema(prepareInput, jsonSchemaOptions),
       prepareArguments: prepareKilnPrepareArgs,
       executionMode: "sequential",
@@ -221,6 +222,7 @@ const plugin: ToolPlugin = {
           version: "1.6.0",
           nodeVersion: loaded.nodeVersion,
           tools: advertised,
+          cheatsheet: buildKilnCheatsheet(active.runtime.helperNames),
           evaluator: "AST allowlist + cancellable Node subprocess",
           renderer: "cpu-raster",
           limits: { sourceBytes: 65536, triangles: 50000, glbBytes: 16777216, deadlineMs: 45000, nodeHeapMiB: 512 },
@@ -230,7 +232,7 @@ const plugin: ToolPlugin = {
     }, {
       name: "kilnTool",
       label: "Holodeck / Kiln 官方建模工具",
-      description: "调用官方 Kiln 1.6.0 的真实工具定义与实现。name=schemas,args={} 返回各官方工具完整输入结构；kiln_discover 查询真实 API/示例/限制。先发送 code 到 kiln_validate 或 kiln_render，保留返回 programRef，用 kiln_source 阅读真实源码、kiln_edit 精确改动、kiln_render/inspect 获取真实多视图图片与诊断。图片会直接返回给模型；CPU 图只用于几何审查。programRef 的源码在工作区不可变保存，跨对话仍可用。纯 Kiln kit 与安全 THREE 能力可用，禁止主机 I/O、动态代码及反射。",
+      description: "调用官方 Kiln 1.6.0 的真实工具定义与实现。优先直接依据 kilnPrepare 返回的 cheatsheet 与 advertised tools schema 一次性编写源码调用 kiln_render（直接校验、构建并出图），保留返回的 programRef 用于后续 kiln_source、kiln_edit、kiln_render 与 kiln_inspect；仅需速查表未覆盖的生僻 helper 或高级组合件时再按需调用 kiln_discover，避免盲目重复 discover；传 name=schemas,args={} 可查全部官方工具完整入参结构。图片会直接返回给模型；CPU 图只用于几何审查。programRef 的源码在工作区不可变保存，跨对话仍可用。纯 Kiln kit 与安全 THREE 能力可用，禁止主机 I/O、动态代码及反射。",
       parameters: z.toJSONSchema(toolInput, jsonSchemaOptions),
       prepareArguments: prepareKilnToolArgs,
       executionMode: "sequential",
