@@ -44,12 +44,14 @@ import { resolveAssetModel } from "./assetModelResolver";
 import { createRiggedPerson } from "./riggedPerson";
 import { createSceneBrushStroke } from "./sceneBrushStroke";
 import type { SceneBrushSettings, SceneBrushStatus } from "./sceneBrushAssets";
+import { createClayRenderController, tagObjectClayMaterials, type ClayRenderStyle } from "./clayRenderStyle";
 import { defaultAtmosphere, getObjectGravityEnabled, sharesSceneContent } from "./sceneDocument";
 import type {
   EditorTool, EditorView, SceneAnchor, SceneAsset, SceneDocument, SceneObject, SceneTerrain, SceneWeather, SceneTime, Vector3Value,
 } from "./sceneDocument";
 
 export { disposeObject } from "./sceneResources";
+export type { ClayRenderStyle } from "./clayRenderStyle";
 
 type ViewportOptions = {
   document: SceneDocument;
@@ -355,9 +357,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
   let extraMonitorEpoch = 0;
   let extraMonitorFollowUp = false;
   let scenePrepared = false;
-  const clayArrayCache = new WeakMap<Material[], Material[]>();
   let navigationMode: "orbit" | "fly" = "orbit";
-  let clayMode = false;
   let showAllCameras = true;
   let cameraLabelsSignature = "";
   let cameraPlacement: { pointer: number; position: Vector3; groundY: number; target: Vector3 } | undefined;
@@ -497,8 +497,6 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
   roomEnv.dispose();
   scene.environment = envTarget.texture;
   scene.environmentIntensity = 0.45;
-  // 纯净白模（Clay）模式统一哑光石膏材质，保留阴影明暗层次。
-  const clayMaterial = new MeshStandardMaterial({ color: "#e6e9ef", roughness: 0.86, metalness: 0.02 });
   const controls = new OrbitControls(camera, canvas);
   controls.mouseButtons.LEFT = MOUSE.ROTATE;
   controls.mouseButtons.RIGHT = MOUSE.PAN;
@@ -599,6 +597,20 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
   scene.add(worldWeather.group);
   const worldCelestials = createWorldCelestials();
   scene.add(worldCelestials.group);
+  const clayRenderer = createClayRenderController({
+    scene,
+    renderer,
+    sun,
+    sky,
+    ambient,
+    floor,
+    objectRoot,
+    getTerrainGroup: () => terrainSurface?.group,
+    getStaticBatchGroup: () => scene.getObjectByName("staticSceneBatches") ?? undefined,
+    getHiddenInClay: () => [worldWeather.group, worldCelestials.group],
+    resolveObjectById: id => records.get(id)?.object,
+    getSceneSpan: () => Math.max(weatherTerrainSize, weatherSceneSize, currentTerrain()?.size ?? 0, 80),
+  });
   const worldLife = createWorldLife(scene);
   let performanceSeek: { time: SceneTime; life: ReturnType<typeof worldLife.snapshot>; jump: boolean } | undefined;
   const performanceOverlay = createPerformanceOverlay({
@@ -1318,41 +1330,8 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     publishObjectAnchor({ x: Math.round(x * 2) / 2, y: Math.round(y * 2) / 2, handleX: Math.round(handleX * 2) / 2, handleY: Math.round(handleY * 2) / 2, metersPerPixel: Math.round(metersPerPixel * 100000) / 100000 });
   }
 
-  function isClaySkippedMaterial(material: Material | undefined) {
-    if (!material) return true;
-    const extra = material as Material & { userData?: { fixedColor?: boolean }; defines?: Record<string, unknown> };
-    if (extra.userData?.fixedColor || extra.defines?.sceneBatchUsesWind) return true;
-    return !(material instanceof MeshStandardMaterial) && material.onBeforeCompile !== Material.prototype.onBeforeCompile;
-  }
-
   function withClayOverride(render: () => void) {
-    if (!clayMode) { render(); return; }
-    const saved: { mesh: Mesh; material: Material | Material[] }[] = [];
-    const applyRoot = (root: Object3D | undefined) => {
-      if (!root) return;
-      root.traverseVisible(child => {
-        if (!(child instanceof Mesh)) return;
-        const source = child.material;
-        if (Array.isArray(source)) {
-          let next = clayArrayCache.get(source);
-          if (!next) {
-            next = source.map(mat => isClaySkippedMaterial(mat) ? mat : clayMaterial);
-            clayArrayCache.set(source, next);
-          }
-          if (next.some((mat, index) => mat !== source[index])) {
-            saved.push({ mesh: child, material: source });
-            child.material = next;
-          }
-        } else if (!isClaySkippedMaterial(source)) {
-          saved.push({ mesh: child, material: source });
-          child.material = clayMaterial;
-        }
-      });
-    };
-    applyRoot(objectRoot);
-    applyRoot(scene.getObjectByName("staticSceneBatches") ?? undefined);
-    try { render(); }
-    finally { for (const item of saved) item.mesh.material = item.material; }
+    clayRenderer.withOverride(render);
   }
 
   // ACT: 静态合批与白模材质覆盖每帧外提执行一次，主视口与各画中画监视器共用，避免单帧反复遍历合批与替换材质。
@@ -1751,9 +1730,25 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     invalidate();
   }
 
+  function setClayStyle(style: ClayRenderStyle) {
+    if (!clayRenderer.setStyle(style)) return;
+    // 切换白模与实景风格时主光方向或材质层级会变化，立即触发一次阴影贴图与画中画重绘。
+    renderer.shadowMap.needsUpdate = true;
+    viewfinderDrawn.set(0, 0);
+    monitorDrawn.set(0, 0);
+    invalidate();
+  }
+
+  function getClayStyle(): ClayRenderStyle {
+    return clayRenderer.getStyle();
+  }
+
   function setClayMode(enabled: boolean) {
-    if (clayMode === enabled) return;
-    clayMode = enabled;
+    setClayStyle(enabled ? "pure" : "off");
+  }
+
+  function setClayEdgeCrease(enabled: boolean) {
+    if (!clayRenderer.setEdgeCreaseEnabled(enabled)) return;
     invalidate();
   }
 
@@ -3457,6 +3452,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
       const previousWeather = record.weather;
       const previous = new Group();
       if (record.group.children.length) previous.add(...record.group.children);
+      tagObjectClayMaterials(content, current);
       record.group.add(content);
       record.group.position.copy(staging.position);
       record.group.rotation.copy(staging.rotation);
@@ -3477,6 +3473,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
       record.weather.syncBounds();
       recordCollision(object.id, record);
       previousWeather?.dispose();
+      clayRenderer.releaseObjectEdges(previous);
       disposeObject(previous);
       gravityWake = true;
       gravitySleeping = false;
@@ -3755,6 +3752,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
       objectRoot.remove(record.group);
       staticBatches.remove(record.group);
       record.weather?.dispose();
+      clayRenderer.releaseObjectEdges(record.group);
       disposeObject(record.group);
       windRecords.delete(record);
       records.delete(id);
@@ -5416,6 +5414,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     scene.remove(worldCelestials.group);
     worldCelestials.dispose();
     for (const record of records.values()) record.weather?.dispose();
+    clayRenderer.dispose();
     disposeObject(scene);
     for (const template of modelTemplates.values()) disposeObject(template.model);
     modelTemplates.clear();
@@ -5423,7 +5422,6 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     scene.environment = null;
     envTarget.dispose();
     pmrem.dispose();
-    clayMaterial.dispose();
     renderer.dispose();
     renderer.forceContextLoss();
     records.clear();
@@ -5438,7 +5436,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     sync, setTool, setHelpersVisible, setObjectDragEnabled, setObjectDragMode, setObjectEditing, setTerrainBrush, cancelTerrainStroke, finishTerrainStroke, cancelObjectDrag, cancelFirstPersonLook, cancelBoxSelection, getObjectPlacements, getObjectHeight, getObjectHeightPerPixel, constrainTransform, setSceneAnchor, setNavigationEnabled, handleNavigationKey, select, selectObjects, selectTerrainTree, focus, focusObjects, focusTerrainTree, getBounds, whenReady, capture, captureCanvas, beginCaptureBatch, endCaptureBatch, getTerrainRenderQuality, dispose,
     getView: readView,
     getEditorView: readView,
-    setCamerasVisible, setShowAllCameras, setCameraEditing, setCameraPose, getCameraPose, getExportCameraPose, resetExportGimbals, getProgramCameraId, setViewfinder, setMonitor, setCameraMonitor, pullBackFromPose, setNavigationMode, setClayMode, setFilmPreview, getFilmRange, getWorldSeconds, setCameraShotSelection, setCameraPathDrawing, pickTrackPoint, setCameraAnchorSelection, groundHeightAt, pickSceneObject, sightBlocked, surfaceColorAt, getSubjectPosition: resolveSubject,
+    setCamerasVisible, setShowAllCameras, setCameraEditing, setCameraPose, getCameraPose, getExportCameraPose, resetExportGimbals, getProgramCameraId, setViewfinder, setMonitor, setCameraMonitor, pullBackFromPose, setNavigationMode, setClayMode, setClayStyle, getClayStyle, setClayEdgeCrease, setFilmPreview, getFilmRange, getWorldSeconds, setCameraShotSelection, setCameraPathDrawing, pickTrackPoint, setCameraAnchorSelection, groundHeightAt, pickSceneObject, sightBlocked, surfaceColorAt, getSubjectPosition: resolveSubject,
     getWorldHour,
     getWorldTime,
     seekPerformance, seekExportFrame, settleClock, restartPerformance, createStageProbe,
