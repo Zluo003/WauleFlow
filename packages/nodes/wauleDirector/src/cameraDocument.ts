@@ -1,5 +1,21 @@
 import { z } from "@wauleflow/nodes-scaffold/runtime";
 import { markMessages } from "@wauleflow/i18n/vue";
+import {
+  cameraEasingKinds,
+  cameraShakeStyles,
+  computeCompositionAim,
+  evaluateCameraEasing,
+  hashCameraSeed,
+  sampleDampedTrajectory,
+  sampleHandheldShake,
+  stepCriticallyDampedSpringVec3,
+  type CameraComposition,
+  type CameraEasing,
+  type CameraShakeStyle,
+} from "./cameraKinematics";
+
+export { cameraEasingKinds, cameraShakeStyles };
+export type { CameraComposition, CameraEasing, CameraShakeStyle };
 
 const coordinate = z.number().finite().min(-10000).max(10000);
 const vector = z.strictObject({ x: coordinate, y: coordinate, z: coordinate });
@@ -71,19 +87,50 @@ export const cameraTrackingSchema = z.strictObject({
 }).refine(track => !!track.objectId || !!track.point, { path: ["point"], message: "跟踪需要一个物体或一个点" });
 export const trackingDefaults = { smooth: 0.4, deadzone: 0, limit: 180, stabilize: 0.5 } as const;
 
+// 电影运镜原语预设（全部 optional，兼容旧版文档）。
+export const cameraMovePresets = [
+  "pushIn",
+  "pullReveal",
+  "dollyZoom",
+  "arcOrbitLeft",
+  "arcOrbitRight",
+  "whipPanLeft",
+  "whipPanRight",
+  "craneUp",
+  "craneDown",
+  "steadicamFollow",
+  "overShoulder",
+] as const;
+export type CameraMovePreset = (typeof cameraMovePresets)[number];
+
+// 三分法与动态运动提前量构图参数（全部 optional）。
+export const cameraCompositionSchema = z.strictObject({
+  offsetX: z.number().finite().min(-0.8).max(0.8).optional(),
+  offsetY: z.number().finite().min(-0.8).max(0.8).optional(),
+  headroom: z.number().finite().min(0).max(0.6).optional(),
+  leadRoom: z.number().finite().min(0).max(1).optional(),
+});
+
 // ACT: 一段镜头只有一个画面frame，再加一条划出来的机位轨迹path：这段时间里机位沿轨迹从头走到尾，镜头始终对着注视点；
 // aimEnd是这段镜头结束时的注视点（摇镜）；焦段、转向、翻滚的变化都写在关键点keys里。
 const shotFields = {
   frame: cameraFramingSchema,
   path: z.array(pathPoint).min(2).max(maxPathPoints).optional(),
   aimEnd: vector.optional(),
-  easing: z.enum(["smooth", "linear"]).optional(),
+  easing: z.enum(cameraEasingKinds).optional(),
   // 这段镜头自己的跟踪：同一台机位不同镜头段可以盯不同的东西；没有时沿用机位的跟踪。
   track: cameraTrackingSchema.optional(),
   keys: z.array(shotKeySchema).max(64).optional(),
-  // 手持感：shake是晃动强度（0–1），shakeRate是晃动节奏倍数；按时间生成，拖播放头时画面稳定可复现。
+  // 手持感：shake是晃动强度（0–1），shakeRate是晃动节奏倍数，shakeStyle决定呼吸/步行/冲击噪声质感；按时间确定性生成。
   shake: z.number().finite().min(0).max(1).optional(),
   shakeRate: z.number().finite().min(0.25).max(4).optional(),
+  shakeStyle: z.enum(cameraShakeStyles).optional(),
+  // 电影构图偏移与动态运动提前量（三分法、头顶留白与运动前方留白）。
+  composition: cameraCompositionSchema.optional(),
+  // 临界阻尼弹簧时间常数（0–2秒），模拟斯坦尼康惯性与云台柔和启停。
+  damping: z.number().finite().min(0).max(2).optional(),
+  // 电影运镜原语标记（如 dollyZoom 实时同步焦段、steadicamFollow 斯坦尼康手感等）。
+  movePreset: z.enum(cameraMovePresets).optional(),
   // 几台机位的镜头段时间重叠时，成片播front大的那段（在成片行里点选决定）。
   front: z.number().int().min(0).max(1000000).optional(),
   // 镜头备注：这段镜头里的台词或画面说明；监看和全屏预演显示成字幕，镜头表写进备注栏。
@@ -120,7 +167,34 @@ export type CameraShot = z.infer<typeof cameraShotSchema>;
 export type CameraTracking = z.infer<typeof cameraTrackingSchema>;
 export type SceneCamera = z.infer<typeof cameraTrackSchema>;
 /** 一段取景：镜头段，或机位在镜头段以外时刻的画面。 */
-export type CameraTake = Pick<CameraShot, "frame" | "path" | "aimEnd" | "easing" | "shake" | "shakeRate" | "track" | "keys">;
+export type CameraTake = Pick<
+  CameraShot,
+  "frame" | "path" | "aimEnd" | "easing" | "shake" | "shakeRate" | "shakeStyle" | "track" | "keys" | "composition" | "damping" | "movePreset"
+>;
+/** 取样参数（全可选，保持旧版两参调用完全兼容）。 */
+export type SampleCameraTakeOptions = {
+  duration?: number;
+  subjectVelocity?: Vector;
+  subjectFacing?: Vector;
+  skipComposition?: boolean;
+};
+/** 跟踪求解附加选项（全可选，支持构图偏置、运动提前量、希区柯克同步变焦与弹簧阻尼）。 */
+export type CameraTrackingApplyOptions = {
+  composition?: CameraComposition;
+  subjectVelocity?: Vector;
+  subjectFacing?: Vector;
+  dollyZoom?: boolean;
+  dollyReferenceDistance?: number;
+  previousPose?: CameraFraming;
+  deltaTime?: number;
+  damping?: number;
+};
+/** 场景机位采样扩展选项（可选提供按时间求主体位置的回调，用于估算运动速度驱动 leadRoom）。 */
+export type SampleSceneCameraOptions = {
+  subjectVelocity?: Vector;
+  subjectFacing?: Vector;
+  resolveAt?: (track: CameraTracking, time: number) => Vector | undefined;
+};
 /** 取样出来的画面：有关键点时带up（画面上方向），整圈翻滚、翻跟头都能表示；存回文档前用toFraming去掉。 */
 export type CameraPose = CameraFraming & { up?: Vector };
 export function toFraming(pose: CameraPose): CameraFraming {
@@ -231,20 +305,67 @@ export function sampleCameraPath(anchors: readonly Vector[], progress: number): 
 export function getPathLength(points: readonly Vector[]) { const curve = getPathCurve(points); return pathLengths(curve)[curve.length - 1]!; }
 function polylineLength(points: readonly Vector[]) { return pathLengths(points)[points.length - 1]!; }
 
-/** 一段取景在进度progress（0–1）时的画面，不含跟踪。 */
-export function sampleCameraTake(take: CameraTake, progress: number): CameraPose {
+function computeDollyZoomFocal(frame: CameraFraming, position: Vector, target: Vector, referenceDistance?: number) {
+  const initialDistance = Math.max(0.05, referenceDistance ?? separation(frame.position, frame.target));
+  const currentDistance = Math.max(0.05, separation(position, target));
+  return clampFocal(frame.focalLength * (currentDistance / initialDistance));
+}
+
+function resolveTakeDuration(take: CameraTake, override?: number) {
+  if (override !== undefined && Number.isFinite(override) && override > 0) return override;
+  const timed = take as Partial<Pick<CameraShot, "start" | "end">>;
+  if (timed.start !== undefined && timed.end !== undefined && timed.end > timed.start) {
+    return Math.max(minShotSeconds, timed.end - timed.start);
+  }
+  return 3;
+}
+
+/** 一段取景在进度progress（0–1）时的画面，不含跟踪；支持电影缓动、临界阻尼弹簧、希区柯克同步变焦与三分法构图偏移。 */
+export function sampleCameraTake(take: CameraTake, progress: number, options?: SampleCameraTakeOptions): CameraPose {
   const t = clampUnit(progress);
-  const amount = take.easing === "linear" ? t : t * t * (3 - 2 * t);
+  const amount = evaluateCameraEasing(take.easing, t);
   const { frame } = take;
-  const position = take.path ? sampleCameraPath(take.path, amount) : { ...frame.position };
-  let target = take.aimEnd ? mixed(frame.target, take.aimEnd, amount) : { ...frame.target };
+  const damping = take.damping ?? 0;
+  const duration = resolveTakeDuration(take, options?.duration);
+  const evalPosition = (sampleProgress: number): Vector => {
+    const eased = evaluateCameraEasing(take.easing, sampleProgress);
+    return take.path ? sampleCameraPath(take.path, eased) : { ...frame.position };
+  };
+  const evalTarget = (sampleProgress: number): Vector => {
+    const eased = evaluateCameraEasing(take.easing, sampleProgress);
+    return take.aimEnd ? mixed(frame.target, take.aimEnd, eased) : { ...frame.target };
+  };
+  const position = take.path
+    ? damping > 0.0001
+      ? sampleDampedTrajectory(evalPosition, t, duration, damping)
+      : sampleCameraPath(take.path, amount)
+    : { ...frame.position };
+  let target = take.aimEnd
+    ? damping > 0.0001
+      ? sampleDampedTrajectory(evalTarget, t, duration, damping)
+      : mixed(frame.target, take.aimEnd, amount)
+    : { ...frame.target };
   if (separation(position, target) <= 0.000001) target = added(position, getCameraBasis(frame).forward);
-  const focalLength = frame.focalLength;
+  const dollyFocal = take.movePreset === "dollyZoom" ? computeDollyZoomFocal(frame, position, target) : frame.focalLength;
+  const focalLength = dollyFocal;
+  if (!options?.skipComposition && take.composition) {
+    target = computeCompositionAim({
+      position,
+      target,
+      focalLength,
+      aspect: filmAspect,
+      composition: take.composition,
+      subjectVelocity: options?.subjectVelocity,
+      subjectFacing: options?.subjectFacing,
+    });
+    if (separation(position, target) <= 0.000001) target = added(position, getCameraBasis(frame).forward);
+  }
   const roll = frame.roll ?? 0;
   if (!take.keys?.length) return { position, target, focalLength, ...(Math.abs(roll) > 0.0001 ? { roll } : {}) };
-  // 镜头关键点按时间（不是缓动后的位置）过渡焦段与朝向。
+  // 镜头关键点按时间（不是缓动后的位置）过渡焦段与朝向；希区柯克变焦时保持焦段与实时距离严格同步。
   const lens = getShotKeyValues(take, t);
-  return { ...orientCamera(position, target, roll, lens.pan, lens.tilt, lens.roll), focalLength: clampFocal(lens.focal) };
+  const finalFocal = take.movePreset === "dollyZoom" ? dollyFocal : clampFocal(lens.focal);
+  return { ...orientCamera(position, target, roll, lens.pan, lens.tilt, lens.roll), focalLength: finalFocal };
 }
 
 function wrapDegrees(value: number) { const wrapped = ((value + 180) % 360 + 360) % 360 - 180; return Math.abs(wrapped) < 0.0001 ? 0 : Math.round(wrapped * 100) / 100; }
@@ -309,35 +430,36 @@ function anchorDistances(points: readonly Vector[]) {
 export function getCameraTrackingAt(camera: SceneCamera, time: number): CameraTracking | undefined {
   return getCameraShotAt(camera, time)?.track ?? camera.track;
 }
-// ACT: 手持感：几组频率互不成倍数的正弦叠成平滑的随机晃动（位置、转向、俯仰、横滚各一路），由时间和镜头段决定，
-// 同一时刻永远是同一个晃法，拖播放头、反复预演都一样。跟踪、云台之后再叠加，像人扛着稳定器拍。
-function seedOf(text: string) { let hash = 2166136261; for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619); return (hash >>> 0) / 4294967296; }
+// ACT: 确定性平滑梯度噪声手持感（呼吸微晃/步行跟拍/冲击震动），由时间与镜头段种子确定生成，任意 seek 绝对一致。
 export function applyHandheld(pose: CameraFraming, camera: SceneCamera, time: number): CameraFraming {
   const shot = getCameraShotAt(camera, time);
   const amount = shot?.shake ?? 0;
   if (!shot || amount <= 0) return pose;
-  const seed = seedOf(shot.id) * 100, t = time * (shot.shakeRate ?? 1);
-  const noise = (channel: number) => {
-    const phase = seed + channel * 7.31;
-    return 0.55 * Math.sin(2 * Math.PI * 0.37 * t + phase) + 0.3 * Math.sin(2 * Math.PI * 0.91 * t + phase * 1.7) + 0.15 * Math.sin(2 * Math.PI * 2.3 * t + phase * 2.9);
-  };
+  const sample = sampleHandheldShake({
+    time,
+    shotStart: shot.start,
+    seed: hashCameraSeed(shot.id),
+    amount,
+    rate: shot.shakeRate ?? 1,
+    style: shot.shakeStyle ?? "breath",
+  });
   const posed = pose as CameraPose;
   if (posed.up) {
-    // 有up（关键点控制的朝向，可能倒着拍）：在镜头自己的坐标里加一点位移、转向、俯仰和翻滚。
+    // 有up（关键点控制的朝向，可能倒着拍）：在镜头自己的坐标里加位移、转向、俯仰和翻滚。
     const offsetVector = difference(pose.target, pose.position), distance = length(offsetVector);
     const forward = normalized(offsetVector), up = normalized(posed.up), right = normalized(cross(forward, up));
-    const shift = added(added(scaled(right, noise(0) * 0.05 * amount), scaled(up, noise(1) * 0.04 * amount)), scaled(forward, noise(2) * 0.03 * amount));
+    const shift = added(added(scaled(right, sample.shiftRight), scaled(up, sample.shiftUp)), scaled(forward, sample.shiftForward));
     const position = clampVector(added(pose.position, shift));
-    const turned = normalized(added(added(forward, scaled(right, Math.tan(noise(3) * 1.6 * amount * Math.PI / 180))), scaled(up, Math.tan(noise(4) * 1.2 * amount * Math.PI / 180))));
+    const turned = normalized(added(added(forward, scaled(right, Math.tan(sample.yawDeg * Math.PI / 180))), scaled(up, Math.tan(sample.pitchDeg * Math.PI / 180))));
     const upright = normalized(difference(up, scaled(turned, up.x * turned.x + up.y * turned.y + up.z * turned.z)));
-    const angle = noise(5) * 2.2 * amount * Math.PI / 180;
+    const angle = sample.rollDeg * Math.PI / 180;
     return { ...pose, position, target: clampVector(added(position, scaled(turned, distance))), up: normalized(added(scaled(upright, Math.cos(angle)), scaled(cross(turned, upright), Math.sin(angle)))) } as CameraPose;
   }
   const { right, up, forward } = getCameraBasis(pose);
-  const offset = added(added(scaled(right, noise(0) * 0.05 * amount), scaled(up, noise(1) * 0.04 * amount)), scaled(forward, noise(2) * 0.03 * amount));
+  const offset = added(added(scaled(right, sample.shiftRight), scaled(up, sample.shiftUp)), scaled(forward, sample.shiftForward));
   const moved = withFraming(pose, clampVector(added(pose.position, offset)), clampVector(added(pose.target, offset)));
-  const looked = lookCamera(moved, noise(3) * 1.6 * amount * Math.PI / 180, noise(4) * 1.2 * amount * Math.PI / 180);
-  return rollCamera(looked, noise(5) * 2.2 * amount);
+  const looked = lookCamera(moved, sample.yawDeg * Math.PI / 180, sample.pitchDeg * Math.PI / 180);
+  return rollCamera(looked, sample.rollDeg);
 }
 
 export function getCameraShot(camera: SceneCamera, shotId?: string | null) {
@@ -376,27 +498,123 @@ export function getContinuousCameraTracking(camera: SceneCamera, time: number): 
   return getContinuousCameraShot(camera, time)?.shot.track ?? camera.track;
 }
 
-/** 机位在成片第time秒的画面：落在镜头段里按镜头段走，否则是机位自身的画面；再按跟踪瞄准或跟随物体。 */
-export function sampleSceneCamera(camera: SceneCamera, time: number, resolve?: CameraSubjectResolver): CameraFraming {
+function estimateSubjectVelocity(track: CameraTracking, time: number, resolveAt?: (track: CameraTracking, at: number) => Vector | undefined): Vector | undefined {
+  if (!resolveAt) return undefined;
+  const eps = 0.06;
+  const before = resolveAt(track, Math.max(0, time - eps));
+  const after = resolveAt(track, time + eps);
+  if (!before || !after) return undefined;
+  const span = (time + eps) - Math.max(0, time - eps);
+  if (span <= 1e-4) return undefined;
+  return scaled(difference(after, before), 1 / span);
+}
+
+/** 机位在成片第time秒的画面：落在镜头段里按镜头段走，否则是机位自身的画面；再按跟踪瞄准或跟随物体并叠加构图偏移。 */
+export function sampleSceneCamera(
+  camera: SceneCamera,
+  time: number,
+  resolve?: CameraSubjectResolver,
+  options?: SampleSceneCameraOptions,
+): CameraFraming {
   const at = Number.isFinite(time) ? Math.max(0, time) : 0;
   const shot = getCameraShotAt(camera, at);
-  const pose = shot ? sampleCameraTake(shot, (at - shot.start) / Math.max(0.000001, shot.end - shot.start)) : copyFraming(camera.frame);
-  return applyCameraTracking(pose, shot?.track ?? camera.track, resolve);
+  const track = shot?.track ?? camera.track;
+  const resolver: CameraSubjectResolver | undefined = resolve ?? (options?.resolveAt ? item => options.resolveAt!(item, at) : undefined);
+  const subject = track && resolver?.(track);
+  const subjectVelocity = options?.subjectVelocity ?? (track && subject ? estimateSubjectVelocity(track, at, options?.resolveAt) : undefined);
+  const progress = shot ? (at - shot.start) / Math.max(0.000001, shot.end - shot.start) : 0;
+  const duration = shot ? Math.max(minShotSeconds, shot.end - shot.start) : undefined;
+  // 若跟踪命中主体且带有构图偏移，先取未加构图偏置的基础取景，再在实时主体坐标上统一计算构图偏置避免双倍叠加。
+  const pose = shot
+    ? sampleCameraTake(shot, progress, {
+        duration,
+        subjectVelocity,
+        subjectFacing: options?.subjectFacing,
+        skipComposition: !!(subject && shot.composition),
+      })
+    : copyFraming(camera.frame);
+  if (!track || !subject) return pose;
+  return applyCameraTracking(pose, track, () => subject, {
+    composition: shot?.composition,
+    subjectVelocity,
+    subjectFacing: options?.subjectFacing,
+    dollyZoom: shot?.movePreset === "dollyZoom",
+    dollyReferenceDistance: shot ? separation(shot.frame.position, shot.frame.target) : undefined,
+    damping: shot?.damping,
+  });
 }
 
 /** 单机位全程连续画面：无镜头段时沿用机位自身取景与跟踪；有镜头段时在首段前守起点、段内走运镜、段后守落幅。 */
-export function sampleContinuousCamera(camera: SceneCamera, time: number, resolve?: CameraSubjectResolver): CameraFraming {
+export function sampleContinuousCamera(
+  camera: SceneCamera,
+  time: number,
+  resolve?: CameraSubjectResolver,
+  options?: SampleSceneCameraOptions,
+): CameraFraming {
   const at = Number.isFinite(time) ? Math.max(0, time) : 0;
   const active = getContinuousCameraShot(camera, at);
-  const pose = active ? sampleCameraTake(active.shot, active.progress) : copyFraming(camera.frame);
-  return applyCameraTracking(pose, active?.shot.track ?? camera.track, resolve);
+  const shot = active?.shot;
+  const track = shot?.track ?? camera.track;
+  const resolver: CameraSubjectResolver | undefined = resolve ?? (options?.resolveAt ? item => options.resolveAt!(item, at) : undefined);
+  const subject = track && resolver?.(track);
+  const subjectVelocity = options?.subjectVelocity ?? (track && subject ? estimateSubjectVelocity(track, at, options?.resolveAt) : undefined);
+  const duration = shot ? Math.max(minShotSeconds, shot.end - shot.start) : undefined;
+  const pose = active
+    ? sampleCameraTake(active.shot, active.progress, {
+        duration,
+        subjectVelocity,
+        subjectFacing: options?.subjectFacing,
+        skipComposition: !!(subject && active.shot.composition),
+      })
+    : copyFraming(camera.frame);
+  if (!track || !subject) return pose;
+  return applyCameraTracking(pose, track, () => subject, {
+    composition: shot?.composition,
+    subjectVelocity,
+    subjectFacing: options?.subjectFacing,
+    dollyZoom: shot?.movePreset === "dollyZoom",
+    dollyReferenceDistance: shot ? separation(shot.frame.position, shot.frame.target) : undefined,
+    damping: shot?.damping,
+  });
 }
 
-export function applyCameraTracking(pose: CameraFraming, track: CameraTracking | undefined, resolve?: CameraSubjectResolver): CameraFraming {
+export function applyCameraTracking(
+  pose: CameraFraming,
+  track: CameraTracking | undefined,
+  resolve?: CameraSubjectResolver,
+  options?: CameraTrackingApplyOptions,
+): CameraFraming {
   const subject = track && resolve?.(track);
   if (!track || !subject) return pose;
-  const position = track.mode === "follow" ? clampVector(added(subject, difference(pose.position, pose.target))) : pose.position;
-  return separation(position, subject) > 0.000001 ? { ...pose, position, target: { ...subject } } : pose;
+  let position = track.mode === "follow" ? clampVector(added(subject, difference(pose.position, pose.target))) : { ...pose.position };
+  let aimTarget: Vector = { ...subject };
+  if (options?.previousPose && options.deltaTime && options.deltaTime > 0) {
+    const smoothTime = options.damping ?? track.smooth ?? trackingDefaults.smooth;
+    if (smoothTime > 0.0001) {
+      const zeroVelocity = { x: 0, y: 0, z: 0 };
+      if (track.mode === "follow") {
+        position = clampVector(stepCriticallyDampedSpringVec3(options.previousPose.position, position, zeroVelocity, smoothTime, options.deltaTime).value);
+      }
+      aimTarget = clampVector(stepCriticallyDampedSpringVec3(options.previousPose.target, aimTarget, zeroVelocity, smoothTime, options.deltaTime).value);
+    }
+  }
+  if (separation(position, aimTarget) <= 0.000001) return pose;
+  const focalLength = options?.dollyZoom
+    ? computeDollyZoomFocal(pose, position, aimTarget, options.dollyReferenceDistance)
+    : pose.focalLength;
+  if (options?.composition) {
+    const framedTarget = computeCompositionAim({
+      position,
+      target: aimTarget,
+      focalLength,
+      aspect: filmAspect,
+      composition: options.composition,
+      subjectVelocity: options.subjectVelocity,
+      subjectFacing: options.subjectFacing,
+    });
+    if (separation(position, framedTarget) > 0.000001) aimTarget = framedTarget;
+  }
+  return { ...pose, position, target: aimTarget, focalLength };
 }
 
 /** 这一刻有镜头段的机位，按成片优先级排好：front大的在前，一样时开始得晚的在前。 */
@@ -470,11 +688,11 @@ export function splitCameraShot(camera: SceneCamera, shotId: string, time: numbe
   const shot = getCameraShot(camera, shotId);
   if (!shot || !Number.isFinite(time) || time < shot.start + minShotSeconds - 1e-6 || time > shot.end - minShotSeconds + 1e-6) throw new Error("切点离镜头段两端太近（每段至少0.2秒）");
   const progress = (time - shot.start) / (shot.end - shot.start);
-  const amount = shot.easing === "linear" ? progress : progress * progress * (3 - 2 * progress);
+  const amount = evaluateCameraEasing(shot.easing, progress);
   const { frame } = shot;
   const actual = sampleCameraTake(shot, progress);
   const baseTarget = shot.aimEnd ? mixed(frame.target, shot.aimEnd, amount) : { ...frame.target };
-  const baseFocal = frame.focalLength;
+  const baseFocal = shot.movePreset === "dollyZoom" ? actual.focalLength : frame.focalLength;
   const baseRoll = frame.roll ?? 0;
   let head: PathPoint[] | undefined, tail: PathPoint[] | undefined;
   if (shot.path) {
@@ -510,11 +728,50 @@ export function removeCameraShot(camera: SceneCamera, shotId: string): SceneCame
   return shots.length ? { ...rest, shots } : rest;
 }
 
-const takeKeys = ["frame", "path", "aimEnd", "easing", "shake", "shakeRate", "track", "keys"] as const;
+const takeKeys = [
+  "frame",
+  "path",
+  "aimEnd",
+  "easing",
+  "shake",
+  "shakeRate",
+  "shakeStyle",
+  "track",
+  "keys",
+  "composition",
+  "damping",
+  "movePreset",
+] as const;
+
+function cleanComposition(composition: CameraComposition | undefined): CameraComposition | undefined {
+  if (!composition) return undefined;
+  const cleaned: CameraComposition = {
+    ...(composition.offsetX !== undefined && Math.abs(composition.offsetX) > 1e-5 ? { offsetX: composition.offsetX } : {}),
+    ...(composition.offsetY !== undefined && Math.abs(composition.offsetY) > 1e-5 ? { offsetY: composition.offsetY } : {}),
+    ...(composition.headroom !== undefined ? { headroom: composition.headroom } : {}),
+    ...(composition.leadRoom !== undefined && composition.leadRoom > 1e-5 ? { leadRoom: composition.leadRoom } : {}),
+  };
+  return Object.keys(cleaned).length ? cleaned : undefined;
+}
+
 export function getCameraTake(source: CameraTake | SceneCamera): CameraTake {
   const { frame } = source;
   const take = source as CameraTake;
-  return { frame, ...(take.path ? { path: take.path } : {}), ...(take.aimEnd ? { aimEnd: take.aimEnd } : {}), ...(take.easing && take.easing !== "smooth" ? { easing: take.easing } : {}), ...(take.shake ? { shake: take.shake } : {}), ...(take.shake && take.shakeRate && take.shakeRate !== 1 ? { shakeRate: take.shakeRate } : {}), ...(take.track ? { track: take.track } : {}), ...(take.keys?.length ? { keys: [...take.keys].sort((a, b) => a.at - b.at) } : {}) };
+  const composition = cleanComposition(take.composition);
+  return {
+    frame,
+    ...(take.path ? { path: take.path } : {}),
+    ...(take.aimEnd ? { aimEnd: take.aimEnd } : {}),
+    ...(take.easing && take.easing !== "smooth" ? { easing: take.easing } : {}),
+    ...(take.shake ? { shake: take.shake } : {}),
+    ...(take.shake && take.shakeRate && take.shakeRate !== 1 ? { shakeRate: take.shakeRate } : {}),
+    ...(take.shakeStyle ? { shakeStyle: take.shakeStyle } : {}),
+    ...(take.track ? { track: take.track } : {}),
+    ...(take.keys?.length ? { keys: [...take.keys].sort((a, b) => a.at - b.at) } : {}),
+    ...(composition ? { composition } : {}),
+    ...(take.damping && take.damping > 0 ? { damping: take.damping } : {}),
+    ...(take.movePreset ? { movePreset: take.movePreset } : {}),
+  };
 }
 /** 改写一段镜头的取景；shotId为空时改机位自身的画面（只有frame）。 */
 export function updateCameraTake(camera: SceneCamera, shotId: string | null | undefined, patch: (take: CameraTake) => CameraTake): SceneCamera {
@@ -709,8 +966,11 @@ const shotSizeHeights: Record<(typeof shotSizeKinds)[number], number> = { extrem
 
 /** 运镜：推拉沿视线、横移、升降、绕注视点40°环绕写成轨迹；摇35°、焦段拉长1.8倍写成关键点；clear回到固定机位。 */
 export function applyTakeMove(take: CameraTake, kind: (typeof cameraMoveKinds)[number], createId: () => string): CameraTake {
-  const { path: _path, keys: _keys, aimEnd: _aim, ...base } = take;
-  if (kind === "clear") return base;
+  const { path: _path, keys: _keys, aimEnd: _aim, movePreset: _preset, ...base } = take;
+  if (kind === "clear") {
+    const { damping: _damping, ...clean } = base;
+    return clean;
+  }
   const position = base.frame.position, target = base.frame.target;
   const dx = target.x - position.x, dy = target.y - position.y, dz = target.z - position.z;
   const distance = Math.hypot(dx, dy, dz) || 1, flat = Math.hypot(dx, dz) || 1;
@@ -733,6 +993,175 @@ export function applyTakeMove(take: CameraTake, kind: (typeof cameraMoveKinds)[n
     case "panLeft": return keyed({ pan: -35 });
     case "panRight": return keyed({ pan: 35 });
     case "zoomIn": return keyed({ focal: Math.min(focalLimits.max, Math.round(base.frame.focalLength * 1.8)) });
+  }
+}
+
+/**
+ * 电影运镜原语预设：一键生成带电影缓动、临界阻尼、希区柯克同步变焦、甩镜急刹、摇臂弧线与三分构图的专业运镜。
+ */
+export function applyTakeMovePreset(
+  take: CameraTake,
+  preset: CameraMovePreset,
+  createId: () => string,
+  options?: { sideSign?: number },
+): CameraTake {
+  const { path: _path, keys: _keys, aimEnd: _aim, ...base } = take;
+  const position = base.frame.position;
+  const target = base.frame.target;
+  const dx = target.x - position.x;
+  const dy = target.y - position.y;
+  const dz = target.z - position.z;
+  const distance = Math.hypot(dx, dy, dz) || 1;
+  const forward = { x: dx / distance, y: dy / distance, z: dz / distance };
+  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+  const at = (offset: Vector, scale: number) => clampVector({
+    x: position.x + offset.x * scale,
+    y: Math.max(0.3, position.y + offset.y * scale),
+    z: position.z + offset.z * scale,
+  });
+  const withPath = (points: readonly Vector[], extra: Partial<CameraTake>): CameraTake => ({
+    ...setCameraTakePath(base, points),
+    ...extra,
+    movePreset: preset,
+  });
+
+  switch (preset) {
+    case "pushIn": {
+      const travel = Math.min(distance * 0.34, 4.5);
+      return withPath([{ ...position }, at(forward, travel)], { easing: "cinematic", damping: 0.35 });
+    }
+    case "pullReveal": {
+      const back = Math.min(distance * 0.48, 7);
+      const lift = Math.min(distance * 0.14, 1.8);
+      const mid = clampVector({
+        x: position.x - forward.x * back * 0.45,
+        y: Math.max(0.35, position.y - forward.y * back * 0.45 + lift * 0.35),
+        z: position.z - forward.z * back * 0.45,
+      });
+      const end = clampVector({
+        x: position.x - forward.x * back,
+        y: Math.max(0.35, position.y - forward.y * back + lift),
+        z: position.z - forward.z * back,
+      });
+      return withPath([{ ...position }, mid, end], { easing: "easeOut", damping: 0.35 });
+    }
+    case "dollyZoom": {
+      // 优先向后拉远并同步拉长焦距（透视压缩背景）；若起始焦距已偏长则改为向前推近并同步广角化，确保焦距留在有效范围。
+      const preferPull = base.frame.focalLength <= 95;
+      const delta = preferPull ? -clamp(distance * 0.42, 0.8, 5) : Math.min(distance * 0.36, 4);
+      const end = at(forward, delta);
+      const mid = mixed(position, end, 0.5);
+      const midFocal = computeDollyZoomFocal(base.frame, mid, target, distance);
+      const endFocal = computeDollyZoomFocal(base.frame, end, target, distance);
+      return withPath([{ ...position }, end], {
+        easing: "cinematic",
+        damping: 0.25,
+        keys: [
+          { id: createId(), at: 0, focal: base.frame.focalLength, pan: 0, tilt: 0, roll: 0 },
+          { id: createId(), at: 0.5, focal: Math.round(midFocal * 10) / 10, pan: 0, tilt: 0, roll: 0 },
+          { id: createId(), at: 1, focal: Math.round(endFocal * 10) / 10, pan: 0, tilt: 0, roll: 0 },
+        ],
+      });
+    }
+    case "arcOrbitLeft":
+    case "arcOrbitRight": {
+      const sign = preset === "arcOrbitLeft" ? -1 : 1;
+      const radius = Math.max(0.8, Math.hypot(position.x - target.x, position.z - target.z));
+      const startAngle = Math.atan2(position.x - target.x, position.z - target.z);
+      const sweepRad = 55 * Math.PI / 180;
+      const arcLift = Math.min(0.28, distance * 0.05);
+      const points = Array.from({ length: 7 }, (_, index) => {
+        const u = index / 6;
+        const angle = startAngle + sign * u * sweepRad;
+        const y = Math.max(0.35, position.y + Math.sin(u * Math.PI) * arcLift);
+        return clampVector({ x: target.x + Math.sin(angle) * radius, y, z: target.z + Math.cos(angle) * radius });
+      });
+      return withPath(points, { easing: "cinematic", damping: 0.4 });
+    }
+    case "whipPanLeft":
+    case "whipPanRight": {
+      const panTotal = preset === "whipPanLeft" ? -85 : 85;
+      // 用四点关键帧刻画急甩速刹的指数甩镜节奏，落幅干净利落。
+      return {
+        ...base,
+        easing: "easeOutExpo",
+        damping: 0.08,
+        movePreset: preset,
+        keys: [
+          { id: createId(), at: 0, focal: base.frame.focalLength, pan: 0, tilt: 0, roll: 0 },
+          { id: createId(), at: 0.22, focal: base.frame.focalLength, pan: Math.round(panTotal * 0.62 * 10) / 10, tilt: 0, roll: Math.sign(panTotal) * 2.5 },
+          { id: createId(), at: 0.58, focal: base.frame.focalLength, pan: Math.round(panTotal * 0.93 * 10) / 10, tilt: 0, roll: Math.sign(panTotal) * 0.6 },
+          { id: createId(), at: 1, focal: base.frame.focalLength, pan: panTotal, tilt: 0, roll: 0 },
+        ],
+      };
+    }
+    case "craneUp": {
+      const lift = clamp(distance * 0.3, 1.4, 4.5);
+      const pull = clamp(distance * 0.16, 0.5, 2.2);
+      const mid = clampVector({
+        x: position.x - forward.x * pull * 0.35,
+        y: Math.max(0.35, position.y + lift * 0.52),
+        z: position.z - forward.z * pull * 0.35,
+      });
+      const end = clampVector({
+        x: position.x - forward.x * pull,
+        y: Math.max(0.35, position.y + lift),
+        z: position.z - forward.z * pull,
+      });
+      return withPath([{ ...position }, mid, end], { easing: "cinematic", damping: 0.45 });
+    }
+    case "craneDown": {
+      const maxDrop = Math.max(0.25, position.y - 0.4);
+      const drop = Math.min(clamp(distance * 0.28, 1.0, 4.0), maxDrop);
+      const push = Math.min(distance * 0.14, 1.6);
+      const mid = clampVector({
+        x: position.x + forward.x * push * 0.45,
+        y: Math.max(0.35, position.y - drop * 0.55),
+        z: position.z + forward.z * push * 0.45,
+      });
+      const end = clampVector({
+        x: position.x + forward.x * push,
+        y: Math.max(0.35, position.y - drop),
+        z: position.z + forward.z * push,
+      });
+      return withPath([{ ...position }, mid, end], { easing: "cinematic", damping: 0.45 });
+    }
+    case "steadicamFollow": {
+      return {
+        ...base,
+        easing: "cinematic",
+        damping: 0.55,
+        shake: base.shake ?? 0.14,
+        shakeRate: base.shakeRate ?? 0.9,
+        shakeStyle: "walk",
+        composition: {
+          headroom: base.composition?.headroom ?? 0.16,
+          leadRoom: base.composition?.leadRoom ?? 0.65,
+          ...(base.composition?.offsetX !== undefined ? { offsetX: base.composition.offsetX } : {}),
+          ...(base.composition?.offsetY !== undefined ? { offsetY: base.composition.offsetY } : {}),
+        },
+        ...(base.track ? { track: { ...base.track, mode: "follow", smooth: Math.max(base.track.smooth ?? 0.4, 0.55) } } : {}),
+        movePreset: preset,
+      };
+    }
+    case "overShoulder": {
+      const sign = options?.sideSign ? Math.sign(options.sideSign) : 1;
+      return {
+        ...base,
+        easing: "cinematic",
+        damping: 0.3,
+        shake: base.shake ?? 0.08,
+        shakeRate: base.shakeRate ?? 0.85,
+        shakeStyle: "breath",
+        composition: {
+          offsetX: base.composition?.offsetX ?? sign * 0.26,
+          headroom: base.composition?.headroom ?? 0.15,
+          leadRoom: base.composition?.leadRoom ?? 0.32,
+          ...(base.composition?.offsetY !== undefined ? { offsetY: base.composition.offsetY } : {}),
+        },
+        movePreset: preset,
+      };
+    }
   }
 }
 

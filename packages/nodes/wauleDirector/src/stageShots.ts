@@ -1,7 +1,36 @@
 import { Euler, Quaternion, Vector3 } from "three";
-import { applyTakeAngle, applyTakeMove, applyTakeSize, cameraAngleKinds, cameraMoveKinds, cameraTrackSchema, getTopShotFront, maxFilmSeconds, minShotSeconds, shotSizeKinds, updateCameraTake, type CameraFraming, type CameraTake, type CameraTracking, type FilmFormat, type SceneCamera } from "./cameraDocument";
-import { getPerformanceClipDuration, getPerformanceClips } from "./performanceClips";
+import {
+  applyTakeAngle,
+  applyTakeMove,
+  applyTakeMovePreset,
+  applyTakeSize,
+  cameraAngleKinds,
+  cameraMoveKinds,
+  cameraMovePresets,
+  cameraTrackSchema,
+  focalLimits,
+  getTopShotFront,
+  maxFilmSeconds,
+  minShotSeconds,
+  setCameraTakePath,
+  shotSizeKinds,
+  updateCameraTake,
+  type CameraFraming,
+  type CameraMovePreset,
+  type CameraTake,
+  type CameraTracking,
+  type FilmFormat,
+  type SceneCamera,
+} from "./cameraDocument";
+import {
+  resolveCollisionFreeCameraPath,
+  stabilizeCameraSight,
+  type CameraInsideProbe,
+  type CameraSightProbe,
+  type CameraVec3,
+} from "./cameraKinematics";
 import { getPerformanceTracks } from "./performanceDocument";
+import { getPerformanceClipDuration, getPerformanceClips } from "./performanceClips";
 import type { SceneDocument, SceneObject } from "./sceneDocument";
 import { estimateLineSeconds } from "./shotCoverage";
 import { isStageActor, resolveStageRef, stageLabels } from "./stageDirector";
@@ -24,9 +53,41 @@ export type ProgramRow = { number: number; start: number; end: number; cameraId:
 type SizeKind = (typeof shotSizeKinds)[number];
 type AngleKind = (typeof cameraAngleKinds)[number];
 type MoveKind = (typeof cameraMoveKinds)[number];
+type StageMoveKind = MoveKind | CameraMovePreset | "follow" | "handheld" | "handheldBreath" | "handheldWalk" | "handheldImpact";
+const movePresetSet = new Set<string>(cameraMovePresets);
 const sizeWords: [RegExp, SizeKind, string][] = [[/大全|远景|大远|extreme/i, "extremeWide", "大全景"], [/全景|全身|wide|long/i, "wide", "全景"], [/特写|大特|close ?up/i, "closeUp", "特写"], [/近景|中近|close/i, "close", "近景"], [/中景|半身|medium|mid/i, "medium", "中景"]];
 const angleWords: [RegExp, AngleKind][] = [[/顶拍|鸟瞰|上帝|正上方|overhead|top/i, "overhead"], [/俯/i, "high"], [/仰/i, "low"], [/荷兰|倾斜|斜|dutch/i, "dutch"], [/平视|平拍|eye/i, "eye"]];
-const moveWords: [RegExp, MoveKind | "follow" | "handheld"][] = [[/跟拍|跟着|跟随|跟|follow/i, "follow"], [/手持|晃|handheld/i, "handheld"], [/变焦|zoom/i, "zoomIn"], [/左环绕|环绕左|orbit ?left/i, "orbitLeft"], [/右环绕|环绕|绕|orbit/i, "orbitRight"], [/左摇|向左摇|pan ?left/i, "panLeft"], [/右摇|摇|pan/i, "panRight"], [/左移|向左移|truck ?left/i, "truckLeft"], [/右移|横移|移|truck/i, "truckRight"], [/升|上升|拉高|crane ?up/i, "craneUp"], [/降|下降|crane ?down/i, "craneDown"], [/拉|后退|pull/i, "pull"], [/推|靠近|push/i, "push"], [/固定|不动|static|clear/i, "clear"]];
+// 电影运镜原语优先于泛化单字匹配，避免“慢推”“拉远揭示”“希区柯克变焦”“甩镜”“斯坦尼康跟拍”被基础词提前吞掉。
+const moveWords: [RegExp, StageMoveKind][] = [
+  [/希区柯克|眩晕变焦|滑动变焦|推拉变焦|dolly ?zoom|vertigo/i, "dollyZoom"],
+  [/斯坦尼康|稳定器跟拍|平滑跟拍|steadicam(?: ?follow)?/i, "steadicamFollow"],
+  [/左甩镜?|向左甩|甩镜左|whip ?pan ?left/i, "whipPanLeft"],
+  [/右甩镜?|向右甩|甩镜|急摇|whip ?pan(?: ?right)?/i, "whipPanRight"],
+  [/拉远揭示|拉远展露|后拉揭示|拉揭示|pull ?reveal|reveal/i, "pullReveal"],
+  [/慢推|缓推|渐推|电影推|push ?in|slow ?push/i, "pushIn"],
+  [/过肩三分|过肩构图|over ?shoulder/i, "overShoulder"],
+  [/左弧线|弧线左环绕|大环绕左|arc ?orbit ?left/i, "arcOrbitLeft"],
+  [/右弧线|弧线环绕|大环绕|arc ?orbit(?: ?right)?/i, "arcOrbitRight"],
+  [/摇臂升|大摇臂升|摇臂上升|升起揭示|crane ?up/i, "craneUp"],
+  [/摇臂降|大摇臂降|摇臂下降|crane ?down/i, "craneDown"],
+  [/冲击手持|冲击震动|震动|爆炸晃|handheld ?impact|impact ?shake/i, "handheldImpact"],
+  [/步行手持|走拍手持|肩扛走拍|handheld ?walk/i, "handheldWalk"],
+  [/呼吸手持|呼吸微晃|微晃|handheld ?breath/i, "handheldBreath"],
+  [/跟拍|跟着|跟随|跟|follow/i, "follow"],
+  [/手持|晃|handheld/i, "handheld"],
+  [/变焦|zoom/i, "zoomIn"],
+  [/左环绕|环绕左|orbit ?left/i, "orbitLeft"],
+  [/右环绕|环绕|绕|orbit/i, "orbitRight"],
+  [/左摇|向左摇|pan ?left/i, "panLeft"],
+  [/右摇|摇|pan/i, "panRight"],
+  [/左移|向左移|truck ?left/i, "truckLeft"],
+  [/右移|横移|移|truck/i, "truckRight"],
+  [/升|上升|拉高/i, "craneUp"],
+  [/降|下降/i, "craneDown"],
+  [/拉|后退|pull/i, "pull"],
+  [/推|靠近|push/i, "push"],
+  [/固定|不动|static|clear/i, "clear"],
+];
 export function parseShotSize(text?: string) { return text ? sizeWords.find(([pattern]) => pattern.test(text)) : undefined; }
 export function parseShotAngle(text?: string) { return text ? angleWords.find(([pattern]) => pattern.test(text))?.[1] : undefined; }
 export function parseShotMove(text?: string) { return text ? moveWords.find(([pattern]) => pattern.test(text))?.[1] : undefined; }
@@ -320,16 +381,111 @@ export function tidyShotOverlaps(cameras: readonly SceneCamera[]) {
 export function cameraClear(sight: (aim: { x: number; y: number; z: number }, camera: { x: number; y: number; z: number }) => boolean, aim: { x: number; y: number; z: number }, position: { x: number; y: number; z: number }) {
   return !sight(aim, position);
 }
-function clearCameraPosition(sight: (aim: { x: number; y: number; z: number }, camera: { x: number; y: number; z: number }) => boolean, aim: { x: number; y: number; z: number }, position: { x: number; y: number; z: number }, angles: readonly number[]) {
-  const dx = position.x - aim.x, dz = position.z - aim.z;
-  // 电梯、走廊这种窄地方一直往人跟前收，最近约0.8米。
-  const span = Math.hypot(dx, dz) || 1;
-  for (const scale of [1, 0.78, 0.6, 0.45, 0.32, 0.22, 0.15].filter(value => value === 1 || span * value >= 0.8)) for (const degrees of angles) {
-    const a = degrees * Math.PI / 180;
-    const next = { x: aim.x + (dx * Math.cos(a) + dz * Math.sin(a)) * scale, y: aim.y + (position.y - aim.y) * Math.max(scale, 0.5), z: aim.z + (-dx * Math.sin(a) + dz * Math.cos(a)) * scale };
-    if (!sight(aim, next)) return next;
+function clearCameraPosition(
+  sight: CameraSightProbe,
+  aim: CameraVec3,
+  position: CameraVec3,
+  angles: readonly number[],
+  inside?: CameraInsideProbe,
+) {
+  return stabilizeCameraSight(sight, aim, position, {
+    inside,
+    clearanceRadius: 0.3,
+    minDistance: 0.78,
+    minHeight: 0.3,
+    candidateAngles: angles,
+  }).position;
+}
+
+/** 运镜或角度调整后对整段轨迹/机位做连续防穿墙自愈，保证轨迹全程净空平滑无前景遮挡。 */
+function guardTakeCollisionFree(
+  take: CameraTake,
+  aimAt: (progress: number) => CameraVec3,
+  sight: CameraSightProbe,
+  options: { inside?: CameraInsideProbe; candidateAngles: readonly number[] },
+): CameraTake {
+  if (take.path && take.path.length >= 2) {
+    const resolved = resolveCollisionFreeCameraPath(take.path, aimAt, sight, {
+      inside: options.inside,
+      clearanceRadius: 0.3,
+      minDistance: 0.75,
+      minHeight: 0.32,
+      candidateAngles: options.candidateAngles,
+      maxAnchors: 32,
+    });
+    if (!resolved.adjusted) return take;
+    const updated = setCameraTakePath(take, resolved.path);
+    // 希区柯克变焦轨迹经防穿墙调整后同步刷新关键帧焦距，保持文档数据与实时同步焦段一致。
+    if (updated.movePreset === "dollyZoom" && updated.path?.length && updated.keys?.length) {
+      const startPos = updated.path[0]!;
+      const endPos = updated.path[updated.path.length - 1]!;
+      const midPos = updated.path[Math.floor(updated.path.length / 2)]!;
+      const aim0 = aimAt(0);
+      const d0 = Math.max(0.05, Math.hypot(startPos.x - aim0.x, startPos.y - aim0.y, startPos.z - aim0.z));
+      const focalFor = (pos: CameraVec3, aim: CameraVec3) => {
+        const d = Math.max(0.05, Math.hypot(pos.x - aim.x, pos.y - aim.y, pos.z - aim.z));
+        return Math.round(Math.min(focalLimits.max, Math.max(focalLimits.min, updated.frame.focalLength * (d / d0))) * 10) / 10;
+      };
+      const midFocal = focalFor(midPos, aimAt(0.5));
+      const endFocal = focalFor(endPos, aimAt(1));
+      return {
+        ...updated,
+        keys: updated.keys.map(key => key.at >= 0.99 ? { ...key, focal: endFocal } : key.at >= 0.45 && key.at <= 0.55 ? { ...key, focal: midFocal } : key),
+      };
+    }
+    return updated;
   }
-  return position;
+  const fixed = stabilizeCameraSight(sight, aimAt(0), take.frame.position, {
+    inside: options.inside,
+    clearanceRadius: 0.3,
+    minDistance: 0.75,
+    minHeight: 0.3,
+    candidateAngles: options.candidateAngles,
+  });
+  if (!fixed.adjusted) return take;
+  const nextPosition = { x: r2(fixed.position.x), y: r2(Math.max(0.3, fixed.position.y)), z: r2(fixed.position.z) };
+  if (Math.hypot(nextPosition.x - take.frame.target.x, nextPosition.y - take.frame.target.y, nextPosition.z - take.frame.target.z) <= 0.05) return take;
+  return { ...take, frame: { ...take.frame, position: nextPosition } };
+}
+
+function applyParsedStageMove(
+  take: CameraTake,
+  move: StageMoveKind,
+  createId: () => string,
+  options: { track?: CameraTracking; sideSign?: number } = {},
+): { take: CameraTake; track?: CameraTracking; missingFollowSubject?: boolean } {
+  let next = take;
+  let track = options.track;
+  if (move === "follow") {
+    if (track) {
+      track = { ...track, mode: "follow", smooth: Math.max(track.smooth ?? 0.4, 0.5) };
+      next = {
+        ...next,
+        damping: next.damping ?? 0.4,
+        composition: {
+          ...next.composition,
+          headroom: next.composition?.headroom ?? 0.16,
+          leadRoom: next.composition?.leadRoom ?? 0.55,
+        },
+      };
+      return { take: next, track };
+    }
+    return { take: next, track, missingFollowSubject: true };
+  }
+  if (move === "handheld") return { take: { ...next, shake: 0.35, shakeStyle: next.shakeStyle ?? "breath" }, track };
+  if (move === "handheldBreath") return { take: { ...next, shake: 0.25, shakeStyle: "breath" }, track };
+  if (move === "handheldWalk") return { take: { ...next, shake: 0.32, shakeStyle: "walk" }, track };
+  if (move === "handheldImpact") return { take: { ...next, shake: 0.65, shakeStyle: "impact" }, track };
+  if (movePresetSet.has(move)) {
+    const preset = move as CameraMovePreset;
+    next = applyTakeMovePreset(next, preset, createId, { sideSign: options.sideSign });
+    if (preset === "steadicamFollow") {
+      if (track) track = { ...track, mode: "follow", smooth: Math.max(track.smooth ?? 0.4, 0.55) };
+      else return { take: next, track, missingFollowSubject: true };
+    }
+    return { take: next, track };
+  }
+  return { take: applyTakeMove(next, move as MoveKind, createId), track };
 }
 
 export type StageShotInput = { who?: string; size?: string; angle?: string; side?: string; move?: string; seconds?: number; start?: number; line?: string };
@@ -377,13 +533,18 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
     let take: CameraTake;
     let track: CameraTracking | undefined;
     let key = "establish";
+    let otsSideSign = 1;
+    let isOts = false;
+    let subjectHeight = 1.75;
+    const side = input.side ?? "";
+    const candidateAngles = /肩/.test(side) ? [0, 8, -8] : /[左右背后侧]/.test(side) ? [0, 18, -18, 35, -35] : [0, 20, -20, 42, -42, 65, -65];
     if (!subject) take = { frame: { position: { ...options.view.position }, target: { ...options.view.target }, focalLength: options.view.focalLength } };
     else {
       const pose = stagePoseAt(document, subject.id, start)!;
       const height = (footprintOf(subject.asset)?.height ?? 1.75) * subject.scale.y;
+      subjectHeight = height;
       const aim = { x: pose.at.x, y: pose.y + height * aimHeight[size], z: pose.at.z };
       const yaw = yawOf(pose.facing);
-      const side = input.side ?? "";
       let position: { x: number; y: number; z: number } | undefined;
       let axisPartner: SceneObject | undefined;
       if (/肩/.test(side)) {
@@ -398,6 +559,7 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
           position = { x: there.x + d.x * 0.75 + lateral.x * 0.38, y: pose.y + otherHeight * 0.9, z: there.z + d.z * 0.75 + lateral.z * 0.38 };
           key = `${subject.id}|ots|${other.id}`;
           axisPartner = other;
+          isOts = true;
         } else notes.push(`${tag}：没有可以过肩的对手，改成正面`);
       }
       if (!position) {
@@ -415,20 +577,55 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
         const was = sideOf(axis, before.frame.position), now = sideOf(axis, position);
         if (dist(axis[0], axis[1]) > 0.3 && Math.abs(was) >= 0.3 && Math.abs(now) >= 0.3 && Math.sign(was) !== Math.sign(now)) position = mirror(axis, position);
       }
-      // 视线被墙、柜子、屏风挡住或机位钻进家具：绕主体转（过肩只往前收、点名左右背面的只小转），再往跟前收。
-      position = clearCameraPosition(sight, aim, position, /肩/.test(side) ? [0] : /[左右背后侧]/.test(side) ? [0, 20, -20] : [0, 25, -25, 50, -50, 80, -80]);
+      // 过肩构图三分位符号：计算前景对手在画面左/右侧，让被拍主体自动落在对面三分线。
+      if (isOts && axisPartner) {
+        const partnerAt = stagePoseAt(document, axisPartner.id, start)?.at;
+        if (partnerAt) {
+          const forwardX = aim.x - position.x, forwardZ = aim.z - position.z;
+          const rightX = -forwardZ, rightZ = forwardX;
+          const partnerSide = (partnerAt.x - position.x) * rightX + (partnerAt.z - position.z) * rightZ;
+          otsSideSign = partnerSide >= 0 ? -1 : 1;
+        }
+      }
+      // 视线被墙、柜子、屏风挡住或机位钻进家具：先按净空球平滑内收微抬，再小角度绕行避障。
+      position = clearCameraPosition(sight, aim, position, candidateAngles, options.geometry?.inside);
       take = applyTakeSize({ frame: { position: { x: r2(position.x), y: r2(Math.max(0.3, position.y)), z: r2(position.z) }, target: { x: r2(aim.x), y: r2(aim.y), z: r2(aim.z) }, focalLength: 35 } }, size, height);
       const moving = stagePoseAt(document, subject.id, (start + end) / 2)?.moving || stagePoseAt(document, subject.id, start)?.moving;
-      track = { objectId: subject.id, point: { x: 0, y: r2(height * aimHeight[size]), z: 0 }, mode: moving ? "follow" : "aim", smooth: 0.5 };
+      track = { objectId: subject.id, point: { x: 0, y: r2(height * aimHeight[size]), z: 0 }, mode: moving ? "follow" : "aim", smooth: moving ? 0.55 : 0.45 };
+      if (isOts) {
+        take = { ...take, damping: 0.25, composition: { offsetX: otsSideSign * 0.24, headroom: 0.15, leadRoom: 0.25 } };
+      } else if (moving) {
+        take = { ...take, damping: 0.4, composition: { headroom: 0.16, leadRoom: 0.55 } };
+      }
     }
     const angle = parseShotAngle(input.angle);
     if (input.angle && !angle) notes.push(`${tag}：不认识角度“${input.angle}”（平视、俯拍、仰拍、顶拍、倾斜）`);
     if (angle) take = applyTakeAngle(take, angle);
     const move = parseShotMove(input.move);
-    if (input.move && !move) notes.push(`${tag}：不认识运镜“${input.move}”，用固定机位（可用：推、拉、左移、右移、升、降、左摇、右摇、环绕、变焦、跟拍、手持）`);
-    if (move === "follow") { if (track) track = { ...track, mode: "follow" }; else notes.push(`${tag}：跟拍要指定拍谁（who）`); }
-    else if (move === "handheld") take = { ...take, shake: 0.35 };
-    else if (move) take = applyTakeMove(take, move, options.createId);
+    if (input.move && !move) notes.push(`${tag}：不认识运镜“${input.move}”，用固定机位（可用：推、慢推、拉、拉远揭示、希区柯克变焦、左移、右移、摇臂升、摇臂降、左摇、右摇、甩镜、环绕、弧线环绕、变焦、跟拍、斯坦尼康跟拍、过肩三分、手持）`);
+    if (move) {
+      const applied = applyParsedStageMove(take, move, options.createId, { track, sideSign: otsSideSign });
+      take = applied.take;
+      track = applied.track;
+      if (applied.missingFollowSubject) notes.push(`${tag}：跟拍要指定拍谁（who）`);
+    }
+    // 角度与运镜生成轨迹后统一执行全路径连续防穿墙自愈，确保整段运镜无穿墙、无前景遮挡。
+    const aimAtProgress = (progress: number): CameraVec3 => {
+      if (subject) {
+        const sampleTime = start + (end - start) * progress;
+        const atPose = stagePoseAt(document, subject.id, sampleTime);
+        if (atPose) return { x: atPose.at.x, y: atPose.y + subjectHeight * aimHeight[size], z: atPose.at.z };
+      }
+      if (take.aimEnd) {
+        return {
+          x: take.frame.target.x + (take.aimEnd.x - take.frame.target.x) * progress,
+          y: take.frame.target.y + (take.aimEnd.y - take.frame.target.y) * progress,
+          z: take.frame.target.z + (take.aimEnd.z - take.frame.target.z) * progress,
+        };
+      }
+      return take.frame.target;
+    };
+    take = guardTakeCollisionFree(take, aimAtProgress, sight, { inside: options.geometry?.inside, candidateAngles });
     key = options.bySubject ? subject?.id ?? "establish" : `${key}|${angle ?? ""}|${move ?? ""}`;
     // 按人分机位时，紧挨着的两镜拍同一个人就换到他的第二台机位：同一台机位上首尾相接的两段在成片行里会合成一段、共用一个镜号。
     if (options.bySubject && byKey.has(key) && (cameras[byKey.get(key)!]!.shots ?? []).some(other => Math.abs(other.end - start) < 0.05)) key += "|b";
@@ -465,9 +662,10 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
 
 export type StageShotEdit = { shot: number; size?: string; angle?: string; move?: string; seconds?: number; remove?: boolean; line?: string };
 /** 按成片镜号改镜头：景别/角度/运镜套用界面同一套算法；改时长、删镜头后面的镜头整体前后挪（波纹剪辑）。 */
-export function editProgramShots(document: SceneDocument, program: readonly ProgramRow[], edits: readonly StageShotEdit[], createId: () => string) {
+export function editProgramShots(document: SceneDocument, program: readonly ProgramRow[], edits: readonly StageShotEdit[], createId: () => string, geometry?: StageGeometry) {
   let cameras: SceneCamera[] = [...(document.cameras ?? [])];
   const notes: string[] = [], done: string[] = [];
+  const sight = sightProbeFor(document, geometry);
   const targets = edits.map(edit => ({ edit, row: program.find(row => row.number === edit.shot) }));
   for (const { edit, row } of targets) if (!row?.shotId) notes.push(`没有第${edit.shot}镜（现在共${program.at(-1)?.number ?? 0}镜）`);
   const shift = (from: number, delta: number, skip?: string) => { cameras = cameras.map(camera => ({ ...camera, shots: camera.shots?.map(shot => shot.id !== skip && shot.start >= from - 0.001 ? { ...shot, start: round(Math.max(0, shot.start + delta)), end: round(Math.max(0.2, shot.end + delta)) } : shot) })); };
@@ -493,9 +691,29 @@ export function editProgramShots(document: SceneDocument, program: readonly Prog
     let updated = updateCameraTake(camera, shot.id, take => {
       let next = size ? applyTakeSize(take, size[1], height) : take;
       if (angle) next = applyTakeAngle(next, angle);
-      if (move === "handheld") next = { ...next, shake: 0.35 };
-      else if (move === "follow") next = { ...next, track: next.track ? { ...next.track, mode: "follow" } : subject ? { objectId: subject.id, point: { x: 0, y: r2(height * 0.85), z: 0 }, mode: "follow" } : next.track };
-      else if (move) next = applyTakeMove(next, move, createId);
+      if (move) {
+        const baseTrack = next.track ?? (subject ? { objectId: subject.id, point: { x: 0, y: r2(height * 0.85), z: 0 }, mode: "aim" as const } : undefined);
+        const applied = applyParsedStageMove(next, move, createId, { track: baseTrack });
+        next = applied.track ? { ...applied.take, track: applied.track } : applied.take;
+      }
+      if (size || angle || move) {
+        const aimAtProgress = (progress: number): CameraVec3 => {
+          if (subject) {
+            const sampleTime = shot.start + (shot.end - shot.start) * progress;
+            const atPose = stagePoseAt(document, subject.id, sampleTime);
+            if (atPose) return { x: atPose.at.x, y: atPose.y + height * 0.85, z: atPose.at.z };
+          }
+          if (next.aimEnd) {
+            return {
+              x: next.frame.target.x + (next.aimEnd.x - next.frame.target.x) * progress,
+              y: next.frame.target.y + (next.aimEnd.y - next.frame.target.y) * progress,
+              z: next.frame.target.z + (next.aimEnd.z - next.frame.target.z) * progress,
+            };
+          }
+          return next.frame.target;
+        };
+        next = guardTakeCollisionFree(next, aimAtProgress, sight, { inside: geometry?.inside, candidateAngles: [0, 18, -18, 35, -35] });
+      }
       return next;
     });
     if (edit.line) updated = { ...updated, shots: updated.shots?.map(item => item.id === shot.id ? { ...item, note: edit.line!.slice(0, 500) } : item) };
