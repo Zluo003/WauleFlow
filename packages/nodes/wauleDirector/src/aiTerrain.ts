@@ -1,6 +1,6 @@
 import { z } from "@wauleflow/nodes-scaffold/runtime";
 import type { SceneDocument, SceneTerrain } from "./sceneDocument";
-import { createTerrain, getTerrainHeight, getTerrainWaterLevel, paintTerrain, reconcileTerrainWater, terrainWaterColor, type TerrainBrush } from "./terrainModel";
+import { createTerrain, getTerrainHeight, getTerrainWaterLevel, paintTerrain, reconcileTerrainWater, resizeTerrain, terrainWaterColor, worldSizeLimits, type TerrainBrush } from "./terrainModel";
 import { getTerrainSurfaceId, terrainSurfaceOptions } from "./terrainSurfaces";
 import { flushTerrainPaint, getTerrainPaint, getTerrainPaintSample } from "./terrainPaint";
 
@@ -29,12 +29,23 @@ const strokeSchema = z.strictObject({
 }).refine(stroke => stroke.brush !== "ramp" || stroke.points.length === 2, "坡道须提供且仅提供起点和终点");
 
 export const readTerrainSchema = z.strictObject({ points: z.array(pointSchema).min(1).max(64).optional() });
-export const editTerrainSchema = z.strictObject({ strokes: z.array(strokeSchema).min(1).max(8) });
+export const editTerrainSchema = z.strictObject({
+  worldSize: z.number().finite().min(worldSizeLimits.min).max(worldSizeLimits.max).optional().describe(`可选：先将世界边长调整为 ${worldSizeLimits.min}～${worldSizeLimits.max} 米（X/Z 范围 ±${worldSizeLimits.min / 2}～±${worldSizeLimits.max / 2} 米），无损重采样保留已有地形、水体与地表；与 strokes 同传时先扩容再作画`),
+  strokes: z.array(strokeSchema).min(1).max(8).optional(),
+}).refine(value => value.worldSize !== undefined || (value.strokes?.length ?? 0) > 0, "worldSize 或 strokes 至少提供一个");
 
 type TerrainPoint = z.infer<typeof pointSchema>;
 
+function isInsideTerrain(terrain: SceneTerrain, point: TerrainPoint) {
+  const half = terrain.size / 2;
+  return Math.abs(point.x) <= half && Math.abs(point.z) <= half;
+}
+
 function validatePoints(terrain: SceneTerrain, points: TerrainPoint[]) {
-  if (points.some(point => Math.abs(point.x) > terrain.size / 2 || Math.abs(point.z) > terrain.size / 2)) throw new Error(`地形坐标超出世界边界，X/Z须在 ${-terrain.size / 2}～${terrain.size / 2} 米内；请先读取空间范围`);
+  const half = terrain.size / 2;
+  if (points.some(point => !isInsideTerrain(terrain, point))) {
+    throw new Error(`地形坐标超出当前世界边界（X/Z须在 ${-half}～${half} 米内）；如需更大场景，请在 editTerrain 中传入 worldSize（${worldSizeLimits.min}～${worldSizeLimits.max} 米）先扩大世界边长，或缩小坐标比例`);
+  }
 }
 
 function sampleTerrain(terrain: SceneTerrain, point: TerrainPoint) {
@@ -69,38 +80,63 @@ function sampleTerrain(terrain: SceneTerrain, point: TerrainPoint) {
   };
 }
 
+export function summarizeSceneTerrain(terrain?: SceneTerrain) {
+  const size = terrain?.size ?? worldSizeLimits.default;
+  const halfSize = size / 2;
+  const bounds = { minX: -halfSize, maxX: halfSize, minZ: -halfSize, maxZ: halfSize };
+  const worldSizeRange = [worldSizeLimits.min, worldSizeLimits.max] as const;
+  if (!terrain) return { exists: false, size, halfSize, bounds, worldSizeRange };
+  let minHeight = Infinity;
+  let maxHeight = -Infinity;
+  let waterSamples = 0;
+  for (let index = 0; index < terrain.heights.length; index++) {
+    const height = terrain.heights[index]!;
+    if (height < minHeight) minHeight = height;
+    if (height > maxHeight) maxHeight = height;
+    if (getTerrainWaterLevel(terrain, index) !== null) waterSamples++;
+  }
+  return { exists: true, size, halfSize, bounds, worldSizeRange, segments: terrain.segments, minHeight, maxHeight, waterSamples };
+}
+
 export function readTerrain(document: SceneDocument, args: unknown) {
   const { points = [] } = readTerrainSchema.parse(args);
   const terrain = document.terrain ?? createTerrain();
-  validatePoints(terrain, points);
+  const half = terrain.size / 2;
+  const outOfBoundsCount = points.filter(point => !isInsideTerrain(terrain, point)).length;
   return {
     exists: !!document.terrain, size: terrain.size, segments: terrain.segments, gridSpacing: terrain.size / terrain.segments,
+    worldSizeLimits,
     surfacePaint: terrain.surfacePaint ? { segments: terrain.surfacePaint.segments, pixelSpacing: terrain.size / terrain.surfacePaint.segments } : null,
     surfaceColors: { ...terrain.surfaceColors },
     defaultWaterColor: terrainWaterColor,
-    bounds: { minX: -terrain.size / 2, maxX: terrain.size / 2, minZ: -terrain.size / 2, maxZ: terrain.size / 2, minHeight: -12, maxHeight: 40 },
-    radius: { min: terrain.size / terrain.segments, max: Math.min(128, terrain.size / 2) },
+    bounds: { minX: -half, maxX: half, minZ: -half, maxZ: half, minHeight: -12, maxHeight: 40 },
+    radius: { min: terrain.size / terrain.segments, max: Math.min(128, half) },
     brushes: [
       ...shapeBrushes.map(brush => ({ ...brush, kind: brush.id === "lake" || brush.id === "river" ? "water" : "shape" })),
       ...terrainSurfaceOptions.flatMap(surface => surface.brush ? [{ id: surface.brush, name: surface.name, color: terrain.surfaceColors?.[String(surface.id)] ?? surface.color, kind: "surface" }] : []),
       { id: "forest", name: "森林地貌（树木按地形索引独立删除）", kind: "surface" },
     ],
     limits: { strokes: 8, pointsPerStroke: 32, paintSamples: 1024, scannedCells: 6000000, seconds: [0.1, 10], rampPoints: 2 },
-    edgeBehavior: "笔刷范围在世界边缘裁切，不自动扩大世界；物件批量种植请使用独立资产放置工具",
-    samples: points.map(point => sampleTerrain(terrain, point)),
+    edgeBehavior: `当前世界边界为 X/Z ${-half}～${half} 米；如需更大/更小世界，请调 editTerrain({worldSize}) 设为 ${worldSizeLimits.min}～${worldSizeLimits.max} 米（最大 ±${worldSizeLimits.max / 2} 米）`,
+    ...(outOfBoundsCount ? { outOfBoundsNote: `有 ${outOfBoundsCount} 个采样点超出当前 ${-half}～${half} 米边界（已标注 outOfBounds），可先调 editTerrain({worldSize}) 扩大世界边长或缩小坐标比例` } : {}),
+    samples: points.map(point => isInsideTerrain(terrain, point)
+      ? sampleTerrain(terrain, point)
+      : { ...point, outOfBounds: true, height: 0, waterLevel: null, waterColor: null }),
   };
 }
 
 export async function editSceneTerrain(document: SceneDocument, args: unknown, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const { strokes } = editTerrainSchema.parse(args);
-  const source = document.terrain ?? createTerrain();
+  const { worldSize, strokes = [] } = editTerrainSchema.parse(args);
+  const previousSize = document.terrain?.size ?? worldSizeLimits.default;
+  const resized = worldSize !== undefined && (Math.abs(worldSize - previousSize) > 1e-6 || !document.terrain);
+  const source = worldSize !== undefined ? resizeTerrain(document.terrain, worldSize) : (document.terrain ?? createTerrain());
   const gridSpacing = source.size / source.segments;
   const gridCount = source.heights.length;
   const paintSegments = source.surfacePaint?.segments ?? Math.min(1024, Math.max(256, 2 ** Math.ceil(Math.log2(source.size / 0.25))));
   const paintPixelCount = (paintSegments + 1) ** 2;
   let paintSamples = 0;
-  let scannedCells = gridCount * 6;
+  let scannedCells = strokes.length ? gridCount * 6 : 0;
   let hasWater = !!source.waterLevels || source.surfaces.includes(2);
   let paintDataBudgeted = false;
   let paintPixelScans = 0;
@@ -192,11 +228,14 @@ export async function editSceneTerrain(document: SceneDocument, args: unknown, s
     flushTerrainPaint(terrain);
   }
   signal?.throwIfAborted();
-  const changed = changedCells > 0 || changedPaintPixels > 0;
+  const changed = resized || changedCells > 0 || changedPaintPixels > 0;
+  const half = terrain.size / 2;
   return {
     terrain: changed ? terrain : document.terrain,
     summary: {
-      changed, changedCells, changedPaintPixels, size: terrain.size, segments: terrain.segments, gridSpacing, minHeight, maxHeight,
+      changed, resized, changedCells, changedPaintPixels, size: terrain.size,
+      bounds: { minX: -half, maxX: half, minZ: -half, maxZ: half, minHeight: -12, maxHeight: 40 },
+      segments: terrain.segments, gridSpacing, minHeight, maxHeight,
       paintSamples: processedSamples, estimatedScannedCells: scannedCells, brushes: [...new Set(strokes.map(stroke => stroke.brush))],
       paintPixelScans, encodingPixels: paintTouched ? paintPixelCount : 0,
       samples: strokes.flatMap(stroke => stroke.points).slice(0, 64).map(point => sampleTerrain(terrain, point)),

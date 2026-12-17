@@ -47,5 +47,6 @@
   "选择模型": "Chọn mô hình",
   "选择替换视频": "Chọn video thay thế",
   "引用节点暂无内容，请先补充引用内容": "Nút được tham chiếu chưa có nội dung, vui lòng bổ sung nội dung trước",
-  "暂无生成视频": "Chưa có video được tạo"
+  "暂无生成视频": "Chưa có video được tạo",
+  "首尾帧": "Khung hình đầu và cuối"
 }

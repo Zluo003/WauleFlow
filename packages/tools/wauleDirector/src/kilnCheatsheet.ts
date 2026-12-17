@@ -1,4 +1,5 @@
-// 生成 Kiln 1.6.0 精简建模速查表，按运行时实际暴露的 helperNames 动态过滤，绝不输出不存在的 API。
+// 生成 Kiln 精简建模速查表，按运行时实际暴露的 helperNames 动态过滤，绝不输出不存在的 API。
+import { kilnVersion } from "./kilnRuntime";
 
 type HelperSpec = { name: string; sig: string };
 
@@ -100,6 +101,34 @@ const sections: readonly CheatsheetSection[] = [
         { name: "createGableRoof", sig: "createGableRoof(n,m,{spanX,spanZ,rise?|pitchDegrees?,overhang?,ridgeAxis?,parent?})" },
         { name: "createGableShell", sig: "createGableShell(n,{wall,roof,floor?},{spanX,spanZ,wallHeight,rise?,openings?,parent?})" },
       ]),
+      presentLine([
+        { name: "fenceRun", sig: "fenceRun(n,{path,material,closed?,post?,rails?,parent?})" },
+        { name: "createRoofPlanes", sig: "createRoofPlanes(n,m,opts)" },
+        { name: "createGableEndPanel", sig: "createGableEndPanel(n,m,opts)" },
+        { name: "createRoofSurfaceLayout", sig: "createRoofSurfaceLayout(n,m,opts)" },
+      ]),
+    ],
+  },
+  {
+    title: "扫掠、形变与高阶构件（详见 kiln_discover）",
+    builders: [
+      presentLine([
+        { name: "sweepProfile", sig: "sweepProfile(profile2d,path3d,{cap?,creaseAngle?})" },
+        { name: "loftProfiles", sig: "loftProfiles(sections,{cap?})" },
+        { name: "bend", sig: "bend(geo,opts)" },
+        { name: "twist", sig: "twist(geo,opts)" },
+        { name: "taper", sig: "taper(geo,opts)" },
+        { name: "displace", sig: "displace(geo,fn,opts?)" },
+      ]),
+      presentLine([
+        { name: "meshGeo", sig: "meshGeo(data)" },
+        { name: "simplifyGeometry", sig: "await simplifyGeometry(geo,opts)" },
+        { name: "implicitSurface", sig: "await implicitSurface(sample,{bounds,edgeLength})" },
+        { name: "createVehicleFrame", sig: "createVehicleFrame(n,opts?)" },
+        { name: "createWheelAssembly", sig: "createWheelAssembly(n,mats,opts)" },
+        { name: "wingGeo", sig: "wingGeo(opts?)" },
+        { name: "createWingPair", sig: "createWingPair(n,m,opts)" },
+      ]),
     ],
   },
 ];
@@ -126,7 +155,7 @@ const exampleSnippet = [
 
 export function buildKilnCheatsheet(helperNames: ReadonlySet<string>): string {
   const lines: string[] = [
-    "# Kiln 1.6.0 速查表",
+    `# Kiln ${kilnVersion} 速查表`,
     "按本表与 advertised schema 直接调 kiln_render；仅查生僻 helper 时用 kiln_discover。",
     "入口：`function build(){ const root=createRoot('名'); ... return root; }`（含 await 改 async，可加 `const meta={name:'名'}`）；+Y 上/米/底落 y=0。",
   ];
@@ -142,7 +171,7 @@ export function buildKilnCheatsheet(helperNames: ReadonlySet<string>): string {
   lines.push(
     "## 安全策略",
     "- <=64KiB/<=50000 tris；禁 import/export、while/switch/try/class、正则、动态反射、console/Object/JSON/Promise 与 I/O。",
-    "- <=3层有界循环（单层<=512、总乘积<=16384）；支持 const 整数、静态数组数值下标、本地 function 透传细分（1..64、内联 options）。",
+    "- <=4层有界循环（单层<=512、总乘积<=32768）；支持浮点/常量算术步长、本地数组长度遍历、静态数组数值下标与本地 function 透传细分（1..64、内联 options）。",
   );
 
   if (exampleRequiredHelpers.every(name => helperNames.has(name))) {

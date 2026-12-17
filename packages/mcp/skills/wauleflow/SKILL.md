@@ -76,7 +76,7 @@ description: 通过 WauleFlow MCP 操作工作区、多画布、全部 9 类画�
 
 启用白模预演节点后自动提供 `kilnPrepare`、`kilnTool`、`kilnExport`（需工作区，无需打开画布界面）。同一 MCP 会话内持久化保存已审阅 GLB 缓存，支持完整渲染审查到导出闭环（会话关闭或重启后缓存清空，须重新出图审阅）。
 
-1. **准备环境**：首次或升级后调用 `kilnPrepare`（`{}`）准备固定 `@instruktlabs/kiln` 1.6.0 运行环境（需本机 Node.js 22.2+）。
+1. **准备环境**：首次或升级后调用 `kilnPrepare`（`{}`）准备固定 `@instruktlabs/kiln` 1.10.1 运行环境（需本机 Node.js 22.2+）。
 2. **查阅契约与建模审阅**：调用 `kilnTool`：
    - `name: "schemas", args: {}` 获取全部官方操作参数结构；`name: "kiln_discover"` 查询真实 API、示例与限制（仅允许纯 Kiln kit 与安全 THREE 能力，禁止主机 I/O、动态代码及反射）。
    - 用 `kiln_validate` / `kiln_render` 提交源码并保留返回的完整 `sha256:...` `programRef`（源码不可变保存于工作区 `assets/wauleDirector/kiln/source/`）。

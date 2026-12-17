@@ -6,7 +6,7 @@ type LexicalScope = {
   functionScope: boolean;
   declarations: Set<string>;
   constNames: Set<string>;
-  constIntegers: Map<string, number>;
+  constValues: Map<string, number>;
   constNumbers: Set<string>;
   constArrayLengths: Map<string, number>;
 };
@@ -20,9 +20,11 @@ type LocalFunctionInfo = {
   params: Map<string, { index: number; defaultNode?: AstNode }>;
   constraints: ParamConstraint[];
 };
-const maxLoopDepth = 3;
+const maxLoopDepth = 4;
 const maxLoopIterations = 512;
-const maxNestedLoopIterations = 16384;
+const maxNestedLoopIterations = 32768;
+const maxLoopBoundCoord = 10000;
+const arrayLengthMutatingMethods = new Set(["push", "unshift", "splice", "pop", "shift"]);
 const safeNumericMathMethods = new Set(["floor", "ceil", "round", "trunc", "abs", "min", "max"]);
 const numericBinaryOperators = new Set(["+", "-", "*", "/", "%", "|", "&", "^", "<<", ">>", ">>>"]);
 const bannedNames = new Set(["globalThis", "global", "window", "self", "process", "Bun", "require", "module", "exports", "eval", "Function", "AsyncFunction", "GeneratorFunction", "WebAssembly", "Reflect", "Proxy", "Object", "JSON", "Promise", "fetch", "XMLHttpRequest", "Worker", "SharedWorker", "SharedArrayBuffer", "Atomics", "console", "arguments", "constructor", "prototype", "__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__", "caller", "callee", "call", "apply", "bind"]);
@@ -67,7 +69,7 @@ function createScope(parent: LexicalScope | undefined, functionScope: boolean): 
     functionScope,
     declarations: new Set(),
     constNames: new Set(),
-    constIntegers: new Map(),
+    constValues: new Map(),
     constNumbers: new Set(),
     constArrayLengths: new Map(),
   };
@@ -100,18 +102,24 @@ function resolveBinding(scope: LexicalScope | undefined, name: string): LexicalS
   return undefined;
 }
 
-function resolveStaticInteger(node: AstNode | undefined, scope: LexicalScope, depth = 0): number | undefined {
-  if (!node || depth > 8) return undefined;
-  if (node.type === "Literal" && typeof node.value === "number" && Number.isInteger(node.value)) return node.value;
+function resolveStaticNumber(
+  node: AstNode | undefined,
+  scope: LexicalScope,
+  mutatedArrays?: ReadonlySet<string>,
+  bindingKeyFn?: (scope: LexicalScope, name: string) => string,
+  depth = 0,
+): number | undefined {
+  if (!node || depth > 12) return undefined;
+  if (node.type === "Literal" && typeof node.value === "number" && Number.isFinite(node.value)) return node.value;
   if (node.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+")) {
-    const inner = resolveStaticInteger(node.argument as AstNode, scope, depth + 1);
+    const inner = resolveStaticNumber(node.argument as AstNode, scope, mutatedArrays, bindingKeyFn, depth + 1);
     if (inner === undefined) return undefined;
     return node.operator === "-" ? -inner : inner;
   }
   if (node.type === "Identifier") {
     const name = String(node.name);
     const binding = resolveBinding(scope, name);
-    return binding?.constIntegers.get(name);
+    return binding?.constValues.get(name);
   }
   if (node.type === "MemberExpression" && !node.computed && (node.property as AstNode).name === "length") {
     const object = node.object as AstNode;
@@ -119,10 +127,54 @@ function resolveStaticInteger(node: AstNode | undefined, scope: LexicalScope, de
     if (object.type === "Identifier") {
       const name = String(object.name);
       const binding = resolveBinding(scope, name);
-      return binding?.constArrayLengths.get(name);
+      if (!binding || !binding.constArrayLengths.has(name)) return undefined;
+      if (mutatedArrays && bindingKeyFn && mutatedArrays.has(bindingKeyFn(binding, name))) return undefined;
+      return binding.constArrayLengths.get(name);
+    }
+  }
+  if (node.type === "BinaryExpression") {
+    const left = resolveStaticNumber(node.left as AstNode, scope, mutatedArrays, bindingKeyFn, depth + 1);
+    const right = resolveStaticNumber(node.right as AstNode, scope, mutatedArrays, bindingKeyFn, depth + 1);
+    if (left === undefined || right === undefined) return undefined;
+    let out: number | undefined;
+    switch (node.operator) {
+      case "+": out = left + right; break;
+      case "-": out = left - right; break;
+      case "*": out = left * right; break;
+      case "/": out = right !== 0 ? left / right : undefined; break;
+      case "%": out = right !== 0 ? left % right : undefined; break;
+      default: out = undefined;
+    }
+    return out !== undefined && Number.isFinite(out) ? out : undefined;
+  }
+  if (node.type === "CallExpression") {
+    const callee = node.callee as AstNode;
+    if (callee.type === "MemberExpression" && !callee.computed
+      && (callee.object as AstNode).type === "Identifier" && (callee.object as AstNode).name === "Math") {
+      const method = String((callee.property as AstNode).name);
+      if (safeNumericMathMethods.has(method)) {
+        const rawArgs = node.arguments as AstNode[];
+        if (rawArgs.length === 0 || rawArgs.some(arg => arg.type === "SpreadElement")) return undefined;
+        const vals = rawArgs.map(arg => resolveStaticNumber(arg, scope, mutatedArrays, bindingKeyFn, depth + 1));
+        if (vals.some(v => v === undefined)) return undefined;
+        const nums = vals as number[];
+        const fn = Math[method as "floor" | "ceil" | "round" | "trunc" | "abs" | "min" | "max"] as (...xs: number[]) => number;
+        const out = fn(...nums);
+        return Number.isFinite(out) ? out : undefined;
+      }
     }
   }
   return undefined;
+}
+
+function resolveStaticInteger(
+  node: AstNode | undefined,
+  scope: LexicalScope,
+  mutatedArrays?: ReadonlySet<string>,
+  bindingKeyFn?: (scope: LexicalScope, name: string) => string,
+): number | undefined {
+  const value = resolveStaticNumber(node, scope, mutatedArrays, bindingKeyFn, 0);
+  return value !== undefined && Number.isInteger(value) ? value : undefined;
 }
 
 function isStaticArrayNode(node: AstNode | undefined, scope: LexicalScope): boolean {
@@ -136,15 +188,74 @@ function isStaticArrayNode(node: AstNode | undefined, scope: LexicalScope): bool
   return false;
 }
 
-function resolveStaticArrayLength(node: AstNode | undefined, scope: LexicalScope): number | undefined {
+function resolveStaticArrayLength(
+  node: AstNode | undefined,
+  scope: LexicalScope,
+  mutatedArrays?: ReadonlySet<string>,
+  bindingKeyFn?: (scope: LexicalScope, name: string) => string,
+): number | undefined {
   if (!node) return undefined;
   if (isLiteralArray(node)) return (node.elements as unknown[]).length;
   if (node.type === "Identifier") {
     const name = String(node.name);
     const binding = resolveBinding(scope, name);
-    return binding?.constArrayLengths.get(name);
+    if (!binding || !binding.constArrayLengths.has(name)) return undefined;
+    if (mutatedArrays && bindingKeyFn && mutatedArrays.has(bindingKeyFn(binding, name))) return undefined;
+    return binding.constArrayLengths.get(name);
   }
   return undefined;
+}
+
+function resolveLocalArrayBinding(node: AstNode | undefined, scope: LexicalScope): { binding: LexicalScope; name: string } | undefined {
+  if (!node || node.type !== "Identifier") return undefined;
+  const name = String(node.name);
+  const binding = resolveBinding(scope, name);
+  if (!binding || !binding.constArrayLengths.has(name)) return undefined;
+  return { binding, name };
+}
+
+function extractArrayLengthUpperBound(
+  node: AstNode | undefined,
+  scope: LexicalScope,
+  mutatedArrays: ReadonlySet<string>,
+  bindingKeyFn: (scope: LexicalScope, name: string) => string,
+): { binding: LexicalScope; name: string } | undefined {
+  if (!node) return undefined;
+  if (node.type === "MemberExpression" && !node.computed && (node.property as AstNode).name === "length") {
+    return resolveLocalArrayBinding(node.object as AstNode, scope);
+  }
+  if (node.type === "BinaryExpression" && node.operator === "-") {
+    const rightVal = resolveStaticNumber(node.right as AstNode, scope, mutatedArrays, bindingKeyFn);
+    if (rightVal !== undefined && rightVal >= 0) {
+      return extractArrayLengthUpperBound(node.left as AstNode, scope, mutatedArrays, bindingKeyFn);
+    }
+  }
+  return undefined;
+}
+
+function bodyMutatesArray(
+  node: unknown,
+  targetBinding: LexicalScope,
+  targetName: string,
+  scopes: WeakMap<AstNode, LexicalScope>,
+): boolean {
+  if (Array.isArray(node)) return node.some(item => bodyMutatesArray(item, targetBinding, targetName, scopes));
+  if (!isNode(node)) return false;
+  if (node.type === "CallExpression") {
+    const callee = node.callee as AstNode;
+    if (callee.type === "MemberExpression" && !callee.computed
+      && arrayLengthMutatingMethods.has(String((callee.property as AstNode).name))
+      && (callee.object as AstNode).type === "Identifier"
+      && String((callee.object as AstNode).name) === targetName) {
+      const nodeScope = scopes.get(callee.object as AstNode);
+      if (nodeScope && resolveBinding(nodeScope, targetName) === targetBinding) return true;
+    }
+  }
+  for (const [k, child] of Object.entries(node)) {
+    if (k === "start" || k === "end" || k === "type") continue;
+    if (bodyMutatesArray(child, targetBinding, targetName, scopes)) return true;
+  }
+  return false;
 }
 
 function isStaticNumericArray(node: AstNode | undefined, scope: LexicalScope): boolean {
@@ -159,7 +270,7 @@ function isPureNumericExpression(node: AstNode | undefined, scope: LexicalScope,
     const name = String(node.name);
     const binding = resolveBinding(scope, name);
     if (!binding) return false;
-    if (binding.constIntegers.has(name) || binding.constNumbers.has(name)) return true;
+    if (binding.constValues.has(name) || binding.constNumbers.has(name)) return true;
     return loops.some(loop => loop.isNumeric && loop.name === name && loop.scope === binding);
   }
   if (node.type === "UnaryExpression") {
@@ -209,6 +320,7 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
   const localFunctions = new Map<string, LocalFunctionInfo>();
   const functionNodeInfo = new WeakMap<AstNode, LocalFunctionInfo>();
   const scopeIds = new WeakMap<LexicalScope, number>();
+  const mutatedArrayLengths = new Set<string>();
   let nextScopeId = 1;
   const bindingKey = (scope: LexicalScope, name: string) => {
     let id = scopeIds.get(scope);
@@ -265,9 +377,9 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
         declarePattern(declaration.id as AstNode, target, isConst);
         if (isConst && (declaration.id as AstNode).type === "Identifier" && isNode(declaration.init)) {
           const name = String((declaration.id as AstNode).name);
-          const intVal = resolveStaticInteger(declaration.init, scope);
-          if (intVal !== undefined) {
-            target.constIntegers.set(name, intVal);
+          const numVal = resolveStaticNumber(declaration.init, scope, mutatedArrayLengths, bindingKey);
+          if (numVal !== undefined) {
+            target.constValues.set(name, numVal);
             target.constNumbers.add(name);
           } else if (isPureNumericExpression(declaration.init, scope, [])) {
             target.constNumbers.add(name);
@@ -275,6 +387,16 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
             target.constArrayLengths.set(name, (declaration.init.elements as unknown[]).length);
           }
         }
+      }
+    }
+    if (value.type === "CallExpression") {
+      const callee = value.callee as AstNode;
+      if (callee.type === "MemberExpression" && !callee.computed
+        && arrayLengthMutatingMethods.has(String((callee.property as AstNode).name))
+        && (callee.object as AstNode).type === "Identifier") {
+        const arrName = String((callee.object as AstNode).name);
+        const arrBinding = resolveBinding(scope, arrName);
+        if (arrBinding) mutatedArrayLengths.add(bindingKey(arrBinding, arrName));
       }
     }
     if (value.type === "ForOfStatement") {
@@ -309,7 +431,7 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
   const localFnReferences = new Map<string, { parent?: AstNode; key?: string; callScope: LexicalScope }[]>();
 
   function requireBoundedInteger(node: AstNode, label: string, maximum: number, minimum: number, scope: LexicalScope, allowParamForward: boolean) {
-    const resolved = resolveStaticInteger(node, scope);
+    const resolved = resolveStaticInteger(node, scope, mutatedArrayLengths, bindingKey);
     if (resolved !== undefined) {
       if (resolved < minimum || resolved > maximum) throw new Error(`${label} 必须是 ${minimum}～${maximum} 的字面整数或常量整数`);
       return;
@@ -320,7 +442,7 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
       const paramMeta = currentFn.params.get(paramName);
       if (paramMeta && resolveBinding(scope, paramName) === currentFn.paramsScope) {
         if (paramMeta.defaultNode) {
-          const defaultVal = resolveStaticInteger(paramMeta.defaultNode, currentFn.paramsScope);
+          const defaultVal = resolveStaticInteger(paramMeta.defaultNode, currentFn.paramsScope, mutatedArrayLengths, bindingKey);
           if (defaultVal === undefined || defaultVal < minimum || defaultVal > maximum) {
             throw new Error(`${label} 默认值必须是 ${minimum}～${maximum} 的字面整数或常量整数`);
           }
@@ -409,7 +531,7 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
         if (args.some(argument => argument.type === "SpreadElement")) throw new Error("构造器参数不能展开，须明确提供可校验的分配参数");
         if (callee.type === "Identifier" && typedArrays.has(String(callee.name))) {
           const first = args[0];
-          const firstLength = first ? resolveStaticInteger(first, scope) : undefined;
+          const firstLength = first ? resolveStaticInteger(first, scope, mutatedArrayLengths, bindingKey) : undefined;
           if (!first || !(isLiteralArray(first) || (firstLength !== undefined && firstLength > 0 && firstLength <= 262144))) throw new Error("类型数组必须使用无展开的字面数组或不超过 262144 的固定长度");
         } else if (!(callee.type === "MemberExpression" && (callee.object as AstNode).type === "Identifier" && (callee.object as AstNode).name === "THREE" && threeNames.has(memberName(callee, scope, loops)))) throw new Error("只能构造明确允许的 THREE 类型或有界类型数组");
         if (callee.type === "MemberExpression") {
@@ -436,39 +558,79 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
         const init = node.init as AstNode;
         const declaration = init?.type === "VariableDeclaration" && (init.declarations as AstNode[]).length === 1 ? (init.declarations as AstNode[])[0] : undefined;
         const variable = declaration?.id as AstNode | undefined;
-        const startVal = declaration?.init ? resolveStaticInteger(declaration.init as AstNode, scope) : undefined;
+        const varName = variable?.type === "Identifier" ? String(variable.name) : "";
+        const startVal = declaration?.init ? resolveStaticNumber(declaration.init as AstNode, scope, mutatedArrayLengths, bindingKey) : undefined;
         const test = node.test as AstNode;
         const testOp = test?.type === "BinaryExpression" ? String(test.operator) : "";
-        const endVal = test?.type === "BinaryExpression" ? resolveStaticInteger(test.right as AstNode, scope) : undefined;
+        const endNode = test?.type === "BinaryExpression" ? test.right as AstNode : undefined;
+        const endVal = endNode ? resolveStaticNumber(endNode, scope, mutatedArrayLengths, bindingKey) : undefined;
         const update = node.update as AstNode;
         let step: number | undefined;
         let ascending = false;
-        if (variable?.type === "Identifier" && test?.type === "BinaryExpression" && (test.left as AstNode).type === "Identifier" && (test.left as AstNode).name === variable.name) {
-          if ((testOp === "<" || testOp === "<=") && update?.type === "UpdateExpression" && update.operator === "++" && (update.argument as AstNode).type === "Identifier" && (update.argument as AstNode).name === variable.name) {
+        if (varName && test?.type === "BinaryExpression" && (test.left as AstNode).type === "Identifier" && (test.left as AstNode).name === varName) {
+          const isAscOp = testOp === "<" || testOp === "<=";
+          const isDescOp = testOp === ">" || testOp === ">=";
+          if (isAscOp && update?.type === "UpdateExpression" && update.operator === "++" && (update.argument as AstNode).type === "Identifier" && (update.argument as AstNode).name === varName) {
             ascending = true; step = 1;
-          } else if ((testOp === "<" || testOp === "<=") && update?.type === "AssignmentExpression" && update.operator === "+=" && (update.left as AstNode).type === "Identifier" && (update.left as AstNode).name === variable.name) {
-            const s = resolveStaticInteger(update.right as AstNode, scope);
-            if (s !== undefined && s >= 1 && s <= maxLoopIterations) { ascending = true; step = s; }
-          } else if ((testOp === ">" || testOp === ">=") && update?.type === "UpdateExpression" && update.operator === "--" && (update.argument as AstNode).type === "Identifier" && (update.argument as AstNode).name === variable.name) {
+          } else if (isAscOp && update?.type === "AssignmentExpression" && update.operator === "+=" && (update.left as AstNode).type === "Identifier" && (update.left as AstNode).name === varName) {
+            const s = resolveStaticNumber(update.right as AstNode, scope, mutatedArrayLengths, bindingKey);
+            if (s !== undefined && s >= 1e-6 && s <= maxLoopBoundCoord) { ascending = true; step = s; }
+          } else if (isAscOp && update?.type === "AssignmentExpression" && update.operator === "=" && (update.left as AstNode).type === "Identifier" && (update.left as AstNode).name === varName && (update.right as AstNode).type === "BinaryExpression" && (update.right as AstNode).operator === "+") {
+            const rhs = update.right as AstNode;
+            const other = (rhs.left as AstNode).type === "Identifier" && (rhs.left as AstNode).name === varName ? rhs.right as AstNode
+              : (rhs.right as AstNode).type === "Identifier" && (rhs.right as AstNode).name === varName ? rhs.left as AstNode : undefined;
+            const s = other ? resolveStaticNumber(other, scope, mutatedArrayLengths, bindingKey) : undefined;
+            if (s !== undefined && s >= 1e-6 && s <= maxLoopBoundCoord) { ascending = true; step = s; }
+          } else if (isDescOp && update?.type === "UpdateExpression" && update.operator === "--" && (update.argument as AstNode).type === "Identifier" && (update.argument as AstNode).name === varName) {
             ascending = false; step = 1;
-          } else if ((testOp === ">" || testOp === ">=") && update?.type === "AssignmentExpression" && update.operator === "-=" && (update.left as AstNode).type === "Identifier" && (update.left as AstNode).name === variable.name) {
-            const s = resolveStaticInteger(update.right as AstNode, scope);
-            if (s !== undefined && s >= 1 && s <= maxLoopIterations) { ascending = false; step = s; }
+          } else if (isDescOp && update?.type === "AssignmentExpression" && update.operator === "-=" && (update.left as AstNode).type === "Identifier" && (update.left as AstNode).name === varName) {
+            const s = resolveStaticNumber(update.right as AstNode, scope, mutatedArrayLengths, bindingKey);
+            if (s !== undefined && s >= 1e-6 && s <= maxLoopBoundCoord) { ascending = false; step = s; }
+          } else if (isDescOp && update?.type === "AssignmentExpression" && update.operator === "=" && (update.left as AstNode).type === "Identifier" && (update.left as AstNode).name === varName && (update.right as AstNode).type === "BinaryExpression" && (update.right as AstNode).operator === "-" && ((update.right as AstNode).left as AstNode).type === "Identifier" && ((update.right as AstNode).left as AstNode).name === varName) {
+            const s = resolveStaticNumber((update.right as AstNode).right as AstNode, scope, mutatedArrayLengths, bindingKey);
+            if (s !== undefined && s >= 1e-6 && s <= maxLoopBoundCoord) { ascending = false; step = s; }
           }
         }
         let iterations: number | undefined;
         if (startVal !== undefined && endVal !== undefined && step !== undefined
-          && Math.abs(startVal) <= maxLoopIterations && Math.abs(endVal) <= maxLoopIterations) {
-          const span = ascending
-            ? (testOp === "<=" ? endVal - startVal : endVal - startVal - 1)
-            : (testOp === ">=" ? startVal - endVal : startVal - endVal - 1);
-          iterations = span < 0 ? 0 : Math.floor(span / step) + 1;
+          && Math.abs(startVal) <= maxLoopBoundCoord && Math.abs(endVal) <= maxLoopBoundCoord) {
+          const inclusive = testOp === "<=" || testOp === ">=";
+          const diff = ascending ? endVal - startVal : startVal - endVal;
+          if (diff < -1e-9 || (!inclusive && diff <= 1e-9)) {
+            iterations = 0;
+          } else if (inclusive) {
+            iterations = Math.floor((diff + 1e-9) / step) + 1;
+          } else {
+            iterations = Math.ceil((diff - 1e-9) / step);
+          }
+        } else if (ascending && startVal !== undefined && startVal >= 0 && startVal <= maxLoopIterations && step !== undefined && step >= 1 && endNode) {
+          // 支持遍历本地字面初始化数组（即使前序有界循环曾 push 过），前提是当前循环体不再修改该数组长度。
+          const arrBound = extractArrayLengthUpperBound(endNode, scope, mutatedArrayLengths, bindingKey);
+          if (arrBound && !bodyMutatesArray(node.body, arrBound.binding, arrBound.name, scopes)) {
+            iterations = Math.min(maxLoopIterations, 64);
+          } else if (endNode.type === "Identifier" && functionStack.length > 0 && Number.isInteger(startVal) && Number.isInteger(step)) {
+            // 支持本地辅助函数形参透传循环上界，静态核查所有调用点的上界实参。
+            const currentFn = functionStack[functionStack.length - 1]!;
+            const paramName = String(endNode.name);
+            const paramMeta = currentFn.params.get(paramName);
+            const maxEnd = Math.min(maxLoopIterations, Math.floor(maxNestedLoopIterations / Math.max(1, loopProduct())) * step + startVal);
+            if (paramMeta && resolveBinding(scope, paramName) === currentFn.paramsScope) {
+              if (paramMeta.defaultNode) {
+                const defaultVal = resolveStaticInteger(paramMeta.defaultNode, currentFn.paramsScope, mutatedArrayLengths, bindingKey);
+                if (defaultVal === undefined || defaultVal < 0 || defaultVal > maxEnd) {
+                  throw new Error(`循环上界形参 ${paramName} 默认值必须是 0～${maxEnd} 的常量整数`);
+                }
+              }
+              currentFn.constraints.push({ paramIndex: paramMeta.index, paramName, label: `循环上界 ${paramName}`, minimum: 0, maximum: maxEnd, defaultNode: paramMeta.defaultNode });
+              iterations = Math.min(maxLoopIterations, Math.max(1, Math.floor(maxEnd / step)));
+            }
+          }
         }
-        if (!variable || variable.type !== "Identifier" || iterations === undefined || iterations > maxLoopIterations || loops.length >= maxLoopDepth || loopProduct() * Math.max(1, iterations) > maxNestedLoopIterations) {
-          throw new Error(`循环仅支持最多 ${maxLoopDepth} 层有界循环（单层 ≤${maxLoopIterations} 次且嵌套总次数 ≤${maxNestedLoopIterations}），起止和步长须为字面整数或 const 整数常量`);
+        if (!varName || iterations === undefined || iterations > maxLoopIterations || loops.length >= maxLoopDepth || loopProduct() * Math.max(1, iterations) > maxNestedLoopIterations) {
+          throw new Error(`循环仅支持最多 ${maxLoopDepth} 层有界循环（单层 ≤${maxLoopIterations} 次且嵌套总次数 ≤${maxNestedLoopIterations}），起止和步长须为静态数值、const 常量、静态数组长度或受检函数形参`);
         }
         visit(init, node, "init"); visit(test, node, "test"); visit(update, node, "update");
-        loops.push({ name: String(variable.name), scope: resolveBinding(scope, String(variable.name))!, iterations: Math.max(1, iterations), isNumeric: true });
+        loops.push({ name: varName, scope: resolveBinding(scope, varName)!, iterations: Math.max(1, iterations), isNumeric: true });
         try { visit(node.body as AstNode, node, "body"); }
         finally { loops.pop(); }
         return;
@@ -477,9 +639,16 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
         const left = node.left as AstNode;
         const right = node.right as AstNode;
         const declaration = left?.type === "VariableDeclaration" && (left.declarations as AstNode[]).length === 1 ? (left.declarations as AstNode[])[0] : undefined;
-        const length = resolveStaticArrayLength(right, scope.parent ?? scope);
+        const outerScope = scope.parent ?? scope;
+        let length = resolveStaticArrayLength(right, outerScope, mutatedArrayLengths, bindingKey);
+        if (length === undefined) {
+          const localArr = resolveLocalArrayBinding(right, outerScope);
+          if (localArr && !bodyMutatesArray(node.body, localArr.binding, localArr.name, scopes)) {
+            length = Math.min(maxLoopIterations, 64);
+          }
+        }
         if (!declaration || length === undefined || length > maxLoopIterations || loops.length >= maxLoopDepth || loopProduct() * Math.max(1, length) > maxNestedLoopIterations) {
-          throw new Error(`for...of 仅支持遍历长度 ≤${maxLoopIterations} 的静态字面数组或 const 静态数组，且嵌套最多 ${maxLoopDepth} 层、总次数 ≤${maxNestedLoopIterations}`);
+          throw new Error(`for...of 仅支持遍历长度 ≤${maxLoopIterations} 的静态字面数组或本地 const 数组，且嵌套最多 ${maxLoopDepth} 层、总次数 ≤${maxNestedLoopIterations}`);
         }
         visit(left, node, "left");
         visit(right, node, "right");

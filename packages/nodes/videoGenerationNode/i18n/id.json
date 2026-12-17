@@ -47,5 +47,6 @@
   "选择模型": "Pilih modelnya",
   "选择替换视频": "Pilih video pengganti",
   "引用节点暂无内容，请先补充引用内容": "Node yang direferensikan belum memiliki konten. Silakan tambahkan konten ke dalamnya terlebih dahulu",
-  "暂无生成视频": "Belum ada video yang dibuat"
+  "暂无生成视频": "Belum ada video yang dibuat",
+  "首尾帧": "Bingkai awal & akhir"
 }

@@ -153,6 +153,53 @@
     <div v-else-if="editorPanel === 'life' && !selectedPointEditor && !selectedCameraId && !filmPreview && selectedTrackId && timelineTracks.some(track => track.id === selectedTrackId && track.controller !== 'object')" class="drawRouteHint floatingPanel" role="note">拖点改位置 · 拖线加点 · 双击删点 · 拖终点外的小点接着画</div>
 
     <transition v-bind="panelTransition">
+      <div v-if="selectedCamera && selectedCameraPose && !filmPreview && !cameraPathDrawing && !trackPicking && !performanceDraft" class="cameraControlBar floatingPanel" role="region" aria-label="选中相机手动控制" @pointerdown.stop>
+        <div class="cameraControlHead">
+          <div class="cameraIdentity">
+            <i class="cameraDot" :style="{ backgroundColor: cameraColor(selectedCamera.id) }" aria-hidden="true" />
+            <strong :title="selectedCamera.name">{{ selectedCamera.name }}</strong>
+          </div>
+          <div class="cameraModeGroup" role="group" aria-label="3D 相机拖拽模式">
+            <button type="button" :class="{ active: editTool !== 'rotate' }" :disabled="cameraLocked" title="移动模式（G）：拖绿轴改高度、拖红/蓝轴改位置、拖蓝球改注视点" @click="chooseEditTool('translate')"><icon-arrows-move :size="13" /><span>移动</span><kbd>G</kbd></button>
+            <button type="button" :class="{ active: editTool === 'rotate' }" :disabled="cameraLocked" title="旋转模式（E）：拖三色旋转环调整水平偏航、俯仰角与翻滚角" @click="chooseEditTool('rotate')"><icon-rotate :size="13" /><span>旋转</span><kbd>E</kbd></button>
+          </div>
+          <span class="cameraControlHint">{{ editTool === 'rotate' ? '拖旋转环改角度 · G 切移动' : '拖绿轴改高度 · 红/蓝轴移位置 · 拖蓝球转朝向' }}</span>
+          <div class="cameraControlActions">
+            <button type="button" :disabled="locked" title="进入该机位视角预览" @click="jumpToCameraView(selectedCamera.id)"><icon-eye :size="14" /></button>
+            <button type="button" :disabled="locked" title="拉退并聚焦此 3D 相机机身（F）" @click="focusSelectedCamera"><icon-focus-centered :size="14" /></button>
+            <button type="button" class="dangerBtn" :disabled="cameraLocked" title="删除机位" @click="removeCamera(selectedCamera.id)"><icon-trash :size="14" /></button>
+            <button type="button" aria-label="取消选中机位" title="取消选中（Esc）" @click="clearCameraSelection"><icon-x :size="14" /></button>
+          </div>
+        </div>
+        <div class="cameraSliders">
+          <label class="cameraSliderField" title="拖动调整相机高度（Y）">
+            <span class="sliderLabel">高度</span>
+            <el-slider :modelValue="selectedCameraMetrics.height" :min="cameraHeightRange.min" :max="cameraHeightRange.max" :step="0.1" :disabled="cameraLocked" :showTooltip="false" aria-label="相机高度" @input="value => applySelectedCameraManualEdit({ height: Number(value) }, true)" @change="value => applySelectedCameraManualEdit({ height: Number(value) }, false)" />
+            <output class="sliderValue">{{ selectedCameraMetrics.height.toFixed(1) }}m</output>
+          </label>
+          <label class="cameraSliderField" title="拖动调整相机俯仰角（仰拍为正、俯拍为负；点数值归平视）">
+            <span class="sliderLabel">俯仰</span>
+            <el-slider :modelValue="selectedCameraMetrics.pitch" :min="-85" :max="85" :step="1" :disabled="cameraLocked" :showTooltip="false" aria-label="相机俯仰角" @input="value => applySelectedCameraManualEdit({ pitch: Number(value) }, true)" @change="value => applySelectedCameraManualEdit({ pitch: Number(value) }, false)" />
+            <button type="button" class="sliderReset" :disabled="cameraLocked" title="点击归零平视（0°）" @click="applySelectedCameraManualEdit({ pitch: 0 }, false)">{{ Math.round(selectedCameraMetrics.pitch) }}°</button>
+          </label>
+          <label class="cameraSliderField" title="拖动调整镜头翻滚角（荷兰角；点数值归水平）">
+            <span class="sliderLabel">翻滚</span>
+            <el-slider :modelValue="selectedCameraMetrics.roll" :min="-180" :max="180" :step="1" :disabled="cameraLocked" :showTooltip="false" aria-label="相机翻滚角" @input="value => applySelectedCameraManualEdit({ roll: Number(value) }, true)" @change="value => applySelectedCameraManualEdit({ roll: Number(value) }, false)" />
+            <button type="button" class="sliderReset" :disabled="cameraLocked" title="点击归零水平（0°）" @click="applySelectedCameraManualEdit({ roll: 0 }, false)">{{ Math.round(selectedCameraMetrics.roll) }}°</button>
+          </label>
+          <div class="cameraSliderField cameraFocalField" title="拖动控制相机焦距（12mm 超广角 ～ 200mm 长焦）">
+            <span class="sliderLabel">焦距</span>
+            <el-slider :modelValue="selectedCameraMetrics.focalLength" :min="12" :max="200" :step="1" :disabled="cameraLocked" :showTooltip="false" aria-label="相机焦距" @input="value => applySelectedCameraManualEdit({ focalLength: Number(value) }, true)" @change="value => applySelectedCameraManualEdit({ focalLength: Number(value) }, false)" />
+            <output class="sliderValue">{{ Math.round(selectedCameraMetrics.focalLength) }}mm</output>
+            <div class="cameraLensPills" role="group" aria-label="常用定焦">
+              <button v-for="lens in cameraQuickLenses" :key="lens" type="button" :class="{ active: Math.abs(Math.round(selectedCameraMetrics.focalLength) - lens) <= 1 }" :disabled="cameraLocked" :title="`${lens}mm 定焦`" @click="applySelectedCameraManualEdit({ focalLength: lens }, false)">{{ lens }}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </transition>
+
+    <transition v-bind="panelTransition">
       <div v-if="selectedObject && selectedObjectIds.length < 2 && objectAnchor && editorPanel !== 'life' && editorPanel !== 'terrain' && !(editorPanel === 'brush' && sceneBrushPainting)" class="selectionToolbar floatingPanel" :ref="measureToolbar" :style="toolbarStyle" aria-label="选中物体操作">
         <button v-if="!nameEditing" type="button" class="objectNameButton" :disabled="locked" title="点击改名" @click="startObjectNameEdit"><span class="objectNameText">{{ selectedObject.name }}</span></button>
         <input v-else ref="nameInput" v-model="nameDraft" class="objectNameInput" maxlength="160" :disabled="locked" aria-label="修改物体名称" title="回车确认，Esc 取消" @blur="commitObjectNameEdit" @keydown.enter.prevent="commitObjectNameEdit" @keydown.esc.prevent.stop="cancelObjectNameEdit" />
@@ -737,9 +784,9 @@ function bindWallCanvas(cameraId: string, element: HTMLCanvasElement | null) {
 const cameraLabels = shallowRef<CameraLabelItem[]>([]);
 const uniformScaleLocked = ref(true);
 const viewportTools: { id: EditorTool; label: string; shortcut: string; hint: string; icon: unknown }[] = [
-  { id: "select", label: "选择", shortcut: "Q", hint: "Ctrl/⌘ + 左键点选模型（选中后拖三轴轴柄移动）", icon: IconPointer },
-  { id: "translate", label: "移动", shortcut: "G", hint: "三轴 Gizmo 精确平移物体", icon: IconArrowsMove },
-  { id: "rotate", label: "旋转", shortcut: "E", hint: "三轴 Gizmo 旋转物体", icon: IconRotate },
+  { id: "select", label: "选择", shortcut: "Q", hint: "左键点击选中 3D 相机、Ctrl/⌘ + 左键点选模型（选中后拖三轴轴柄移动与调高）", icon: IconPointer },
+  { id: "translate", label: "移动", shortcut: "G", hint: "三轴 Gizmo 精确平移物体或调整 3D 相机位置与高度", icon: IconArrowsMove },
+  { id: "rotate", label: "旋转", shortcut: "E", hint: "三轴旋转环调整物体旋转或 3D 相机水平/俯仰/翻滚角", icon: IconRotate },
   { id: "scale", label: "缩放", shortcut: "R", hint: "三轴 Gizmo 缩放物体", icon: IconArrowsDiagonal },
   { id: "marquee", label: "框选", shortcut: "B", hint: "左键拖出矩形批量框选物体", icon: IconMarquee2 },
   { id: "placeCamera", label: "架设机位", shortcut: "C", hint: "点地面落点并拖拽拉出朝向架设 3D 摄像机", icon: IconCameraPlus },
@@ -812,6 +859,9 @@ const lifeStatus = shallowRef<LifeStatus>({ pedestrians: 0, vehicles: 0, roads: 
 const selectedTrackId = ref("");
 // ACT: 机位的编辑对象是“镜头段”：在时间轴上框出一段时间，在场景里按住机位脚下的圈划出机位轨迹，在取景窗里调画面；选中机位后取景窗一直显示它。
 const selectedCameraId = ref("");
+const cameraLivePreview = shallowRef<{ id: string; pose: CameraFraming } | null>(null);
+const cameraHeightRange = ref({ min: -5, max: 30 });
+const cameraQuickLenses = [18, 24, 35, 50, 85] as const;
 const selectedShotId = ref("");
 const filmPreview = ref(false);
 // 取景窗手势：start是开始时的画面，framing是手上调到的画面；committed表示已提交、等新文档同步回来再清掉，避免闪回旧画面。
@@ -832,6 +882,41 @@ const filmRange = computed<{ start: number; end: number } | undefined>(previous 
 const filmDuration = computed(() => { const range = filmRange.value; return range ? Math.max(0.2, range.end - range.start) : minFilmSeconds; });
 const filmTime = computed(() => { const range = filmRange.value; return range ? Math.max(0, timelineWorldSeconds.value - range.start) : 0; });
 const selectedCamera = computed(() => studioCameras.value.find(camera => camera.id === selectedCameraId.value));
+const selectedCameraPose = computed<CameraFraming | undefined>(() => {
+  const camera = selectedCamera.value;
+  if (!camera) return undefined;
+  if (cameraLivePreview.value && cameraLivePreview.value.id === camera.id) return cameraLivePreview.value.pose;
+  return displayedFraming(camera);
+});
+const selectedCameraMetrics = computed(() => {
+  const pose = selectedCameraPose.value;
+  if (!pose) return { height: 1.6, pitch: 0, yaw: 0, roll: 0, focalLength: 35 };
+  const dx = pose.target.x - pose.position.x;
+  const dy = pose.target.y - pose.position.y;
+  const dz = pose.target.z - pose.position.z;
+  const horiz = Math.hypot(dx, dz);
+  const pitch = Math.atan2(dy, Math.max(1e-5, horiz)) * 180 / Math.PI;
+  const yaw = Math.atan2(dx, -dz) * 180 / Math.PI;
+  return {
+    height: Math.round(pose.position.y * 100) / 100,
+    pitch: Math.round(Math.max(-85, Math.min(85, pitch)) * 10) / 10,
+    yaw: Math.round(yaw * 10) / 10,
+    roll: Math.round((pose.roll ?? 0) * 10) / 10,
+    focalLength: Math.round(pose.focalLength * 10) / 10,
+  };
+});
+function syncCameraHeightRange(y: number) {
+  if (!Number.isFinite(y)) return;
+  cameraHeightRange.value = {
+    min: Math.min(-5, Math.floor(y - 12)),
+    max: Math.max(30, Math.ceil(y + 18)),
+  };
+}
+watch(() => selectedCameraId.value, () => {
+  cameraLivePreview.value = null;
+  const pose = selectedCamera.value ? displayedFraming(selectedCamera.value) : undefined;
+  if (pose) syncCameraHeightRange(pose.position.y);
+});
 // 取景窗显示选中的机位，没有选中时显示播放头所在时刻的成片机位。
 const programCamera = computed(() => getProgramCamera(studioCameras.value, filmTime.value));
 // ACT: 成片画幅（监看窗标题栏的小标签切换）：横屏16:9、宽银幕、竖屏短剧9:16；存进场景，取景窗、视锥、截图、镜头表、预演小样都跟着走。
@@ -1716,6 +1801,7 @@ function updateTimelineFolders(folders: TimelineFolder[]) {
 }
 function clearCameraSelection() {
   trackPicking.value = false;
+  cameraLivePreview.value = null;
   selectedCameraId.value = ""; selectedShotId.value = "";
 }
 function focusCamera(id: string, shotId = "") {
@@ -2670,12 +2756,82 @@ function reframeCamera(camera: SceneCamera, shotId: string, from: CameraFraming,
   if (!shotId) return changeCamera({ ...camera, frame: reframeCameraTake({ frame: camera.frame }, from, to).frame });
   return changeCamera(updateCameraTake(camera, shotId, take => reframeCameraTake(take, from, to)));
 }
-// 场景里拖机位机身或注视点球手柄：机身和注视点均可自由调整（拖机身时注视点保持原值，拖注视点球时位置保持原值）。
-function transformCamera(id: string, pose: { position: Vector3Value; target: Vector3Value }) {
+function previewCameraFromViewport(id: string, pose: CameraFraming | null) {
+  if (disposed) return;
+  if (!pose) {
+    if (cameraLivePreview.value?.id === id) cameraLivePreview.value = null;
+    return;
+  }
+  cameraLivePreview.value = { id, pose: { ...pose, position: { ...pose.position }, target: { ...pose.target } } };
+}
+function focusSelectedCamera() {
+  const camera = selectedCamera.value;
+  if (!camera || locked.value) return;
+  const pose = selectedCameraPose.value ?? displayedFraming(camera);
+  viewport?.pullBackFromPose(pose);
+}
+function applySelectedCameraManualEdit(patch: { height?: number; pitch?: number; roll?: number; focalLength?: number }, previewOnly: boolean) {
+  const camera = selectedCamera.value;
+  if (!camera || cameraLocked.value) return;
+  const committed = sampleSceneCamera(camera, currentFilmTime());
+  const base = cameraLivePreview.value?.id === camera.id ? cameraLivePreview.value.pose : committed;
+  const nextPosition = { ...base.position };
+  const nextTarget = { ...base.target };
+  if (patch.height !== undefined && Number.isFinite(patch.height)) {
+    const clampedY = Math.max(-10000, Math.min(10000, Math.round(patch.height * 100) / 100));
+    const dy = clampedY - nextPosition.y;
+    nextPosition.y = clampedY;
+    nextTarget.y = Math.max(-10000, Math.min(10000, Math.round((nextTarget.y + dy) * 100) / 100));
+  }
+  if (patch.pitch !== undefined && Number.isFinite(patch.pitch)) {
+    const pitchRad = Math.max(-85, Math.min(85, patch.pitch)) * Math.PI / 180;
+    const dx = nextTarget.x - nextPosition.x;
+    const dy = nextTarget.y - nextPosition.y;
+    const dz = nextTarget.z - nextPosition.z;
+    const distance = Math.max(0.2, Math.hypot(dx, dy, dz));
+    const yawRad = Math.atan2(dx, -dz);
+    const horiz = distance * Math.cos(pitchRad);
+    nextTarget.x = Math.round((nextPosition.x + Math.sin(yawRad) * horiz) * 1000) / 1000;
+    nextTarget.z = Math.round((nextPosition.z - Math.cos(yawRad) * horiz) * 1000) / 1000;
+    nextTarget.y = Math.round((nextPosition.y + Math.sin(pitchRad) * distance) * 1000) / 1000;
+  }
+  const nextRoll = patch.roll !== undefined && Number.isFinite(patch.roll)
+    ? (Math.abs(patch.roll) < 0.25 ? undefined : Math.round(Math.max(-180, Math.min(180, patch.roll)) * 10) / 10)
+    : base.roll;
+  const nextFocal = patch.focalLength !== undefined && Number.isFinite(patch.focalLength)
+    ? Math.round(Math.max(12, Math.min(200, patch.focalLength)) * 10) / 10
+    : base.focalLength;
+  const nextPose: CameraFraming = {
+    position: nextPosition,
+    target: nextTarget,
+    focalLength: nextFocal,
+    ...(nextRoll !== undefined ? { roll: nextRoll } : {}),
+  };
+  if (previewOnly) {
+    cameraLivePreview.value = { id: camera.id, pose: nextPose };
+    viewport?.setCameraPose(camera.id, nextPose);
+    return;
+  }
+  cameraLivePreview.value = null;
+  if (!reframeCamera(camera, editShotId.value, committed, nextPose)) applyCameraPose();
+  syncCameraHeightRange(nextPosition.y);
+}
+// 场景里拖机位机身、注视点球手柄或三轴 Gizmo：统一同步位置、注视点、翻滚角与焦距。
+function transformCamera(id: string, pose: { position: Vector3Value; target: Vector3Value; roll?: number; focalLength?: number }) {
   const camera = getStoredCamera(id);
+  cameraLivePreview.value = null;
   if (!camera) { applyCameraPose(); return; }
   const from = sampleSceneCamera(camera, currentFilmTime());
-  if (!reframeCamera(camera, editShotId.value, from, { ...from, position: { ...pose.position }, target: { ...pose.target } })) applyCameraPose();
+  const nextRoll = pose.roll !== undefined ? (Math.abs(pose.roll) < 0.25 ? undefined : Math.max(-180, Math.min(180, pose.roll))) : from.roll;
+  const nextFocal = pose.focalLength !== undefined ? Math.max(12, Math.min(200, pose.focalLength)) : from.focalLength;
+  const to: CameraFraming = {
+    position: { ...pose.position },
+    target: { ...pose.target },
+    focalLength: nextFocal,
+    ...(nextRoll !== undefined ? { roll: nextRoll } : {}),
+  };
+  if (!reframeCamera(camera, editShotId.value, from, to)) applyCameraPose();
+  syncCameraHeightRange(pose.position.y);
 }
 // ACT: 划线：落在已选或播放头所在的镜头段上；还没有镜头段时从播放头起自动开一段，长度按轨迹长度约每秒2米估算，并夹进后面的空档。
 function drawCameraPath(id: string, points: Vector3Value[]) {
@@ -5457,7 +5613,7 @@ async function handleKeyDown(event: KeyboardEvent) {
   if (event.key === "Escape" && draggedAsset.value) { event.preventDefault(); cancelAssetPlacement(); return; }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); (event.target as HTMLElement).blur(); await nextTick(); await requestSave(); return; }
   if (event.key === "Escape" && editTool.value === "placeCamera") { event.preventDefault(); chooseEditTool("select"); return; }
-  if (event.key === "Escape" && !locked.value) { event.preventDefault(); if (abortObjectHandleDrag() || viewport?.cancelFirstPersonLook() || viewport?.cancelObjectDrag() || viewport?.cancelSceneBrush() || viewport?.cancelTerrainStroke() || cancelCameraGesture() || cancelTerrainColor() || cancelAtmosphereDraft() || cancelTimeDraft() || cancelWeatherDraft() || cancelObjectDraft()) return; (event.target as HTMLElement).blur(); if (monitorWallOpen.value) { monitorWallOpen.value = false; return; } if (!assetsOpen.value && !editorPanel.value && (subjectId.value || selectedObjectIds.value.length)) { selectObject(""); return; } if (!assetsOpen.value && !editorPanel.value) chatOpen.value = false; assetsOpen.value = false; closeInspector(); return; }
+  if (event.key === "Escape" && !locked.value) { event.preventDefault(); if (abortObjectHandleDrag() || viewport?.cancelFirstPersonLook() || viewport?.cancelObjectDrag() || viewport?.cancelSceneBrush() || viewport?.cancelTerrainStroke() || cancelCameraGesture() || cancelTerrainColor() || cancelAtmosphereDraft() || cancelTimeDraft() || cancelWeatherDraft() || cancelObjectDraft()) return; (event.target as HTMLElement).blur(); if (monitorWallOpen.value) { monitorWallOpen.value = false; return; } if (!assetsOpen.value && !editorPanel.value && selectedCameraId.value) { clearCameraSelection(); return; } if (!assetsOpen.value && !editorPanel.value && (subjectId.value || selectedObjectIds.value.length)) { selectObject(""); return; } if (!assetsOpen.value && !editorPanel.value) chatOpen.value = false; assetsOpen.value = false; closeInspector(); return; }
   if (viewport?.handleNavigationKey(event)) return;
   if ((event.target as HTMLElement).isContentEditable || (event.target as HTMLElement).closest("input,textarea,select,[role='textbox']") || locked.value) return;
   // 标准三维编辑快捷键（Q/G/E/R/B/C），W/A/S/D 与 Shift/空格由上方视角导航接管。
@@ -5494,7 +5650,7 @@ async function handleKeyDown(event: KeyboardEvent) {
   // Shift+R：选中物体快捷旋转 45°。
   if (event.code === "KeyR" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat && selectedObject.value && selectedObjectIds.value.length < 2 && editorPanel.value !== "life") { event.preventDefault(); stepObjectRotation(45); return; }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "d" && subjectId.value) { event.preventDefault(); if (selectedObjectIds.value.length < 2) duplicateObject(); else duplicateObjects(); return; }
-  if (event.key.toLowerCase() === "f") { if (selectedTerrainTree.value !== null) focusTerrainTree(); else if (selectedObjectIds.value.length > 1) viewport?.focusObjects(selectedObjectIds.value); else viewport?.focus(subjectId.value || undefined); }
+  if (event.key.toLowerCase() === "f") { if (selectedCamera.value) focusSelectedCamera(); else if (selectedTerrainTree.value !== null) focusTerrainTree(); else if (selectedObjectIds.value.length > 1) viewport?.focusObjects(selectedObjectIds.value); else viewport?.focus(subjectId.value || undefined); }
   if (editorPanel.value === "object") {
     if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); removeObject(); }
   }
@@ -5505,7 +5661,7 @@ function mountViewport() {
     viewport = createSceneViewport(canvas.value, { document: viewportDocument(), loadModel: props.loadModel, showHelpers: false, canSelect: () => !locked.value,
       onWorldTimeChange: time => { if (!disposed) worldTime.value = time; },
       onLifeStatus: status => { if (!disposed) lifeStatus.value = status; },
-      onCameraSelect: pickCamera, onCameraTransform: transformCamera, onCameraPlace: placeCameraInScene, onCameraLabels: labels => { if (!disposed) cameraLabels.value = labels; }, onCameraPathDraw: drawCameraPath, onCameraPathEdit: editCameraPath, onCameraAnchorSelect: anchor => { cameraAnchor.value = anchor ?? undefined; }, onCameraAnchorScreen: screen => { cameraAnchorScreen.value = screen; },
+      onCameraSelect: pickCamera, onCameraTransform: transformCamera, onCameraPreview: previewCameraFromViewport, onCameraPlace: placeCameraInScene, onCameraLabels: labels => { if (!disposed) cameraLabels.value = labels; }, onCameraPathDraw: drawCameraPath, onCameraPathEdit: editCameraPath, onCameraAnchorSelect: anchor => { cameraAnchor.value = anchor ?? undefined; }, onCameraAnchorScreen: screen => { cameraAnchorScreen.value = screen; },
       onFilmPreviewChange: active => { if (!disposed) filmPreview.value = active; },
       onPerformanceSelect: selectPerformance,
       onPerformanceMove: movePerformancePoint,
@@ -6614,6 +6770,42 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
   .carryHint { display: flex; align-items: center; gap: 4px; color: var(--el-text-color-primary) !important; pointer-events: none; kbd { padding: 0 5px; border-radius: 4px; background: var(--studioControlBackground, rgb(0 0 0 / 6%)); font: inherit; font-size: 11px; } }
   .trackPickHint { display: flex; align-items: center; gap: 6px; color: var(--el-text-color-primary) !important; outline-color: var(--el-color-primary) !important; }
   .drawRouteHint { position: absolute; z-index: 11; top: 64px; left: 50%; transform: translateX(-50%); padding: 7px 12px; border-radius: 10px; color: var(--el-text-color-regular); font-size: 11px; white-space: nowrap; pointer-events: none; }
+  .cameraControlBar { position: absolute; z-index: 10; left: 88px; bottom: calc(16px + var(--performanceBottom)); display: flex; flex-direction: column; gap: 7px; max-width: calc(100% - var(--chatWidth) - 116px); padding: 9px 12px; border-radius: 14px; transition: bottom 240ms cubic-bezier(0.16, 1, 0.3, 1);
+    .cameraControlHead { display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+      .cameraIdentity { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 160px;
+        .cameraDot { flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%; }
+        > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--el-text-color-primary); }
+      }
+      .cameraModeGroup { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--studioControlBackground);
+        > button { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 2px 8px; border-radius: 6px; font-size: 11px; color: var(--el-text-color-regular); white-space: nowrap;
+          kbd { opacity: 0.72; font: inherit; font-size: 10px; }
+          &.active { background: var(--el-color-primary); color: #fff; kbd { opacity: 0.9; } }
+        }
+      }
+      .cameraControlHint { color: var(--el-text-color-secondary); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .cameraControlActions { display: inline-flex; align-items: center; gap: 2px; margin-left: auto;
+        > button { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border-radius: 7px; color: var(--el-text-color-regular); background: transparent;
+          &:hover:not(:disabled) { background: var(--studioHoverBackground); color: var(--el-text-color-primary); }
+          &.dangerBtn:hover:not(:disabled) { color: var(--el-color-danger); }
+        }
+      }
+    }
+    .cameraSliders { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px;
+      .cameraSliderField { display: inline-flex; align-items: center; gap: 8px; min-width: 158px; flex: 1 1 168px;
+        .sliderLabel { flex-shrink: 0; font-size: 11px; color: var(--el-text-color-secondary); white-space: nowrap; }
+        :deep(.el-slider) { flex: 1; min-width: 72px; --el-slider-height: 4px; --el-slider-button-size: 12px; }
+        .sliderValue, .sliderReset { flex-shrink: 0; min-width: 44px; text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--el-text-color-primary); }
+        .sliderReset { padding: 2px 5px; border-radius: 5px; background: var(--studioControlBackground); cursor: pointer; &:hover:not(:disabled) { background: var(--studioHoverBackground); } }
+      }
+      .cameraFocalField { flex: 1.6 1 280px;
+        .cameraLensPills { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0;
+          > button { min-height: 22px; padding: 1px 6px; border-radius: 5px; font-size: 10px; font-variant-numeric: tabular-nums; color: var(--el-text-color-regular); background: var(--studioControlBackground);
+            &.active { background: var(--el-color-primary); color: #fff; }
+          }
+        }
+      }
+    }
+  }
   .replaceBanner { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; padding: 6px 8px; border-radius: 8px; background: color-mix(in srgb, var(--el-color-primary) 12%, transparent); color: var(--el-color-primary); font-size: 12px; > span { flex: 1; } > button { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: none; color: inherit; cursor: pointer; } }
   // 全屏预演竖屏时同样画出平台安全区（上约9%、下约22%、左右约6%）。
   .filmSafeFrame { position: absolute; inset: 0; z-index: 8; display: grid; place-items: center; pointer-events: none;
@@ -6699,6 +6891,7 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
   .assetPanel { left: 64px; top: 72px; bottom: 90px; width: min(480px, calc(100% - 76px)); }
 
   .quickCreation { bottom: calc(18px + var(--performanceBottom)); left: calc(50% + 22px); transform: translateX(-50%); width: 390px; max-width: calc(100% - 86px); padding: 10px; .promptToolbar { gap: 4px; } }
+  .cameraControlBar { left: 64px; bottom: auto; top: 64px; max-width: calc(100% - 76px); }
 } }
 @media (max-width: 390px) { .sceneStudio .worldHeader .worldActions .redoAction { display: none; } }
 @media (hover: hover) and (pointer: fine) { .sceneStudio {

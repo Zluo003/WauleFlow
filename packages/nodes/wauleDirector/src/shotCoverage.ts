@@ -13,12 +13,14 @@ import type { PerformanceClip } from "./performanceClips";
 type Vector = { x: number; y: number; z: number };
 /** heading：主体开始走的水平方向，中景、近景放在他前方回身拍正面（引导跟拍）。 */
 /** facing：人站着时脸朝的水平方向（按素材正面和物体转角算），近景放在脸前面，不拍后脑勺。 */
-export type CoverageSubject = { objectId: string; position: Vector; height: number; heading?: { x: number; z: number }; facing?: { x: number; z: number } };
+export type CoverageSubject = { objectId: string; position: Vector; height: number; heading?: { x: number; z: number }; facing?: { x: number; z: number }; isPerson?: boolean };
 export type CoverageInput = {
   /** 当前编辑视角：全景机位沿用它（模板会切好合适的观察视角）。 */
   view: CameraFraming;
   /** 主体：一般是正在走动线的人；没有时三台机位都对着视角中心。 */
   subject?: CoverageSubject;
+  /** 旁白、动作说明或单人独白台词行；存在时按行排布或附作字幕。 */
+  lines?: DialogueLine[];
   /** 成片时长（秒）：一般是演绎的长度。 */
   duration: number;
   /** 显式指定的精确目标成片时长（秒）；给出时对白分镜也等比收口至该精确秒数。 */
@@ -79,9 +81,10 @@ export function createShotCoverage(input: CoverageInput): SceneCamera[] {
   const duration = Math.max(2, Math.min(maxFilmSeconds, input.duration || minFilmSeconds));
   const wide = input.view;
   const subject = input.subject;
-  const focus = subject ? { ...subject.position, y: subject.position.y + subject.height * 0.85 } : wide.target;
+  const largeSubject = !!subject && subject.height > 4;
+  const focus = subject ? { ...subject.position, y: subject.position.y + subject.height * (largeSubject ? 0.5 : 0.85) } : wide.target;
   // 中景：主体行进方向斜前方约5米、比人头高一些略俯拍（人群里不被前排挡住）；近景：前方约2.6米、略高于眼平、中长焦。
-  // 两台都follow，带着机位跟人走（引导跟拍），走多远都拍得到正脸；主体不走时就是固定机位。
+  // 非人物大建筑/景观按高度比例拉远，避免贴墙穿模。两台都follow，带着机位跟人走（引导跟拍），走多远都拍得到正脸；主体不走时就是固定机位。
   const ahead = subject?.heading ? { x: focus.x + subject.heading.x, y: focus.y, z: focus.z + subject.heading.z } : subject?.facing ? { x: focus.x + subject.facing.x, y: focus.y, z: focus.z + subject.facing.z } : wide.position;
   // 跟拍时机位主要在主体正前方，只往场景中心那一侧偏一点（街边、墙边走时不钻进房子）。
   let inward = subject?.heading ? Math.sign(subject.heading.x * (wide.target.z - focus.z) - subject.heading.z * (wide.target.x - focus.x)) || 1 : 1;
@@ -97,19 +100,36 @@ export function createShotCoverage(input: CoverageInput): SceneCamera[] {
   }
   const mediumSide = sideDirection(focus, ahead, subject?.heading ? -20 * inward : 28);
   const closeSide = sideDirection(focus, ahead, subject?.heading ? -10 * inward : -32);
-  const mediumDistance = subject ? 5 : Math.max(8, Math.hypot(wide.position.x - focus.x, wide.position.z - focus.z) * 0.45);
-  const closeDistance = subject ? 2.6 : mediumDistance * 0.5;
-  const eye = subject ? subject.position.y + Math.min(1.6, subject.height * 0.9) : focus.y + 1.6;
-  const high = subject ? subject.position.y + subject.height * 1.5 : eye + 2;
+  const mediumDistance = subject ? (largeSubject ? Math.max(10, subject.height * 1.4) : 5) : Math.max(8, Math.hypot(wide.position.x - focus.x, wide.position.z - focus.z) * 0.45);
+  const closeDistance = subject ? (largeSubject ? Math.max(6, subject.height * 0.85) : 2.6) : mediumDistance * 0.5;
+  const eye = subject ? (largeSubject ? subject.position.y + subject.height * 0.55 : subject.position.y + Math.min(1.6, subject.height * 0.9)) : focus.y + 1.6;
+  const high = subject ? (largeSubject ? subject.position.y + subject.height * 0.85 : subject.position.y + subject.height * 1.5) : eye + 2;
   const medium: CameraFraming = { position: point({ x: focus.x + mediumSide.x * mediumDistance, y: high, z: focus.z + mediumSide.z * mediumDistance }), target: point(focus), focalLength: 35 };
   const close: CameraFraming = { position: point({ x: focus.x + closeSide.x * closeDistance, y: subject ? eye + 0.25 : eye, z: focus.z + closeSide.z * closeDistance }), target: point(focus), focalLength: 60 };
-  const track = (mode: "follow") => subject ? { objectId: subject.objectId, mode, smooth: 0.6 } : undefined;
+  const track = (mode: "follow") => subject && subject.isPerson !== false ? { objectId: subject.objectId, mode, smooth: 0.6 } : undefined;
   // 全景一段缓慢推近（机位沿视线前移约12%），交代环境又有运动感。
   const push = (frame: CameraFraming) => [point(frame.position), point({ x: frame.position.x + (frame.target.x - frame.position.x) * 0.12, y: frame.position.y + (frame.target.y - frame.position.y) * 0.12, z: frame.position.z + (frame.target.z - frame.position.z) * 0.12 })];
   const frames = [wide, medium, close];
-  const shots: { camera: number; start: number; end: number }[] = [];
-  // 15秒以内的短片按比例切一轮：全景→中景→近景→全景，三台机位都用上。
-  if (duration < 2) {
+  const shots: { camera: number; start: number; end: number; note?: string }[] = [];
+  if (input.lines?.length) {
+    const narrationOnly = input.lines.every(line => line.speaker < 0);
+    if (narrationOnly && input.lines.length === 1) {
+      // 单句旁白/空镜：保住主景完整取景，缓慢推近并把旁白写进字幕，不硬切去拍未知角落。
+      shots.push({ camera: 0, start: 0, end: round(duration), note: input.lines[0]!.text });
+    } else {
+      let time = 0;
+      let spokenTurn = 0;
+      for (const line of input.lines) {
+        const end = round(time + estimateLineSeconds(line.text));
+        const camera = line.speaker < 0 ? 0 : (spokenTurn++ % 2 === 0 ? 1 : 2);
+        const note = line.speaker < 0 ? line.text : `${line.label ? `${line.label}：` : ""}${line.text}`;
+        shots.push({ camera, start: time, end, note });
+        time = end;
+      }
+      if (!narrationOnly) shots.push({ camera: 0, start: time, end: round(time + 1.8 * (input.pace ?? 1)) });
+      shots.splice(0, shots.length, ...fitShotsToDuration(shots, input.exactDuration));
+    }
+  } else if (duration < 2) {
     shots.push({ camera: 0, start: 0, end: round(duration) });
   } else if (duration < 15) {
     let time = 0;
@@ -124,10 +144,10 @@ export function createShotCoverage(input: CoverageInput): SceneCamera[] {
   }
   // 结尾回到全景收住。
   const last = shots.at(-1)!;
-  if (duration < 15) { /* 已按比例排好 */ }
+  if (input.lines?.length || duration < 15) { /* 已按台词或短片比例排好 */ }
   else if (last.camera !== 0 && last.end - last.start >= 4) { const split = round(last.end - 2.5); shots.push({ camera: 0, start: split, end: last.end }); last.end = split; }
   else last.camera = 0;
-  const names = ["全景", subject ? "中景跟拍" : "中景", "近景"];
+  const names = ["全景", subject && subject.isPerson !== false && !largeSubject ? "中景跟拍" : "中景", "近景"];
   return frames.map((frame, index) => cameraTrackSchema.parse({
     id: input.createId(), name: coveragePrefix + names[index], frame,
     // 主体在走时全景机位不动、云台慢慢摇着跟（交代环境又不丢人）；不走的主体全景就是固定机位。
@@ -135,8 +155,9 @@ export function createShotCoverage(input: CoverageInput): SceneCamera[] {
     shots: shots.filter(shot => shot.camera === index).map(shot => ({
       id: input.createId(), start: round(shot.start), end: round(shot.end), frame, front: input.front,
       ...(index === 0 ? { path: push(frame) } : {}),
+      ...(shot.note ? { note: shot.note.slice(0, 500) } : {}),
     })),
-  }));
+  })).filter((camera, index) => index === 0 || camera.shots?.length);
 }
 
 // ACT: 对话戏正反打：两个人时排双人全景 + 两台过肩机位，全部放在两人连线（轴线）的同一侧，遵守180°规则不越轴；
@@ -338,7 +359,8 @@ function subjectOf(document: SceneDocument, object: SceneObject): CoverageSubjec
   const size = pick ? Math.hypot(pick[0]!, pick[1]!) : 0;
   const front = measureAssetFootprint(object.asset)?.front, turn = object.rotation.y * Math.PI / 180;
   const facing = front ? { x: front.x * Math.cos(turn) + front.z * Math.sin(turn), z: -front.x * Math.sin(turn) + front.z * Math.cos(turn) } : undefined;
-  return { objectId: object.id, name: object.name, ...(facing ? { facing } : {}), position: { ...object.position }, height: Number.isFinite(height) && height > 0.2 ? height : 1.75, ...(size > 0.01 ? { heading: { x: pick![0]! / size, z: pick![1]! / size } } : {}) };
+  const isPerson = /person/i.test(object.asset.shape ?? "");
+  return { objectId: object.id, name: object.name, isPerson, ...(facing ? { facing } : {}), position: { ...object.position }, height: Number.isFinite(height) && height > 0.2 ? height : 1.75, ...(size > 0.01 ? { heading: { x: pick![0]! / size, z: pick![1]! / size } } : {}) };
 }
 
 /** 主体没指定时：取走动线最长的人（没有人就取最长的动线主体）。 */
@@ -370,6 +392,8 @@ export function applySceneCoverage(document: SceneDocument, options: { view: Cam
   const base = { view: options.view, duration, ...(hasExplicitDuration ? { exactDuration: duration } : {}), front: getTopShotFront(kept) + 1, createId: options.createId, ...(options.pace ? { pace: options.pace } : {}) };
   const automatic = !objects.length ? autoSubject(document, options.view.target) : undefined;
   const script = options.script?.trim();
+  const isPersonObject = (object: SceneObject) => /person/i.test(object.asset.shape ?? "");
+  const speakers = script ? extractSpeakers(script) : [];
   if (objects.length > 6) throw new Error("群戏分镜最多6个人，请少选几个");
   if (objects.length >= 3) {
     const group = objects.map(object => subjectOf(document, object));
@@ -378,12 +402,26 @@ export function applySceneCoverage(document: SceneDocument, options: { view: Cam
     const cameras = fitPortrait(createGroupCoverage({ ...base, subjects: group, lines: groupLines }));
     return { cameras: [...kept, ...cameras], created: cameras };
   }
-  if (script && objects.length !== 2) throw new Error("按对白分镜需要两个或更多说话的人：界面里先选中他们（Shift或Ctrl点选、框选），Agent给subjectIds");
-  const pair = objects.length === 2 ? [subjectOf(document, objects[0]!), subjectOf(document, objects[1]!)] as [CoverageSubject & { name: string }, CoverageSubject & { name: string }] : undefined;
-  const lines = pair && script ? parseDialogue(script, [pair[0].name, pair[1].name]) : undefined;
-  if (script && !lines?.length) throw new Error("没有读到台词：每行写“角色：台词”");
-  const cameras = fitPortrait(pair ? createDialogueCoverage({ ...base, subjects: pair, lines })
-    : createShotCoverage({ ...base, subject: objects[0] ? subjectOf(document, objects[0]) : automatic ? subjectOf(document, automatic) : undefined }));
+  // 只有两个及以上真实说话角色的对白才强依赖双人/多人主体；纯旁白、解说、动作说明或单人独白直接走单主体/空镜分镜，不再硬报错。
+  if (script && speakers.length >= 2 && objects.length !== 2) throw new Error("按对白分镜需要两个或更多说话的人：界面里先选中他们（Shift或Ctrl点选、框选），Agent给subjectIds");
+  // 双人正反打仅适用于两位人物（或明确含双人对白）；两个非人物景物（如桥与礁石）不硬套“双人全景 + 人物过肩”，改走景物全景分镜。
+  const useDialoguePair = objects.length === 2 && (objects.every(isPersonObject) || speakers.length >= 2);
+  if (useDialoguePair) {
+    const pair: [CoverageSubject & { name: string }, CoverageSubject & { name: string }] = [subjectOf(document, objects[0]!), subjectOf(document, objects[1]!)];
+    const lines = script ? parseDialogue(script, [pair[0].name, pair[1].name]) : undefined;
+    if (script && !lines?.length) throw new Error("没有读到台词：每行写“角色：台词”");
+    const cameras = fitPortrait(createDialogueCoverage({ ...base, subjects: pair, lines }));
+    return { cameras: [...kept, ...cameras], created: cameras };
+  }
+  const soloSpeakerObj = !objects.length && speakers.length === 1
+    ? document.objects.find(object => object.visible && isPersonObject(object) && (object.name === speakers[0] || object.name.includes(speakers[0]!) || speakers[0]!.includes(object.name)))
+    : undefined;
+  // 若传入两个非人物景物，直接围绕当前观察视角排景物全景/中景/近景，避免偏心贴脸某一件静物。
+  const soloObject = objects.length === 2 ? undefined : (objects[0] ?? soloSpeakerObj ?? automatic);
+  const soloSubject = soloObject ? subjectOf(document, soloObject) : undefined;
+  const soloLines = script ? parseDialogue(script, [soloSubject?.name ?? speakers[0] ?? "画面"]) : undefined;
+  if (script && !soloLines?.length) throw new Error("没有读到台词：每行写“角色：台词”或“旁白：说明”");
+  const cameras = fitPortrait(createShotCoverage({ ...base, subject: soloSubject, ...(soloLines?.length ? { lines: soloLines } : {}) }));
   return { cameras: [...kept, ...cameras], created: cameras };
 }
 

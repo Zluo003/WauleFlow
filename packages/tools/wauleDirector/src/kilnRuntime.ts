@@ -39,7 +39,8 @@ const nodeProbeScript = "process.stdout.write(JSON.stringify({v:process.version,
 const toolDirectory = dirname(fileURLToPath(import.meta.url));
 const resourceDirectory = join(toolDirectory, "pluginResources", "wauleDirector");
 const bridgePath = join(resourceDirectory, "evaluatorBridge.mjs");
-const runtimePackage = { private: true, type: "module", dependencies: { "@instruktlabs/kiln": "1.6.0" } };
+export const kilnVersion = "1.10.1";
+const runtimePackage = { private: true, type: "module", dependencies: { "@instruktlabs/kiln": kilnVersion } };
 const bridgeSource = `import {createInterface} from "node:readline";
 import {renderGLBViaSubprocess,encodeRenderResultV2} from "@instruktlabs/kiln/evaluator";
 const controller = new AbortController();
@@ -351,7 +352,7 @@ export async function resolveNodeExecutable(signal?: AbortSignal): Promise<NodeC
 async function loadRuntime(signal?: AbortSignal, resolvedNode?: NodeCandidateResult): Promise<KilnRuntime> {
   signal?.throwIfAborted();
   const manifest = JSON.parse(await readFile(join(resourceDirectory, "node_modules", "@instruktlabs", "kiln", "package.json"), "utf8"));
-  if (manifest.version !== "1.6.0") throw new Error("Kiln 运行版本不一致，请调用 kilnPrepare 准备固定版本");
+  if (manifest.version !== kilnVersion) throw new Error("Kiln 运行版本不一致，请调用 kilnPrepare 准备固定版本");
   const currentBridge = await readFile(bridgePath, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
     throw error;
@@ -405,7 +406,7 @@ export async function prepareKiln(signal?: AbortSignal) {
     const node = await resolveNodeExecutable(signal);
     signal?.throwIfAborted();
     const directory = join(resourceDirectory, "node_modules", "@instruktlabs", "kiln");
-    const installed = await readFile(join(directory, "package.json"), "utf8").then(content => JSON.parse(content).version === "1.6.0").catch((error: NodeJS.ErrnoException) => {
+    const installed = await readFile(join(directory, "package.json"), "utf8").then(content => JSON.parse(content).version === kilnVersion).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error instanceof SyntaxError) return false;
       throw error;
     });

@@ -1,15 +1,15 @@
 import { z, type NodeAiTool } from "@wauleflow/nodes-scaffold/runtime";
-import { parseToolArgs } from "./toolArgs";
+import { isOptionalIdPlaceholder, parseToolArgs } from "./toolArgs";
 import { modelSchema, normalizeModelDefinition, type ModelDefinition } from "./modelGeometry";
 import { createSceneObject, getObjectGravityEnabled, assetThemes, assetStates, assetItemTypes, type SceneAnchor, type SceneAsset, type SceneDocument, type SceneObject, type SceneWeather } from "./sceneDocument";
 import { getAssetItemType } from "./assetMetadata";
 import { parseSceneDocument, sceneLightingSchema, sceneTimeSchema, sceneWeatherLayersPatchSchema } from "./sceneValidation";
-import { getTerrainWaterLevel, worldSizeLimits } from "./terrainModel";
+import { worldSizeLimits } from "./terrainModel";
 import { getAssetDerivatives, getAssetSearchText, isCatalogDerivative, matchesAssetFilters, matchesSearchToken } from "./assetCatalog";
 import { getSceneTime } from "./worldTime";
 import { getWeatherLayers } from "./weatherModel";
 import { treeBrushAssets } from "./sceneBrushAssets";
-import { editSceneTerrain, editTerrainSchema, readTerrain, readTerrainSchema } from "./aiTerrain";
+import { editSceneTerrain, editTerrainSchema, readTerrain, readTerrainSchema, summarizeSceneTerrain } from "./aiTerrain";
 import { createBrushPathSchema, createSceneBrushPath, getObjectBrushCapabilities, scatterAssetsSchema, scatterSceneAssets } from "./aiPlacement";
 import { layoutSceneStreet, layoutStreetSchema } from "./streetLayout";
 import { getSetTemplateAssets, groupSetObjects, runSetTemplate, setTemplates } from "./setTemplates";
@@ -64,7 +64,7 @@ function normalizeCreateModelArgs(value: unknown): unknown {
   if (record.definition !== undefined) record.definition = normalizeModelDefinition(record.definition);
   for (const key of ["replaceId", "position", "rotation", "scale", "height", "gravityEnabled"] as const) {
     const current = record[key];
-    if (current === null || (key === "replaceId" && typeof current === "string" && current.trim() === "")) delete record[key];
+    if (current === null || (key === "replaceId" && isOptionalIdPlaceholder(current))) delete record[key];
   }
   return record;
 }
@@ -125,7 +125,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
       anchor: anchor && (anchor.kind === "point" || draft.objects.some(object => object.id === anchor.objectId)) ? clone(anchor) : null,
       objects: draft.objects.map(object => ({ id: object.id, name: object.name, assetId: object.asset.id, assetName: object.asset.name, shape: object.asset.shape, rig: object.asset.shape === "riggedPerson" ? "riggedPerson" : undefined, generated: !!(object.asset.model || object.asset.recipe), position: clone(object.position), rotation: clone(object.rotation), scale: clone(object.scale), visible: object.visible, height: object.height, gravityEnabled: getObjectGravityEnabled(object) })),
       view: clone(draft.view),
-      terrain: draft.terrain ? { size: draft.terrain.size, segments: draft.terrain.segments, minHeight: Math.min(...draft.terrain.heights), maxHeight: Math.max(...draft.terrain.heights), waterSamples: draft.terrain.heights.reduce((count, _, index) => count + Number(getTerrainWaterLevel(draft.terrain!, index) !== null), 0) } : null,
+      terrain: summarizeSceneTerrain(draft.terrain),
       weather: draft.weather ? clone(draft.weather) : null,
       time: getSceneTime(draft),
     };
@@ -151,7 +151,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
     }
     return { ...result.summary, ...(inspected ? { assetRevision: inspected.assetRevision } : {}) };
   }, normalizeUpdateModelPartsArgs);
-  const listAssets = createTool("listAssets", "检索真实主素材，支持query名称（多关键词空格分隔，AND全部命中优先，其次按命中词数相关性降序）、theme题材、itemType类型组合筛选，主数量不包含款式与状态衍生。返回项附带真实包围盒尺寸size:{width,depth,height}（米），便于按参考图精确匹配物体比例与缩放。归并前名称会命中对应主项；需要该具体款式时，用同一query和返回assetId调用listAssetVariants。theme和itemType也匹配父项下已收纳子款的题材和类型，返回字段仍是主项默认值；需要对应子款时，将题材或类型名称作为listAssetVariants的query。例如破损汽车先用itemType=交通查车型主项，再筛选破损状态。每页最多60项，nextOffset非null时保留全部筛选并用该offset继续读取。新增人物时先返回person胶囊人（群演、NPC默认），其次riggedPerson骨骼人物（主角、用户明确要求或要做肢体动作的人物）；只有用户明确指定其他形象时才另选或建模。返回真实assetId供addAsset复用，不猜ID。", z.strictObject({ query: z.string().max(160).optional(), theme: z.enum(assetThemes).optional(), itemType: z.enum(assetItemTypes).optional(), offset: z.number().int().min(0).max(100000).optional() }), ({ query, theme, itemType, offset = 0 }) => {
+  const listAssets = createTool("listAssets", "检索本地内置通用素材（主要用于骨骼/胶囊演员 riggedPerson/person、重复树木草石及通用配角/快速套景填充；若需按参考图或文本定制特定真实地标、建筑主体或特色造型，请优先调用 kilnPrepare 编写代码建模，不要拿不匹配的通用库存凑合）。支持query名称（多关键词空格分隔，AND全部命中优先，其次按命中词数相关性降序）、theme题材、itemType类型组合筛选，主数量不包含款式与状态衍生。返回项附带真实包围盒尺寸size:{width,depth,height}（米）。归并前名称会命中对应主项；需要具体款式或老旧/破损状态时，用返回assetId调用listAssetVariants。每页最多60项，nextOffset非null时保留全部筛选并用该offset继续读取。新增人物时先返回person胶囊人（群演、NPC默认），其次riggedPerson骨骼人物（主角、要做肢体动作的人物）。返回真实assetId供addAsset复用，不猜ID。", z.strictObject({ query: z.string().max(160).optional(), theme: z.enum(assetThemes).optional(), itemType: z.enum(assetItemTypes).optional(), offset: z.number().int().min(0).max(100000).optional() }), ({ query, theme, itemType, offset = 0 }) => {
     const tokens = [...new Set(query?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [])];
     // 胶囊人（默认NPC）排第一，骨骼人物（主角、要做动作的人物）第二。
     const humanRank = (asset: SceneAsset) => asset.id === "person" ? 2 : asset.id === "riggedPerson" ? 1 : 0;
@@ -196,7 +196,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
     const matches = derivatives.filter(asset => (!state || (asset.state ?? "原始") === state) && (variant === undefined || asset.recipe?.variant === variant) && (design === undefined || asset.blueprint?.design === design) && (!nameQuery || getAssetSearchText(asset).includes(nameQuery)));
     return { parentAssetId: main.id, total: matches.length, offset, nextOffset: offset + 60 < matches.length ? offset + 60 : null, assets: matches.slice(offset, offset + 60).map(asset => { const size = measureAssetSize(asset); return { assetId: asset.id, name: asset.name, state: asset.state ?? "原始", variantOf: asset.variantOf, ...(size ? { size } : {}), ...(asset.recipe ? { variant: asset.recipe.variant, recipe: clone(asset.recipe) } : {}), ...(asset.blueprint ? { design: asset.blueprint.design, blueprint: clone(asset.blueprint) } : {}) }; }) };
   });
-  const createModel = createTool("createModel", "仅用户明确要求新建或整体重建造型时创建真实可导出GLB的程序化复合模型；已有局部造型先readModelParts→updateModelParts，不重建整屋。普通人物请用addAsset（群演、NPC用person胶囊人；主角或要做肢体动作的用riggedPerson），已有骨骼人物的动作请用worldAnimate的pose片段，不能为动作重造人物。definition支持拉伸、旋转体、曲管、自定义网格与基础几何。只在独立草稿中创建定义，不执行代码、不写文件。replaceId替换已有场景物体并保留其摆放、高度与重力；未指定则新增。height是模型几何底面的世界Y，不是离地偏移；新建默认开启重力，悬空或主动埋地需gravityEnabled=false。修改竖直位置必须提供height，不能只改模型原点position.y。返回assetId可复用。", z.strictObject({ definition: modelSchema, replaceId: identifier.optional(), ...placement }), args => {
+  const createModel = createTool("createModel", "轻量程序化JSON几何辅助：仅用于极简规则配角、底座或低面数占位；凡按文本/参考图创建定制模型、真实地标、复杂建筑、桥梁、雕塑或特色道具，一律优先使用 Kiln 代码建模（kilnPrepare → kilnTool(kiln_render) → kilnExport → worldImportAsset）。已有局部造型先readModelParts→updateModelParts，不重建整屋；普通人物用addAsset（NPC用person，主角/动作戏用riggedPerson）。definition支持拉伸、旋转体、曲管、自定义网格与基础几何。replaceId替换已有场景物体并保留其摆放、高度与重力；未指定则新增。height是模型几何底面的世界Y，不是离地偏移；新建默认开启重力，悬空或主动埋地需gravityEnabled=false。返回assetId可复用。", z.strictObject({ definition: modelSchema, replaceId: identifier.optional(), ...placement }), args => {
     const replaceId = args.replaceId ?? (input.mode === "model" ? modelObjectId : undefined);
     if (input.mode === "model" && replaceId && replaceId !== modelObjectId && replaceId !== (anchor?.kind === "object" ? selectedId : input.selectedId)) throw new Error("模型生成模式只能修改本轮模型或当前选中物体");
     const previous = replaceId ? readObject(replaceId) : undefined;
@@ -248,8 +248,8 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
     const summary = (object: SceneObject) => ({ id: object.id, assetId: object.asset.id, name: object.name, rotationY: object.rotation.y });
     return items ? { added: objects.length, objects: objects.map(summary) } : summary(objects[0]);
   });
-  const terrainRead = createTool("readTerrain", "读取当前真实地形的边界、网格间距、可用塑形与地貌笔刷及参数上限，以及树木、墙体/铺装的物件画笔款式；points可采样指定世界XZ的高度、水位和混合地表。没有地形也返回可创建的范围。无需转抄完整高度数组，坐标可依据inspectScene的anchor。", readTerrainSchema, args => ({ ...readTerrain(draft, args), objectBrushes: getObjectBrushCapabilities() }));
-  const editTerrain = createTool("editTerrain", "直接在场景草稿中塑形、改变地貌或创建局部湖泊/河流，复用编辑器真实地形画笔算法，不模拟鼠标。先readTerrain读取笔刷与边界；strokes每批1至8笔，每笔单点为圆形区域，多点为路径，seconds为整笔总作用秒数；radius不得小于一个网格。flatten/ramp可指定targetHeight，ramp恰好2端点；waterLevel可指定湖泊/河流起始水位，河流随后顺坡下降。保留未改地形、混层和已删树木。超预算分小批，返回真实变化格数。完成后用worldSubmit核对。", editTerrainSchema, async (args, signal) => {
+  const terrainRead = createTool("readTerrain", "读取当前真实地形的边界、可扩容范围worldSizeLimits（20～1024米）、网格间距、可用塑形与地貌笔刷及参数上限，以及树木、墙体/铺装的物件画笔款式；points可采样指定世界XZ的高度、水位和混合地表（越界点标注outOfBounds，不中断读取）。没有地形也返回默认边界与可创建范围。无需转抄完整高度数组，坐标可依据inspectScene的anchor。", readTerrainSchema, args => ({ ...readTerrain(draft, args), objectBrushes: getObjectBrushCapabilities() }));
+  const editTerrain = createTool("editTerrain", "调整世界边长并直接在场景草稿中塑形、改变地貌或创建局部湖泊/河流，复用编辑器真实地形算法，不模拟鼠标。支持可选worldSize（20～1024米，即X/Z ±10～±512米）无损重采样扩大或缩小世界边长，可单独传worldSize扩容，也可与strokes同传先扩容再作画。先readTerrain读取笔刷与边界；strokes每批1至8笔，每笔单点为圆形区域，多点为路径，seconds为整笔总作用秒数；radius不得小于一个网格。flatten/ramp可指定targetHeight，ramp恰好2端点；waterLevel可指定湖泊/河流起始水位，河流随后顺坡下降。保留未改地形、混层和已删树木。超预算分小批，返回真实变化格数。完成后用worldSubmit核对。", editTerrainSchema, async (args, signal) => {
     const result = await editSceneTerrain(draft, args, signal);
     signal?.throwIfAborted();
     if (result.summary.changed) commit({ ...draft, terrain: result.terrain });
@@ -274,7 +274,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
     assets.set(result.asset.id, result.asset);
     return { ...result.summary, id: result.object.id, assetId: result.asset.id };
   });
-  const layoutStreet = createTool("layoutStreet", "沿街布局：按街道中线一次排出成片街道。buildings按真实占地沿两侧紧挨排列、正面（门面、招牌）自动朝街，街宽width为两侧门面之间的距离；stalls沿街心排摊位，lamps在两侧街边交错立路灯，gates在街口/街尾横跨街道立牌坊或城门，crowd放成群的人（默认胶囊人person，每组一色，围摊位或站着交谈）。只支持内置建筑（能测量占地）；结果每件都是可单独编辑的物体。返回各侧实际排下的栋数、摊位/路灯/人数和warnings。选空地调用，已有物体不会被避让；完成后用worldSubmit核对核对。" + "搭街道、集市、街区、古镇街景时先用layoutStreet成片排：listAssets查同一题材的“临街”“铺楼”“商铺”等建筑2到4种交替，街宽8到14米，gap取0到1米让门面连续；同时给街心摊位、两侧路灯、街尾或两端牌坊/城门收住街景，crowd按街长每米约0.5到1人放胶囊人NPC；街面再用createBrushPath铺装。多条街或十字路口分段多次调用。不要用scatterAssets撒建筑（朝向随机），不要把楼零散放在空地上；街景要密：两侧门面连续、正面朝街、两端有收口。", layoutStreetSchema, async (args, signal) => {
+  const layoutStreet = createTool("layoutStreet", "沿街配景布局（仅适用于用内置通用建筑快速排布常规古镇/街市配景；若需还原特定真实地标或参考图独特建筑，请优先用 Kiln 代码建模）：按街道中线一次排出成片街道。buildings按真实占地沿两侧紧挨排列、正面自动朝街，街宽width为两侧门面之间的距离；stalls沿街心排摊位，lamps在两侧街边交错立路灯，gates在街口/街尾横跨街道立牌坊或城门，crowd放成群胶囊人。只支持内置建筑；结果每件都是可单独编辑的物体，选空地调用，完成后用worldSubmit核对。", layoutStreetSchema, async (args, signal) => {
     const result = await layoutSceneStreet(draft, assets, args, signal);
     signal?.throwIfAborted();
     commit({ ...draft, objects: [...draft.objects, ...result.objects] });
@@ -348,7 +348,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
     return clone(draft.weather);
   });
   // ACT: 一键布景模板也给Agent用：先铺出验证过的整套景再按剧情改，比逐件摆稳定、省调用。
-  const useSetTemplate = createTool("useSetTemplate", "整套现成影视景：一次搭好" + setTemplates.map(template => `${template.id}=${template.name}`).join("、") + "。at为景的中心（世界XZ，默认原点），须选空地且整套景在世界边界内（各景占地：" + setTemplates.map(template => `${template.name}${template.half[0] * 2}×${template.half[1] * 2}米`).join("、") + "，超界会直接报错且不留半套）；陈设默认避开已有物体，但街道建筑和地面不避让。会按景设置日景或夜戏时间。返回新增物体数和建议的观察视角view；随后可用updateObject/removeObject/arrangeAssets/placeCrowd按剧情增删改。群演路人的走动用演绎工具另外安排。", z.strictObject({ templateId: z.enum(setTemplates.map(template => template.id) as [string, ...string[]]), at: z.strictObject({ x: z.number().finite().min(-10000).max(10000), z: z.number().finite().min(-10000).max(10000) }).optional() }), async ({ templateId, at }, signal) => {
+  const useSetTemplate = createTool("useSetTemplate", "通用现成影视套景（仅用于无特定地标/参考图造型约束时的快速通用搭景；特定真实地标或参考图主体请用 Kiln 代码建模）：一次搭好" + setTemplates.map(template => `${template.id}=${template.name}`).join("、") + "。at为景的中心（世界XZ，默认原点），须选空地且整套景在世界边界内（各景占地：" + setTemplates.map(template => `${template.name}${template.half[0] * 2}×${template.half[1] * 2}米`).join("、") + "，超界会直接报错且不留半套）；陈设默认避开已有物体，但街道建筑和地面不避让。会按景设置日景或夜戏时间。返回新增物体数和建议的观察视角view；随后可用updateObject/removeObject/arrangeAssets/placeCrowd按剧情增删改。群演路人的走动用演绎工具另外安排。", z.strictObject({ templateId: z.enum(setTemplates.map(template => template.id) as [string, ...string[]]), at: z.strictObject({ x: z.number().finite().min(-10000).max(10000), z: z.number().finite().min(-10000).max(10000) }).optional() }), async ({ templateId, at }, signal) => {
     const template = setTemplates.find(item => item.id === templateId)!;
     const tools = new Map([addAsset, createBrushPath, layoutStreet, arrangeAssets, placeCrowd, setTime].map(tool => [tool.name, tool]));
     for (const asset of getSetTemplateAssets()) if (!assets.has(asset.id)) assets.set(asset.id, asset);
@@ -385,7 +385,7 @@ export function createAiSceneDraft(input: { document: SceneDocument; assets: Sce
   });
 
   return {
-    tools: input.mode === "model" ? [inspectScene, readParts, updateParts, listAssets, addAsset, createModel] : [listAssets, listAssetVariants, inspectScene, readParts, updateParts, createModel, buildRoomShell, addAsset, updateObject, terrainRead, editTerrain, scatterAssets, createBrushPath, layoutStreet, arrangeAssets, placeCrowd, useSetTemplate, replaceAsset, setTime, setWeather, removeObject],
+    tools: input.mode === "model" ? [inspectScene, readParts, updateParts, createModel] : [listAssets, listAssetVariants, inspectScene, readParts, updateParts, createModel, buildRoomShell, addAsset, updateObject, terrainRead, editTerrain, scatterAssets, createBrushPath, layoutStreet, arrangeAssets, placeCrowd, useSetTemplate, replaceAsset, setTime, setWeather, removeObject],
     get changed() { return JSON.stringify(draft) !== original; },
     getResult(): { document: SceneDocument; models: { id: string; definition: ModelDefinition }[] } {
       const used = new Set(draft.objects.map(object => object.asset.id));

@@ -72,7 +72,9 @@ type ViewportOptions = {
   onViewChange: (view: EditorView) => void;
   onFovChange?: (fov: number) => void;
   onCameraSelect?: (id: string | null) => void;
-  onCameraTransform?: (id: string, pose: { position: Vector3Value; target: Vector3Value }) => void;
+  onCameraTransform?: (id: string, pose: { position: Vector3Value; target: Vector3Value; roll?: number; focalLength?: number }) => void;
+  /** 拖动 3D 机位、注视点或三轴 Gizmo 期间的实时姿态预览（松手传 null），用于同步控制条读数。 */
+  onCameraPreview?: (id: string, pose: CameraFraming | null) => void;
   /** 空间放置机位工具（C）落点与朝向确认回调。 */
   onCameraPlace?: (pose: { position: Vector3Value; target: Vector3Value }) => void;
   /** 3D 视口内可见机位的屏幕名称标牌位置。 */
@@ -367,6 +369,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
   let shotLetterbox = 0;
   let shotTransition: { position: Vector3; quaternion: Quaternion; fov: number; letterbox: number; start: number } | undefined;
   let cameraDrag: { id: string; pointer: number; plane: Plane; start: Vector3; screen: Vector2; position: Vector3; target: Vector3; focalLength: number; pose: CameraFraming; previous?: CameraFraming; moved: boolean; delta: Vector3; mode?: "position" | "target"; stroke?: Vector3Value[]; height?: number; smooth?: readonly Vector3Value[]; air?: boolean; screenY?: number } | undefined;
+  let cameraGizmoDrag: { id: string; mode: "translate" | "rotate"; startPose: CameraFraming; startPosition: Vector3; startTarget: Vector3; distance: number; latestPose: CameraFraming; previous?: CameraFraming } | undefined;
   // ACT: 机位离地超过这个高度（太空、高空场景）就不再贴着地面划线，改在机位所在的高度上画。
   const strokeGroundReach = 40;
   let objectDragEnabled = false;
@@ -515,7 +518,11 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
   transform.enabled = helpersVisible;
   const transformHelper = transform.getHelper();
   transformHelper.visible = helpersVisible;
-  scene.add(transformHelper);
+  // 选中 3D 相机时挂载给 TransformControls 的不可见代理节点，实现原生三轴平移（位置+高度）与三色旋转环（偏航/俯仰/翻滚）。
+  const cameraGizmoProxy = new Group();
+  cameraGizmoProxy.name = "cameraGizmoProxy";
+  const cameraGizmoMatrix = new Matrix4();
+  scene.add(transformHelper, cameraGizmoProxy);
   const objectRoot = new Group();
   const staticBatches = createStaticSceneBatches(scene, objectRoot);
   const helpers = new Group();
@@ -1409,6 +1416,9 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
       programId,
       (x, z) => getTerrainHeight(currentTerrain(), x, z),
     );
+    if (edited && transform.object === cameraGizmoProxy && !cameraGizmoDrag) {
+      syncCameraGizmoProxy(getEffectivePose(edited, clock));
+    }
   }
 
   type PictureTarget = { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D | null };
@@ -2034,10 +2044,22 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
   function isShotView() { return filmPreview || !!shotTransition; }
   function getRenderCamera() { return isShotView() ? shotCamera : camera; }
 
+  function syncCameraGizmoProxy(pose: CameraFraming) {
+    const eye = toVector(pose.position);
+    const focus = toVector(pose.target);
+    if (eye.distanceToSquared(focus) < 1e-6) focus.set(eye.x, eye.y, eye.z - 1);
+    cameraGizmoProxy.position.copy(eye);
+    cameraGizmoProxy.quaternion.setFromRotationMatrix(cameraGizmoMatrix.lookAt(eye, focus, worldUp));
+    if (pose.roll) cameraGizmoProxy.rotateZ(-MathUtils.degToRad(pose.roll));
+    cameraGizmoProxy.scale.set(1, 1, 1);
+    cameraGizmoProxy.updateMatrixWorld(true);
+  }
+
   function setCamerasVisible(visible: boolean) {
     if (!visible) cancelCameraDrag();
     camerasVisible = visible;
     sceneCameras.root.visible = visible;
+    attachTransform();
     invalidate();
   }
   // 正在编辑的机位由宿主决定；ID暂时不在文档里也先记住，等新文档同步进来后生效。
@@ -2046,6 +2068,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     if (cameraDrag && cameraDrag.id !== id) cancelCameraDrag();
     if (id) { cancelBoxSelection(); cancelObjectDrag(); }
     cameraEditingId = id;
+    attachTransform();
     invalidate();
   }
   function setCameraPose(id: string, pose: CameraFraming | null) {
@@ -2114,6 +2137,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     if (cameraPathDrawing === id) return;
     cameraPathDrawing = id;
     if (!id && cameraDrag?.stroke) cancelCameraDrag();
+    attachTransform();
     updateCursor();
   }
   function setCameraShotSelection(id: string | null, shotId?: string) {
@@ -2436,6 +2460,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     if (!drag) return false;
     cameraDrag = undefined; pointerStart = undefined;
     if (!drag.stroke && drag.moved) { if (drag.previous) cameraOverrides.set(drag.id, drag.previous); else cameraOverrides.delete(drag.id); }
+    options.onCameraPreview?.(drag.id, null);
     if (canvas.hasPointerCapture(drag.pointer)) canvas.releasePointerCapture(drag.pointer);
     syncCameraControls(); updateCursor(); invalidate();
     return true;
@@ -2467,11 +2492,15 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
       // 拖注视点球手柄：机身不动，注视点跟着鼠标自由转向构图。
       const nextTarget = drag.target.clone().add(delta);
       if (nextTarget.distanceToSquared(drag.position) > 0.01) {
-        cameraOverrides.set(drag.id, { ...drag.pose, target: toValue(nextTarget) });
+        const nextPose = { ...drag.pose, target: toValue(nextTarget) };
+        cameraOverrides.set(drag.id, nextPose);
+        options.onCameraPreview?.(drag.id, nextPose);
       }
     } else {
       // 拖机位标记：机位跟着走，注视点不动。
-      cameraOverrides.set(drag.id, { ...drag.pose, position: toValue(drag.position.clone().add(delta)) });
+      const nextPose = { ...drag.pose, position: toValue(drag.position.clone().add(delta)) };
+      cameraOverrides.set(drag.id, nextPose);
+      options.onCameraPreview?.(drag.id, nextPose);
     }
     invalidate();
   }
@@ -2481,6 +2510,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     moveCameraDrag(event);
     cameraDrag = undefined; pointerStart = undefined;
     if (canvas.hasPointerCapture(drag.pointer)) canvas.releasePointerCapture(drag.pointer);
+    options.onCameraPreview?.(drag.id, null);
     syncCameraControls(); updateCursor();
     // ACT: 松手后保留拖到的画面，等宿主提交的新文档同步进来时再统一清掉，避免先闪回旧位置。
     if (drag.stroke) { const anchors = toPathAnchors(smoothStroke(drag.stroke)); if (drag.moved && anchors.length > 1) options.onCameraPathDraw?.(drag.id, anchors); }
@@ -2543,7 +2573,22 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
 
   function attachTransform() {
     transform.detach();
-    if (!helpersVisible || selectedIds.length > 1 || isShotView() || performanceEditing || terrainBrush || sceneBrush?.isEnabled()) return;
+    if (!helpersVisible || isShotView() || terrainBrush || sceneBrush?.isEnabled()) return;
+    // 选中 3D 机位且未选物体时，挂载相机三轴 Gizmo：移动模式下支持水平位置 + 绿轴高度升降，旋转模式下支持三轴偏航/俯仰/翻滚角。
+    if (camerasVisible && cameraEditingId && !cameraPathDrawing && !selectedId && selectedIds.length === 0 && tool !== "marquee" && tool !== "placeCamera") {
+      const editedCamera = document.cameras?.find(item => item.id === cameraEditingId);
+      if (editedCamera) {
+        const pose = getEffectivePose(editedCamera, getFilmClock());
+        syncCameraGizmoProxy(pose);
+        const gizmoMode = tool === "rotate" ? "rotate" : "translate";
+        transform.setMode(gizmoMode);
+        transform.setSpace(gizmoMode === "translate" ? "world" : "local");
+        transform.attach(cameraGizmoProxy);
+        invalidate();
+        return;
+      }
+    }
+    if (selectedIds.length > 1 || performanceEditing) return;
     const activeMode = tool === "translate" || tool === "rotate" || tool === "scale" ? tool : tool === "select" ? "translate" : undefined;
     if (activeMode) {
       const record = records.get(selectedId);
@@ -3732,7 +3777,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     cameraSignature = nextCameraSignature;
     if (editedBefore && !value.cameras?.some(item => item.id === cameraEditingId)) { setCameraEditing(null); options.onCameraSelect?.(null); }
     if (!value.cameras?.length) { cameraOrigin = undefined; if (filmPreview) setFilmPreview(false); }
-    if (camerasChanged) { publishLifeStatus(); invalidate(); }
+    if (camerasChanged) { attachTransform(); publishLifeStatus(); invalidate(); }
     syncDisplay();
     if (contentUnchanged) {
       if (timeChanged || atmosphereChanged) updateWorldClock(true);
@@ -4233,7 +4278,8 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     if ((event.button === 0 || selectClick) && event.isPrimary && camerasVisible && navigationEnabled && options.canSelect?.() !== false && !terrainBrush && !sceneBrush?.isEnabled() && !performanceDrawing && document.cameras?.length && getRay(event.clientX, event.clientY)) {
       updateCameraGizmos();
       const picked = sceneCameras.pick(raycaster);
-      if (picked && (picked.target || picked.ring || picked.id === cameraEditingId || selectClick)) {
+      // 直接左键点中场景内任意可见 3D 相机机身即可选中，支持随后通过三轴 Gizmo、注视点球或控制条手动调整。
+      if (picked) {
         const surfaces = [floor, terrainSurface?.group.getObjectByName("terrainGround")].filter((item): item is Object3D => !!item?.visible);
         const ground = raycaster.intersectObjects(surfaces, false)[0];
         const obstacle = nearestPlacementHit(ground);
@@ -4911,7 +4957,52 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     if (object && !isGroundPaving(object.userData.sceneObjectId)) focus(object.userData.sceneObjectId);
   }
 
+  function deriveCameraGizmoPose(drag: NonNullable<typeof cameraGizmoDrag>): CameraFraming {
+    if (drag.mode === "translate") {
+      const delta = cameraGizmoProxy.position.clone().sub(drag.startPosition);
+      for (const axis of ["x", "y", "z"] as const) {
+        delta[axis] = MathUtils.clamp(
+          delta[axis],
+          -10000 - Math.min(drag.startPosition[axis], drag.startTarget[axis]),
+          10000 - Math.max(drag.startPosition[axis], drag.startTarget[axis]),
+        );
+      }
+      return {
+        ...drag.startPose,
+        position: toValue(drag.startPosition.clone().add(delta)),
+        target: toValue(drag.startTarget.clone().add(delta)),
+      };
+    }
+    // 旋转模式：由代理局部朝向反解前向注视点与绕视线翻滚角（与 lookAt + rotateZ(-degToRad(roll)) 严格互逆）。
+    const forward = new Vector3(0, 0, -1).applyQuaternion(cameraGizmoProxy.quaternion).normalize();
+    const up = new Vector3(0, 1, 0).applyQuaternion(cameraGizmoProxy.quaternion).normalize();
+    const nextTarget = drag.startPosition.clone().addScaledVector(forward, Math.max(0.2, drag.distance));
+    for (const axis of ["x", "y", "z"] as const) nextTarget[axis] = MathUtils.clamp(nextTarget[axis], -10000, 10000);
+    const baseRight = new Vector3().crossVectors(forward, worldUp);
+    let roll = drag.startPose.roll ?? 0;
+    if (baseRight.lengthSq() > 1e-6) {
+      baseRight.normalize();
+      const baseUp = new Vector3().crossVectors(baseRight, forward).normalize();
+      const rawDeg = MathUtils.radToDeg(Math.atan2(up.dot(baseRight), up.dot(baseUp)));
+      roll = Math.abs(rawDeg) < 0.25 ? 0 : Math.round(MathUtils.clamp(rawDeg, -180, 180) * 10) / 10;
+    }
+    return {
+      ...drag.startPose,
+      position: toValue(drag.startPosition),
+      target: toValue(nextTarget),
+      ...(Math.abs(roll) > 0.05 ? { roll } : { roll: undefined }),
+    };
+  }
+
   function onTransformChange() {
+    if (dragging && transform.object === cameraGizmoProxy && cameraGizmoDrag) {
+      const nextPose = deriveCameraGizmoPose(cameraGizmoDrag);
+      cameraGizmoDrag.latestPose = nextPose;
+      cameraOverrides.set(cameraGizmoDrag.id, nextPose);
+      options.onCameraPreview?.(cameraGizmoDrag.id, nextPose);
+      invalidate();
+      return;
+    }
     if (dragging && transform.object instanceof Group) {
       const object = document.objects.find(object => object.id === selectedId);
       try { if (object && getObjectGravityEnabled(object)) keepObjectAboveTerrain(transform.object); }
@@ -4927,7 +5018,40 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     dragging = event.value === true;
     syncCameraControls();
     if (disposed) return;
-    if (dragging) { wasDragging = true; return; }
+    if (dragging) {
+      wasDragging = true;
+      if (transform.object === cameraGizmoProxy && cameraEditingId) {
+        const pose = getCameraPose(cameraEditingId);
+        if (pose) {
+          const startPosition = toVector(pose.position);
+          const startTarget = toVector(pose.target);
+          cameraGizmoDrag = {
+            id: cameraEditingId,
+            mode: transform.mode === "rotate" ? "rotate" : "translate",
+            startPose: { ...pose, position: { ...pose.position }, target: { ...pose.target } },
+            startPosition,
+            startTarget,
+            distance: Math.max(0.2, startPosition.distanceTo(startTarget)),
+            latestPose: { ...pose, position: { ...pose.position }, target: { ...pose.target } },
+            previous: cameraOverrides.get(cameraEditingId),
+          };
+        }
+      }
+      return;
+    }
+    if (cameraGizmoDrag) {
+      const finished = cameraGizmoDrag;
+      cameraGizmoDrag = undefined;
+      options.onCameraPreview?.(finished.id, null);
+      options.onCameraTransform?.(finished.id, {
+        position: finished.latestPose.position,
+        target: finished.latestPose.target,
+        roll: finished.latestPose.roll ?? 0,
+        focalLength: finished.latestPose.focalLength,
+      });
+      invalidate();
+      return;
+    }
     if (transform.object && selectedId) {
       const object = transform.object;
       const source = document.objects.find(item => item.id === selectedId);
@@ -5000,6 +5124,17 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
     const direction = camera.position.clone().sub(controls.target).normalize();
     if (direction.lengthSq() < 0.01) direction.set(1, 0.8, 1).normalize();
     transitionView({ position: toValue(target.clone().addScaledVector(direction, distance)), target: toValue(target), fov: camera.fov });
+  }
+
+  function getVisibleObjectsBounds(): { min: Vector3Value; max: Vector3Value } | undefined {
+    const box = new Box3();
+    for (const record of records.values()) {
+      if (!record.group.visible || !record.group.children.length) continue;
+      record.group.updateWorldMatrix(true, true);
+      box.expandByObject(record.group, true);
+    }
+    if (box.isEmpty()) return undefined;
+    return { min: toValue(box.min), max: toValue(box.max) };
   }
 
   function getBounds(id?: string): { center: Vector3Value; size: Vector3Value } {
@@ -5433,7 +5568,7 @@ export function createSceneViewport(canvas: HTMLCanvasElement, options: Viewport
   return {
     setPerformanceEditing, setPerformanceDraft, cancelPerformanceDrag, focusPerformance,
     beginAssetPlacement, updateAssetPlacement, getAssetPlacement, endAssetPlacement, setSceneBrush, cancelSceneBrush,
-    sync, setTool, setHelpersVisible, setObjectDragEnabled, setObjectDragMode, setObjectEditing, setTerrainBrush, cancelTerrainStroke, finishTerrainStroke, cancelObjectDrag, cancelFirstPersonLook, cancelBoxSelection, getObjectPlacements, getObjectHeight, getObjectHeightPerPixel, constrainTransform, setSceneAnchor, setNavigationEnabled, handleNavigationKey, select, selectObjects, selectTerrainTree, focus, focusObjects, focusTerrainTree, getBounds, whenReady, capture, captureCanvas, beginCaptureBatch, endCaptureBatch, getTerrainRenderQuality, dispose,
+    sync, setTool, setHelpersVisible, setObjectDragEnabled, setObjectDragMode, setObjectEditing, setTerrainBrush, cancelTerrainStroke, finishTerrainStroke, cancelObjectDrag, cancelFirstPersonLook, cancelBoxSelection, getObjectPlacements, getObjectHeight, getObjectHeightPerPixel, constrainTransform, setSceneAnchor, setNavigationEnabled, handleNavigationKey, select, selectObjects, selectTerrainTree, focus, focusObjects, focusTerrainTree, getBounds, getVisibleObjectsBounds, whenReady, capture, captureCanvas, beginCaptureBatch, endCaptureBatch, getTerrainRenderQuality, dispose,
     getView: readView,
     getEditorView: readView,
     setCamerasVisible, setShowAllCameras, setCameraEditing, setCameraPose, getCameraPose, getExportCameraPose, resetExportGimbals, getProgramCameraId, setViewfinder, setMonitor, setCameraMonitor, pullBackFromPose, setNavigationMode, setClayMode, setClayStyle, getClayStyle, setClayEdgeCrease, setFilmPreview, getFilmRange, getWorldSeconds, setCameraShotSelection, setCameraPathDrawing, pickTrackPoint, setCameraAnchorSelection, groundHeightAt, pickSceneObject, sightBlocked, surfaceColorAt, getSubjectPosition: resolveSubject,

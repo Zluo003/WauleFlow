@@ -13,7 +13,7 @@ import {
   type SharedKilnSchemas,
 } from "./kilnArgs";
 import { buildKilnCheatsheet } from "./kilnCheatsheet";
-import { ensureKilnRuntime, evaluateKiln, prepareKiln, type KilnHost, type KilnRenderResult, type KilnRuntime } from "./kilnRuntime";
+import { ensureKilnRuntime, evaluateKiln, kilnVersion, prepareKiln, type KilnHost, type KilnRenderResult, type KilnRuntime } from "./kilnRuntime";
 import { validateSourcePolicy } from "./sourcePolicy";
 
 const operationNames = kilnOperationNames;
@@ -150,7 +150,7 @@ const plugin: ToolPlugin = {
           const previous = artifacts.get(reference);
           // 官方wrapper会拒绝Math.random等环境输入、核对构建选项/限制并检查取消；命中仅复用同一GLB。
           const evaluator = runtime.cache.createCachedEvaluatorPort({ render: evaluateKiln }, {
-            identity: () => "wauleflowKiln1.6.0:strict:instanceOff",
+            identity: () => `wauleflowKiln${kilnVersion}:strict:instanceOff`,
             cache: {
               async get(key) {
                 const artifact = artifacts.get(reference);
@@ -203,7 +203,7 @@ const plugin: ToolPlugin = {
     const tools: ToolDefinition[] = [{
       name: "kilnPrepare",
       label: "准备 Holodeck / Kiln 运行环境",
-      description: "显式准备固定 @instruktlabs/kiln 1.6.0 服务端运行环境，并在返回中内联建模速查表（cheatsheet）及 kiln_render/kiln_discover 参数 schema。首次下载依赖到插件私有 pluginResources；不写作品、不删除文件。需要 Node.js 22.2+。就绪后优先直接按返回的 cheatsheet 与 advertised tools schema 一次性编写源码调用 kiln_render，仅需生僻 helper 或高级组合件时再按需调用 kiln_discover，避免重复 discover。",
+      description: `按文本或参考图定制 3D 模型、真实地标、复杂建筑与特色道具的首选代码建模引擎：显式准备 @instruktlabs/kiln ${kilnVersion} 服务端运行环境，并在返回中内联 Three.js 建模速查表（cheatsheet）及 kiln_render/kiln_discover 参数 schema。可与 worldRead 同轮并发调用，无须先查内置素材库。首次下载依赖到插件私有 pluginResources；不写作品、不删除文件。需要 Node.js 22.2+。就绪后优先直接按返回的 cheatsheet 与 advertised tools schema 一次性编写源码调用 kiln_render，仅需生僻 helper 或高级组合件时再按需调用 kiln_discover，避免重复 discover。`,
       parameters: z.toJSONSchema(prepareInput, jsonSchemaOptions),
       prepareArguments: prepareKilnPrepareArgs,
       executionMode: "sequential",
@@ -219,7 +219,7 @@ const plugin: ToolPlugin = {
         return textResult({
           ready: true,
           engine: "@instruktlabs/kiln",
-          version: "1.6.0",
+          version: kilnVersion,
           nodeVersion: loaded.nodeVersion,
           tools: advertised,
           cheatsheet: buildKilnCheatsheet(active.runtime.helperNames),
@@ -232,7 +232,7 @@ const plugin: ToolPlugin = {
     }, {
       name: "kilnTool",
       label: "Holodeck / Kiln 官方建模工具",
-      description: "调用官方 Kiln 1.6.0 的真实工具定义与实现。优先直接依据 kilnPrepare 返回的 cheatsheet 与 advertised tools schema 一次性编写源码调用 kiln_render（直接校验、构建并出图），保留返回的 programRef 用于后续 kiln_source、kiln_edit、kiln_render 与 kiln_inspect；仅需速查表未覆盖的生僻 helper 或高级组合件时再按需调用 kiln_discover，避免盲目重复 discover；传 name=schemas,args={} 可查全部官方工具完整入参结构。图片会直接返回给模型；CPU 图只用于几何审查。programRef 的源码在工作区不可变保存，跨对话仍可用。纯 Kiln kit 与安全 THREE 能力可用，禁止主机 I/O、动态代码及反射。",
+      description: `调用官方 Kiln ${kilnVersion} 的真实工具定义与实现。优先直接依据 kilnPrepare 返回的 cheatsheet 与 advertised tools schema 一次性编写源码调用 kiln_render（直接校验、构建并出图），保留返回的 programRef 用于后续 kiln_source、kiln_edit、kiln_render 与 kiln_inspect；仅需速查表未覆盖的生僻 helper 或高级组合件时再按需调用 kiln_discover，避免盲目重复 discover；传 name=schemas,args={} 可查全部官方工具完整入参结构。图片会直接返回给模型；CPU 图只用于几何审查。programRef 的源码在工作区不可变保存，跨对话仍可用。纯 Kiln kit 与安全 THREE 能力可用，禁止主机 I/O、动态代码及反射。`,
       parameters: z.toJSONSchema(toolInput, jsonSchemaOptions),
       prepareArguments: prepareKilnToolArgs,
       executionMode: "sequential",
@@ -285,7 +285,7 @@ const plugin: ToolPlugin = {
             if (matchesExactHash) artifact.reviewed = true;
           }
         }
-        return { content, details: { engine: "@instruktlabs/kiln", version: "1.6.0", tool: input.name } };
+        return { content, details: { engine: "@instruktlabs/kiln", version: kilnVersion, tool: input.name } };
       },
     }, {
       name: "kilnExport",

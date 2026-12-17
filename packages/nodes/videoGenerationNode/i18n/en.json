@@ -47,5 +47,6 @@
   "选择替换视频": "Select replacement video",
   "引用节点暂无内容，请先补充引用内容": "The referenced node has no content yet. Please add content to it first",
   "暂无生成视频": "No generated videos yet",
-  "暂无可用视频模型，请先登录账号": "No video models available. Please sign in first."
+  "暂无可用视频模型，请先登录账号": "No video models available. Please sign in first.",
+  "首尾帧": "First & last frames"
 }

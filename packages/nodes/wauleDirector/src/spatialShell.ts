@@ -128,7 +128,7 @@ export function createRoomShellObject(document: SceneDocument, raw: unknown) {
   const extentX = cos * outerHalfX + sin * outerHalfZ;
   const extentZ = sin * outerHalfX + cos * outerHalfZ;
   if (Math.abs(args.center.x) + extentX > halfWorld || Math.abs(args.center.z) + extentZ > halfWorld) {
-    throw new Error(`空间壳体范围超出世界边界（X/Z须在±${halfWorld}米内），请缩小尺寸或调整center`);
+    throw new Error(`空间壳体范围超出当前世界边界（X/Z须在±${halfWorld}米内），请先调 editTerrain({worldSize}) 扩大世界边长（最大 ${worldSizeLimits.max} 米），或缩小尺寸/调整center`);
   }
 
   const wallEnabled: Record<WallSide, boolean> = {

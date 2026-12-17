@@ -39,7 +39,7 @@ export async function layoutSceneStreet(document: SceneDocument, assetMap: Map<s
     return { asset, footprint };
   };
   const halfSize = (document.terrain?.size ?? worldSizeLimits.default) / 2;
-  if (args.path.some(point => Math.abs(point.x) > halfSize || Math.abs(point.z) > halfSize)) throw new Error(`街道中线须在世界边界内：X/Z各为-${halfSize}～${halfSize}米`);
+  if (args.path.some(point => Math.abs(point.x) > halfSize || Math.abs(point.z) > halfSize)) throw new Error(`街道中线须在当前世界边界内（X/Z各为-${halfSize}～${halfSize}米）；如需更大范围请先调 editTerrain({worldSize}) 扩大世界边长（最大 ${worldSizeLimits.max} 米）`);
   const random = seededRandom(args.seed);
   const objects: SceneObject[] = [];
   const placer = createPlacer(document, createOccupancy(document), objects);

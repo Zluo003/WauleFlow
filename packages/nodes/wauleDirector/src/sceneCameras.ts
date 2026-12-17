@@ -97,6 +97,12 @@ export function createSceneCameras() {
   const sightGeometry = new BufferGeometry().setAttribute("position", new Float32BufferAttribute(new Float32Array(6), 3));
   const sightLine = new Line(sightGeometry, new LineDashedMaterial({ color: "#409eff", dashSize: 0.22, gapSize: 0.14, transparent: true, opacity: 0.85, depthTest: false, depthWrite: false, toneMapped: false, fog: false }));
   sightLine.visible = false; sightLine.frustumCulled = false; sightLine.renderOrder = 34;
+  // 注视点竖直落地虚线与地脚小圈，便于在 3D 空间直观判断注视点高度与落位。
+  const targetPoleGeometry = new BufferGeometry().setAttribute("position", new Float32BufferAttribute(new Float32Array(6), 3));
+  const targetPole = new Line(targetPoleGeometry, new LineDashedMaterial({ color: "#409eff", dashSize: 0.14, gapSize: 0.1, transparent: true, opacity: 0.55, depthWrite: false, toneMapped: false, fog: false }));
+  targetPole.visible = false; targetPole.frustumCulled = false; targetPole.renderOrder = 33;
+  const targetFoot = new Mesh(footRingGeometry, new MeshBasicMaterial({ color: "#409eff", transparent: true, opacity: 0.65, side: DoubleSide, depthWrite: false, toneMapped: false, fog: false }));
+  targetFoot.visible = false; targetFoot.renderOrder = 33;
 
   // 架设机位 (C) 地面放置与朝向拖拽预览。
   const previewGroup = new Group();
@@ -178,7 +184,7 @@ export function createSceneCameras() {
     }
     return handle;
   }
-  root.add(path, shadow, arrow, ring, stem, targetHandle, sightLine, previewGroup, aimMark, drops, upperBorder, upper, floorBorder, floorLine);
+  root.add(path, shadow, arrow, ring, stem, targetHandle, sightLine, targetPole, targetFoot, previewGroup, aimMark, drops, upperBorder, upper, floorBorder, floorLine);
   let pathSource: CameraTake | readonly unknown[] | undefined;
   let pathId = "";
   let ringOwner = "";
@@ -231,7 +237,7 @@ export function createSceneCameras() {
     }
     if (pathId && !ids.has(pathId)) { pathSource = undefined; pathId = ""; path.visible = arrow.visible = false; }
     if (ringOwner && !ids.has(ringOwner)) { ringOwner = ""; ring.visible = stem.visible = false; }
-    if (targetOwner && !ids.has(targetOwner)) { targetOwner = ""; targetHandle.visible = sightLine.visible = false; }
+    if (targetOwner && !ids.has(targetOwner)) { targetOwner = ""; targetHandle.visible = sightLine.visible = targetPole.visible = targetFoot.visible = false; }
   }
   function writeFrustumGeometry(geometry: BufferGeometry, fov: number, depth: number) {
     const h = Math.tan(MathUtils.degToRad(fov) / 2) * depth, w = h * filmAspect, z = -depth;
@@ -403,10 +409,26 @@ export function createSceneCameras() {
       sightLine.computeLineDistances();
       sightLine.material.color.copy(entry.base);
       sightLine.visible = true;
+      const targetGroundY = groundAt ? groundAt(editedPose.target.x, editedPose.target.z) : 0;
+      const showTargetPole = Math.abs(editedPose.target.y - targetGroundY) > 0.12 && Math.abs(editedPose.target.y - targetGroundY) < 80;
+      targetPole.visible = showTargetPole;
+      targetFoot.visible = showTargetPole;
+      if (showTargetPole) {
+        const tpPos = targetPoleGeometry.getAttribute("position") as Float32BufferAttribute;
+        tpPos.setXYZ(0, editedPose.target.x, editedPose.target.y, editedPose.target.z);
+        tpPos.setXYZ(1, editedPose.target.x, targetGroundY + 0.025, editedPose.target.z);
+        tpPos.needsUpdate = true;
+        targetPole.computeLineDistances();
+        targetPole.material.color.copy(entry.base);
+        targetFoot.position.set(editedPose.target.x, targetGroundY + 0.03, editedPose.target.z);
+        targetFoot.material.color.copy(entry.base);
+      }
     } else {
       targetOwner = "";
       targetHandle.visible = false;
       sightLine.visible = false;
+      targetPole.visible = false;
+      targetFoot.visible = false;
     }
     // drop：贴地划线时轨迹离手画那条线的高度差，影子落在鼠标下；平时用机位脚下的圈对齐地面。
     aimMark.visible = !!entry && !!edited?.aim;
@@ -507,6 +529,7 @@ export function createSceneCameras() {
     bodyGeometry.dispose(); topBoxGeometry.dispose(); topBoxMaterial.dispose(); lensGeometry.dispose(); lensMaterial.dispose(); lampGeometry.dispose(); footRingGeometry.dispose();
     targetSphereGeometry.dispose(); targetRingGeometry.dispose(); targetSphereMaterial.dispose(); targetRingMaterial.dispose();
     sightGeometry.dispose(); sightLine.material.dispose();
+    targetPoleGeometry.dispose(); targetPole.material.dispose(); targetFoot.material.dispose();
     previewMaterial.dispose(); previewFrustum.geometry.dispose(); previewFrustum.material.dispose(); previewPoleGeo.dispose(); previewPole.material.dispose(); previewFoot.geometry.dispose(); previewFoot.material.dispose(); previewSightGeo.dispose(); previewSight.material.dispose(); previewTip.material.dispose();
     path.geometry.dispose(); path.material.dispose(); shadow.material.dispose(); aimGeometry.dispose(); aimMark.material.dispose(); handleOuter.dispose(); handleInner.dispose(); dropGeometry.dispose(); drops.material.dispose(); for (const line of [upperBorder, upper, floorBorder, floorLine]) line.material.dispose(); upper.geometry.dispose(); floorLine.geometry.dispose(); floorHandles.length = 0; handleWhite.dispose(); handleFill.dispose(); handles.length = 0; arrowGeometry.dispose(); arrow.material.dispose();
     ringGeometry.dispose(); ring.material.dispose(); stemGeometry.dispose(); stem.material.dispose();

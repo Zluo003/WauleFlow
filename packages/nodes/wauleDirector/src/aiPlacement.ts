@@ -45,7 +45,7 @@ export async function scatterSceneAssets(document: SceneDocument, assetMap: Map<
     return asset;
   });
   const halfSize = (document.terrain?.size ?? worldSizeLimits.default) / 2;
-  if (args.points.some(point => Math.abs(point.x) > halfSize || Math.abs(point.z) > halfSize)) throw new Error(`散布路径须在世界边界内：X/Z各为-${halfSize}～${halfSize}米`);
+  if (args.points.some(point => Math.abs(point.x) > halfSize || Math.abs(point.z) > halfSize)) throw new Error(`散布路径须在当前世界边界内（X/Z各为-${halfSize}～${halfSize}米）；如需更大范围请先调 editTerrain({worldSize}) 扩大世界边长（最大 ${worldSizeLimits.max} 米）`);
   const segments = args.points.slice(1).map((end, index) => {
     const start = args.points[index]!;
     return { start, end, length: Math.hypot(end.x - start.x, end.z - start.z) };
@@ -144,7 +144,7 @@ export function createSceneBrushPath(document: SceneDocument, raw: unknown, sign
   signal?.throwIfAborted();
   const args = createBrushPathSchema.parse(raw);
   const halfSize = (document.terrain?.size ?? worldSizeLimits.default) / 2;
-  if (args.points.some(point => Math.abs(point.x) > halfSize || Math.abs(point.z) > halfSize)) throw new Error(`路径须在世界边界内：X/Z各为-${halfSize}～${halfSize}米`);
+  if (args.points.some(point => Math.abs(point.x) > halfSize || Math.abs(point.z) > halfSize)) throw new Error(`路径须在当前世界边界内（X/Z各为-${halfSize}～${halfSize}米）；如需更大范围请先调 editTerrain({worldSize}) 扩大世界边长（最大 ${worldSizeLimits.max} 米）`);
   const path = createPathBrushObject(args.mode, args.style, args.points, args.width, args.height, document.terrain, signal);
   if (!path) throw new Error("路径长度须至少0.15米");
   try {

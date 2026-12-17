@@ -25,6 +25,34 @@ type FieldMeta = {
 };
 
 const numericTextPattern = /^-?\d+(?:\.\d+)?$/;
+// ACT: 严格 JSON Schema 模型（如 gpt-6.3-astra）面对 minLength:1 的可选 ID/游标/枚举字段时，常填 "/"、"-"、"none"、"null" 等占位符表示留空。
+const optionalPlaceholderTextPattern = /^(?:\/+|-+|none|null|nil|undefined|n\/a|na|empty|无|空|\(none\)|<none>)$/i;
+
+export function isOptionalIdPlaceholder(value: unknown): boolean {
+  return typeof value !== "string" || value.trim() === "" || optionalPlaceholderTextPattern.test(value.trim());
+}
+
+function isOptionalIdField(key: string): boolean {
+  return key === "id" || key === "cursor" || key.endsWith("Id");
+}
+
+function isOptionalIdArrayField(key: string): boolean {
+  return key === "ids" || key.endsWith("Ids");
+}
+
+function isOptionalFieldPlaceholder(key: string, meta: FieldMeta, value: unknown): boolean {
+  if (isOptionalPlaceholderPrimitive(meta, value)) return true;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!optionalPlaceholderTextPattern.test(trimmed)) return false;
+    if (isOptionalIdField(key)) return true;
+    if (getDef(meta.inner).type === "enum" && !meta.inner.safeParse(value).success) return true;
+  }
+  if (Array.isArray(value) && value.length > 0 && isOptionalIdArrayField(key)) {
+    return value.every(item => typeof item === "string" && isOptionalIdPlaceholder(item));
+  }
+  return false;
+}
 
 function getDef(schema: z.ZodType): ZodDef {
   return ((schema as unknown as { _zod?: { def?: ZodDef } })._zod?.def ?? {}) as ZodDef;
@@ -273,7 +301,7 @@ function sanitizeNode(schema: z.ZodType, value: unknown): unknown {
       }
       const fieldMeta = unwrapField(fieldSchema);
       const coercedItem = coerceScalar(fieldMeta.inner, rawItem);
-      if (fieldMeta.omittable && isOptionalPlaceholderPrimitive(fieldMeta, coercedItem)) continue;
+      if (fieldMeta.omittable && isOptionalFieldPlaceholder(key, fieldMeta, coercedItem)) continue;
       const cleaned = sanitizeNode(fieldSchema, coercedItem);
       if (fieldMeta.omittable) {
         if (cleaned === undefined) continue;

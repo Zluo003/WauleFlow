@@ -1,5 +1,5 @@
 import type { NodeAiTool } from "@wauleflow/nodes-scaffold/runtime";
-import { referenceImageLifeProtocol, referenceImageSceneProtocol } from "./holodeckAgent";
+import { directorSkillCatalog, referenceImageLifeProtocol } from "./directorSkills";
 
 export type AgentContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export type AgentToolResult = { content: AgentContent[]; details: unknown };
@@ -188,6 +188,7 @@ export async function runHolodeckAgent(input: {
   const labels: Record<string, string> = {
     readTerrain: "读取地形与画笔能力", editTerrain: "调整地形地貌", scatterAssets: "批量布置场景物件", createBrushPath: "铺设道路与墙体", layoutStreet: "沿街排布楼房与摊位", arrangeAssets: "成组布置陈设", placeCrowd: "安排群演",
     setTime: "调整世界时间", setWeather: "调整混合天气",
+    worldSkill: "加载专业技能",
     worldRead: "读取世界", worldPropose: "校验场景修订", worldObserve: "查看真实场景", worldCheck: "核对空间与演绎",
     worldPerform: "安排个体动线与事件", worldAnimate: "编排主体动画", worldEditAnimation: "修改已有动画片段", worldPerformanceRemove: "移除主体轨道",
     worldRehearse: "预演场景动作", worldCameras: "编排机位与分镜", worldAutoDirect: "AI 导演自动剪辑",
@@ -216,11 +217,16 @@ export async function runHolodeckAgent(input: {
     input.onStatus(message);
     input.onProgress?.({ type: "status", message, ...(warning ? { warning: true } : {}) });
   }
+  const skillTitleMap = new Map<string, string>(directorSkillCatalog.map(item => [item.name, item.title]));
   function toolLabel(name: string, args?: unknown) {
     const operation = args && typeof args === "object" && "name" in args ? args.name : undefined;
     if (name === "kilnTool") return typeof operation === "string" ? kilnLabels[operation] || operation : "编写建模指令";
-    // 一次处理多件时标上件数（删除 5 件、批量执行 3 个操作）。
     const record = args && typeof args === "object" ? args as Record<string, unknown> : {};
+    if (name === "worldSkill" && Array.isArray(record.names) && record.names.length) {
+      const titles = record.names.map(item => skillTitleMap.get(String(item)) ?? String(item));
+      return `加载技能：${titles.join("、")}`;
+    }
+    // 一次处理多件时标上件数（删除 5 件、批量执行 3 个操作）。
     const count = name === "batch" ? (Array.isArray(record.calls) ? record.calls.length : 0) : Math.max(Array.isArray(record.ids) ? record.ids.length : 0, Array.isArray(record.items) ? record.items.length : 0);
     const label = labels[name] || name;
     return count > 1 ? `${label}（${count} ${name === "batch" ? "个操作" : "件"}）` : label;
@@ -268,10 +274,16 @@ export async function runHolodeckAgent(input: {
     // ACT: 创建请求最多等待20秒并取回会话ID，再检查取消，避免已创建会话因客户端中途取消而失去关闭句柄。
     let hostTools = [...new Set(input.hostTools ?? [])];
     const referenceImageInstruction = images.length
-      ? `\n\n${lifeOnly ? referenceImageLifeProtocol : referenceImageSceneProtocol}\n若启动接口不支持直接附图，会在首次成功的 worldRead 工具结果中提供真实图片及编号；先读取图片再处理用户要求。历史与当前图片的归属以用户提示中的编号和名称为准，不将参考图当成生成结果或场景观察截图。`
+      ? (lifeOnly
+        ? `${referenceImageLifeProtocol}\n若启动接口不支持直接附图，会在首次成功的 worldRead 工具结果中提供真实图片及编号；先读取图片再处理用户要求。历史与当前图片的归属以用户提示中的编号和名称为准，不将参考图当成生成结果或场景观察截图。`
+        : `## 本轮附带用户参考图（按需加载 Skill + 代码建模优先）\n- 首轮请并行调用 \`worldRead\`、\`kilnPrepare\` 与 \`worldSkill({ names: ["referenceImage", "modeling", ...] })\`（按参考图内容按需附加 \`terrainEnv\` / \`camera\` / \`sceneBuild\`）；参考图中的核心建筑、地标、桥梁、载具、特色道具默认优先用 Kiln 编写 Three.js 参数化代码高还原生成，不要拿不匹配的内置通用素材凑合；\n- 除非用户在文字指令中明确要求演戏、对白或拍分镜视频，严禁加载 \`acting\` / \`directing\` 或调用 \`stageAct\` / \`stageShots\` / \`worldAutoDirect\` / \`worldCameras.coverage\`；\n- 若启动接口不支持直接附图，会在首次成功的 \`worldRead\` 工具结果中提供真实图片及编号；历史与当前图片的归属以用户提示中的编号和名称为准，不将参考图当成生成结果或场景观察截图。`)
       : "";
+    // 含用户参考图时将轻量路由提示置于 systemPrompt 最顶部，不预先灌入长篇规则，由模型按需通过 worldSkill 读取。
+    const fullSystemPrompt = referenceImageInstruction
+      ? `${referenceImageInstruction}\n\n${input.systemPrompt}`
+      : input.systemPrompt;
     const createSession = () => post<{ sessionId: string }>("create", {
-      directory: input.directory, systemPrompt: input.systemPrompt + referenceImageInstruction,
+      directory: input.directory, systemPrompt: fullSystemPrompt,
       tools: [...hostTools, ...(lifeOnly ? [] : [{ plugin: "wauleDirector", names: ["kilnPrepare", "kilnTool", "kilnExport"] }]), ...input.tools.map(({ name, description, parameters }) => ({ name, description, parameters, executionMode: "sequential" }))],
     }, AbortSignal.timeout(20000));
     const missingNodeService = (error: unknown) => {

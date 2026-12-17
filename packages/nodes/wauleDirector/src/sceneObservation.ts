@@ -130,26 +130,39 @@ async function encodeObservationImage(captured: Blob, signal: AbortSignal) {
 
 function round2(value: number) { return Math.round(value * 100) / 100; }
 
-/** 计算全局斜高角鸟瞰 framing：与主摄像机同侧偏斜 35°、俯角 42°，避免被背侧墙遮挡室内布局。 */
-function buildOverviewFraming(document: SceneDocument, reference?: CameraFraming): CameraFraming {
-  const visible = document.objects.filter(object => object.visible);
+/** 计算全局斜高角鸟瞰 framing：优先采用视口真实三维包围盒（含 Kiln/GLB 模型），与主摄像机同侧偏斜 35°、俯角 42°，避免被背侧墙遮挡室内布局或切掉大型地标。 */
+function buildOverviewFraming(
+  document: SceneDocument,
+  reference?: CameraFraming,
+  measuredBounds?: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } },
+): CameraFraming {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const object of visible) {
-    const size = measureAssetSize(object.asset);
-    const hw = (size ? size.width * Math.abs(object.scale.x) : 1) / 2;
-    const hd = (size ? size.depth * Math.abs(object.scale.z) : 1) / 2;
-    const h = size ? size.height * Math.abs(object.scale.y) : 1.5;
-    const baseY = object.height ?? object.position.y;
-    minX = Math.min(minX, object.position.x - hw);
-    maxX = Math.max(maxX, object.position.x + hw);
-    minZ = Math.min(minZ, object.position.z - hd);
-    maxZ = Math.max(maxZ, object.position.z + hd);
-    minY = Math.min(minY, baseY);
-    maxY = Math.max(maxY, baseY + h);
+  if (measuredBounds
+    && Number.isFinite(measuredBounds.min.x) && Number.isFinite(measuredBounds.max.x)
+    && Number.isFinite(measuredBounds.min.y) && Number.isFinite(measuredBounds.max.y)
+    && Number.isFinite(measuredBounds.min.z) && Number.isFinite(measuredBounds.max.z)) {
+    minX = measuredBounds.min.x; maxX = measuredBounds.max.x;
+    minY = measuredBounds.min.y; maxY = measuredBounds.max.y;
+    minZ = measuredBounds.min.z; maxZ = measuredBounds.max.z;
+  } else {
+    const visible = document.objects.filter(object => object.visible);
+    for (const object of visible) {
+      const size = measureAssetSize(object.asset);
+      const hw = (size ? size.width * Math.abs(object.scale.x) : 1) / 2;
+      const hd = (size ? size.depth * Math.abs(object.scale.z) : 1) / 2;
+      const h = size ? size.height * Math.abs(object.scale.y) : 1.5;
+      const baseY = object.height ?? object.position.y;
+      minX = Math.min(minX, object.position.x - hw);
+      maxX = Math.max(maxX, object.position.x + hw);
+      minZ = Math.min(minZ, object.position.z - hd);
+      maxZ = Math.max(maxZ, object.position.z + hd);
+      minY = Math.min(minY, baseY);
+      maxY = Math.max(maxY, baseY + h);
+    }
   }
   const hasBounds = Number.isFinite(minX) && Number.isFinite(maxX);
   const target = hasBounds
-    ? { x: round2((minX + maxX) / 2), y: round2(minY + Math.min(2.5, (maxY - minY) * 0.35)), z: round2((minZ + maxZ) / 2) }
+    ? { x: round2((minX + maxX) / 2), y: round2(minY + Math.min(8, (maxY - minY) * 0.35)), z: round2((minZ + maxZ) / 2) }
     : reference ? { x: round2(reference.target.x), y: round2(reference.target.y), z: round2(reference.target.z) } : { x: 0, y: 0.8, z: 0 };
   const spanX = hasBounds ? maxX - minX : 10;
   const spanZ = hasBounds ? maxZ - minZ : 10;
@@ -168,7 +181,7 @@ function buildOverviewFraming(document: SceneDocument, reference?: CameraFraming
       dz = ux * Math.sin(angle) + uz * Math.cos(angle);
     }
   }
-  const distance = Math.max(10, Math.min(180, radius * 2.15));
+  const distance = Math.max(10, Math.min(260, radius * 2.15));
   const elevation = 42 * Math.PI / 180;
   const horiz = distance * Math.cos(elevation);
   const vertical = distance * Math.sin(elevation);
@@ -203,7 +216,7 @@ async function captureObservation(viewport: ReturnType<typeof createSceneViewpor
     const primaryCaptured = await viewport.capture(primaryCamera.frame, 960, "image/jpeg");
     const primaryImage = await encodeObservationImage(primaryCaptured, signal);
     const autoOverview = shouldAutoOverview(document.view, primaryCamera.frame);
-    const overviewFraming = autoOverview ? buildOverviewFraming(document, primaryCamera.frame) : undefined;
+    const overviewFraming = autoOverview ? buildOverviewFraming(document, primaryCamera.frame, viewport.getVisibleObjectsBounds()) : undefined;
     const overviewCaptured = await viewport.capture(overviewFraming, 960, "image/jpeg");
     const overviewImage = await encodeObservationImage(overviewCaptured, signal);
     const views = [
