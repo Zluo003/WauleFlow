@@ -33,12 +33,12 @@ import { getPerformanceClips, getPerformanceClipDuration, performanceClipSchema,
 import { personBoneNames, type SkeletalMotion } from "./skeletalMotion";
 import { reviewSkeletalMotion } from "./skeletalMotionReview";
 import { characterAnimationCatalog, getCharacterAnimation } from "./characterAnimations";
-import { applyTakeMove, applyTakeMovePreset, applyTakeSize, applyTakeAngle, cameraAngleKinds, cameraCompositionSchema, cameraEasingKinds, cameraMoveKinds, cameraMovePresets, cameraShakeStyles, cameraTrackSchema, filmFormats, setFilmFormat, getCameraFocalLength, getCameraFov, getCamerasDuration, getCameraShotAt, getProgramSegments, maxFilmSeconds, minFilmSeconds, numberProgramSegments, shotSizeKinds, updateCameraTake, type CameraEasing, type CameraMovePreset, type CameraShakeStyle, type SceneCamera } from "./cameraDocument";
+import { applyTakeSize, applyTakeAngle, cameraAngleKinds, cameraCompositionSchema, cameraEasingKinds, cameraMoveKinds, cameraMovePresets, cameraShakeStyles, cameraShotSchema, cameraTrackSchema, shotKeySchema, filmFormats, setFilmFormat, getCameraFocalLength, getCameraFov, getCamerasDuration, getCameraShotAt, getProgramSegments, maxFilmSeconds, minFilmSeconds, numberProgramSegments, shotSizeKinds, updateCameraTake, type SceneCamera } from "./cameraDocument";
 import { autoDirectLiveProgram, type DirectorBeat } from "./liveDirector";
 import { auditProgramShots, type ProgramShotAuditReport, type ShotContactSheetCaptureOptions, type ShotContactSheetResult } from "./sceneObservation";
 import { measureAssetFootprint } from "./setDressing";
-import { describeStage, diagnoseWalk, planStageActs, resolveStageRef, stageLabels, stageVerbNames, type StageActInput } from "./stageDirector";
-import { editProgramShots, parseFilmFormat, parsePace, performanceBeats, planExplicitShots, planPerformanceCoverage, stagePoseAt, tidyShotOverlaps, type StageShotCinematicOptions } from "./stageShots";
+import { describeStage, diagnoseWalk, getFullFilmSeconds, planStageActs, resolveStageRef, stageLabels, stageVerbNames, type StageActInput } from "./stageDirector";
+import { applyShotCinematicOverrides, applyShotControls, describeShotControls, editProgramShots, parseFilmFormat, parsePace, performanceBeats, planExplicitShots, planPerformanceCoverage, stagePoseAt, tidyShotOverlaps } from "./stageShots";
 import type { StageGeometry } from "./stageSeats";
 
 // ACT: 成片段带上镜号（和时间轴成片行、导出的镜头表同一套编号）和这一段对应的镜头段id、备注：用户说“第5镜改成特写”时直接按number找到cameraId+shotId改。
@@ -50,9 +50,8 @@ function numberedProgram(cameras: readonly SceneCamera[], seconds: number, objec
   const rows = segments.map((segment, index) => {
     const camera = cameras.find(item => item.id === segment.cameraId);
     const shot = camera && getCameraShotAt(camera, (segment.start + segment.end) / 2);
-    // 台词说不完：这镜台词按语速估的时长比镜头段长，用户要“把太短的镜头拉长”时按 lineSeconds 改 end。
-    const overrun = shot ? lineOverrun({ start: shot.start, end: shot.end, shot }) : undefined;
-    return { number: numbers[index]!, ...(crossings.has(numbers[index]!) ? { crossesAxis: true } : {}), ...segment, ...(shot ? { shotId: shot.id } : {}), ...(shot?.note ? { note: shot.note } : {}), ...(overrun ? { lineTooLong: true, lineSeconds: overrun } : {}) };
+    const controls = shot && describeShotControls(shot, camera?.track);
+    return { number: numbers[index]!, ...(crossings.has(numbers[index]!) ? { crossesAxis: true } : {}), ...segment, ...(shot ? { shotId: shot.id } : {}), ...(shot?.note ? { note: shot.note } : {}), ...(controls ? { controls } : {}) };
   });
   const merged: typeof rows = [];
   for (const row of rows) {
@@ -61,8 +60,7 @@ function numberedProgram(cameras: readonly SceneCamera[], seconds: number, objec
   }
   return merged;
 }
-import { applySceneCoverage, castSpeakers, findAxisCrossings, getRouteAxes, withStageMoves, withTalkClips } from "./shotCoverage";
-import { lineOverrun } from "./shotList";
+import { applySceneCoverage, castSpeakers, coveragePrefix, findAxisCrossings, getRouteAxes, keepCameraOnCoverage } from "./shotCoverage";
 
 /*
  * Derived from Holodeck's author-world, integrate-asset and verify-world skills,
@@ -80,6 +78,7 @@ type DraftOptions = {
   assets: SceneAsset[];
   mode?: "scene" | "model";
   performanceOnly?: boolean;
+  referenceScene?: boolean;
   lifeGroupId?: string;
   performanceClipId?: string;
   selectedId?: string;
@@ -92,7 +91,7 @@ type DraftOptions = {
   onPreviewDocument?: (document: SceneDocument) => void;
   loadAssets?: (signal?: AbortSignal) => Promise<SceneAsset[]>;
   /** 视口里真实载入的几何（含导入的GLB）：导演工具量占地、找座面、查视线用；无界面时不给，按素材定义在内存里搭。 */
-  stageGeometry?: () => StageGeometry | undefined;
+  stageGeometry?: (document: SceneDocument, signal?: AbortSignal) => StageGeometry | Promise<StageGeometry> | undefined;
   /** 用户要求用胶囊人（stageAct默认不把胶囊人换成骨骼人物）。 */
   capsule?: boolean;
   /** stage：只给导演工具的快速通道（弱模型、只排表演和镜头时）；full：含高级工具。只影响agentTools。 */
@@ -273,23 +272,32 @@ function assetIdentity(asset: SceneAsset) {
 }
 
 // ACT: 导演工具（弱模型也能用的“技能”）：参数全是名字和中文词，坐标、时长、动作id、片段字段由stageDirector/stageShots算。
-// 动作条目用looseObject：模型写成action/target/text/duration等近义字段也认（见normalizeStageAction）。
+// 动作条目用looseObject：模型写成action/target/duration等近义字段也认（见normalizeStageAction）。
 const stageActionSchema = z.looseObject({
   who: z.string().trim().min(1).max(80).describe("谁：stageRead里的人名或物体名；“食客们”=所有名字带“食客”的人"),
-  do: z.string().trim().min(1).max(40).describe("动作词，如 走到、跑到、离开、交谈、坐下、起身、挥手、鞠躬、点头、指向、出拳、倒地、看向、起火"),
+  do: z.string().trim().min(1).max(40).describe("动作词，如 走到、跑到、离开、坐下、起身、挥手、鞠躬、点头、指向、出拳、倒地、看向、起火"),
   to: z.union([z.string().trim().max(80), z.array(z.number()).min(2).max(3)]).optional().describe("去哪、对谁：人名、物体名，或[x,z]坐标"),
-  line: z.string().trim().max(300).optional().describe("台词（交谈时）"),
   seconds: z.number().min(0.2).max(maxFilmSeconds).optional().describe("持续几秒（可不填，自动估；总时长最长60秒）"),
   with: z.boolean().optional().describe("true=和上一条同时开始（默认等上一条做完）"),
   at: z.number().min(0).max(maxFilmSeconds).optional().describe("从成片第几秒开始（0–60秒，一般不填）"),
   face: z.string().trim().max(80).optional().describe("做动作时面向谁"),
   speed: z.number().min(0.2).max(12).optional().describe("走位速度米/秒（一般不填）"),
 });
-const stageShotSchema = z.looseObject({
-  who: z.string().trim().max(80).optional().describe("拍谁（人名）；不填=全景交代环境"),
+const shotControls = {
+  height: cameraShotSchema.shape.height.describe("机高（离地米）；单独给即全段定高，替换原机高曲线；跟拍可同时给move"),
+  heightDelta: cameraShotSchema.shape.height.unwrap().refine(value => value !== 0).optional().describe("整轨相对升降米数，抬高为正、降低为负；保留动态机高或手拍轨迹，不与height、heightKeys同传"),
+  heightMode: cameraShotSchema.shape.heightMode.describe("调整机高时target保持注视点（默认），direction保持镜头朝向"),
+  heightKeys: z.array(z.strictObject({ at: shotKeySchema.shape.at, height: shotKeySchema.shape.height.unwrap() })).min(1).max(64)
+    .refine(keys => keys.every((key, index) => index === 0 || key.at > keys[index - 1]!.at), "机高关键点的at必须严格递增")
+    .optional().describe("替换机高曲线，at为本镜时间进度0–1（不是秒），height离地米；缓升/降给首尾两点，不另套升降运镜"),
+  style: cameraShotSchema.shape.style.describe("摄影风格：standard标准、handheld手持、steadicam斯坦尼康（稳定器）"),
+};
+const validShotHeight = (item: { heightDelta?: number; height?: number; heightKeys?: unknown[] }) => item.heightDelta === undefined || (item.height === undefined && !item.heightKeys);
+const heightConflict = "heightDelta不能与height或heightKeys同传";
+const stageShotFields = {
+  ...shotControls,
   size: z.string().trim().max(20).optional().describe("景别：大全景/全景/中景/近景/特写"),
   angle: z.string().trim().max(20).optional().describe("角度：平视/俯拍/仰拍/顶拍/倾斜"),
-  side: z.string().trim().max(40).optional().describe("机位在人的哪边：正面/左侧/右侧/背面/过肩:对手名"),
   move: z.string().trim().max(32).optional().describe("运镜：推/拉/慢推(pushIn)/拉远揭示(pullReveal)/希区柯克变焦(dollyZoom)/左甩镜/右甩镜(whipPan)/过肩三分(overShoulder)/斯坦尼康跟拍(steadicamFollow)/摇臂升(craneUp)/摇臂降(craneDown)/左移/右移/左摇/右摇/环绕/变焦/跟拍/呼吸手持/步行手持/冲击手持"),
   movePreset: z.enum(cameraMovePresets).optional().describe("显式电影运镜原语预设（优先于 move）"),
   composition: cameraCompositionSchema.optional().describe("三分法与运动提前量构图：{offsetX,offsetY,headroom,leadRoom}"),
@@ -298,12 +306,18 @@ const stageShotSchema = z.looseObject({
   shakeRate: z.number().finite().min(0.25).max(4).optional().describe("手持晃动频率倍数 0.25–4"),
   shakeStyle: z.enum(cameraShakeStyles).optional().describe("手持抖动风格：breath呼吸/walk步行/impact冲击"),
   easing: z.enum(cameraEasingKinds).optional().describe("电影缓动曲线：smooth/linear/easeIn/easeOut/easeOutExpo/cinematic"),
-  seconds: z.number().min(0.3).max(maxFilmSeconds).optional().describe("这个镜头几秒（不填按景别或台词估）"),
+  line: z.string().trim().max(300).optional().describe("镜头字幕，不生成声音"),
+};
+const stageShotSchema = z.looseObject({
+  ...stageShotFields,
+  who: z.string().trim().max(80).optional().describe("拍谁（人名）；不填=全景交代环境"),
+  side: z.string().trim().max(40).optional().describe("机位在人的哪边：正面/左侧/右侧/背面/过肩:对手名"),
+  seconds: z.number().min(0.3).max(maxFilmSeconds).optional().describe("本镜在成片中上画几秒（不填按景别估），不限制全片表演和单镜素材时长"),
   start: z.number().min(0).max(maxFilmSeconds).optional().describe("从成片第几秒开始（0–60秒，不填=接在上一个镜头后面）"),
-  line: z.string().trim().max(300).optional().describe("这个镜头里的台词，显示成字幕"),
-});
+}).refine(validShotHeight, heightConflict);
 
 const worldCameraMoveChoices = [
+  "follow",
   ...cameraMoveKinds,
   "pushIn",
   "pullReveal",
@@ -344,28 +358,19 @@ export const holodeckSchemas = {
   }),
   stageShots: z.object({
     auto: z.looseObject({
-      who: z.array(z.string().trim().min(1).max(80)).max(20).optional().describe("要拍的人名：两人=对话正反打，3到6人=群戏，一人=围着他拍，不填=自动挑走动的人"),
-      script: z.string().trim().max(6000).optional().describe("台词，每行“角色：台词”；按台词切到说话的人"),
+      who: z.array(z.string().trim().min(1).max(80)).max(20).optional().describe("要拍的人名：两人=正反打，3到6人=群戏，一人=围着他拍，不填=自动挑走动的人"),
+      script: z.string().trim().max(6000).optional().describe("仅无表演时按角色与可见动作起稿，不含台词。已有表演用who选人，不传script"),
       pace: z.union([z.number().finite().min(0.4).max(2.5), z.string().trim().max(10)]).optional().describe("节奏：快/正常/慢，或0.6–1.6"),
       seconds: z.number().min(2).max(maxFilmSeconds).optional().describe("成片精确总时长秒（2–60秒；用户指定多少秒就填多少秒，不填按表演时长）"),
     }).optional().describe("一键分镜"),
     shots: z.array(stageShotSchema).max(40).optional().describe("逐个摆镜头，按顺序接在成片后面"),
     edit: z.array(z.looseObject({
       shot: z.number().int().min(1).max(999).describe("第几镜（stageRead/结果里的镜号）"),
-      size: z.string().trim().max(20).optional(),
-      angle: z.string().trim().max(20).optional(),
-      move: z.string().trim().max(32).optional(),
-      movePreset: z.enum(cameraMovePresets).optional(),
-      composition: cameraCompositionSchema.optional(),
-      damping: z.number().finite().min(0).max(2).optional(),
-      shake: z.number().finite().min(0).max(1).optional(),
-      shakeRate: z.number().finite().min(0.25).max(4).optional(),
-      shakeStyle: z.enum(cameraShakeStyles).optional(),
-      easing: z.enum(cameraEasingKinds).optional(),
+      ...stageShotFields,
+      who: z.string().trim().max(80).optional().describe("仅move为跟拍时指定拍谁；省略沿用原跟踪对象"),
       seconds: z.number().min(0.2).max(maxFilmSeconds).optional().describe("改成几秒，后面的镜头跟着挪"),
       remove: z.boolean().optional().describe("true=删掉这一镜"),
-      line: z.string().trim().max(300).optional(),
-    })).max(40).optional().describe("按镜号改已有镜头"),
+    }).refine(validShotHeight, heightConflict)).max(40).optional().describe("按镜号改已有镜头"),
     format: z.string().trim().max(20).optional().describe("画幅：横屏/竖屏/宽银幕/4:3"),
     clear: z.boolean().optional().describe("true=先删掉所有旧镜头再摆"),
   }),
@@ -408,6 +413,7 @@ export const holodeckSchemas = {
     moves: z.array(z.strictObject({
       cameraId: identifier,
       shotId: identifier,
+      ...shotControls,
       move: z.enum(worldCameraMoveChoices).optional().describe("基础运镜或电影运镜原语：push/pull/pushIn/pullReveal/dollyZoom/whipPan/whipPanLeft/whipPanRight/overShoulder/steadicamFollow/craneUp/craneDown/arcOrbitLeft/arcOrbitRight/truckLeft/truckRight/panLeft/panRight/orbitLeft/orbitRight/zoomIn/clear"),
       movePreset: z.enum(cameraMovePresets).optional().describe("显式指定电影运镜原语预设（优先于基础 move）"),
       size: z.enum(shotSizeKinds).optional(),
@@ -418,7 +424,7 @@ export const holodeckSchemas = {
       shakeRate: z.number().finite().min(0.25).max(4).optional().describe("手持晃动频率倍数"),
       shakeStyle: z.enum(cameraShakeStyles).optional().describe("手持抖动风格：breath/walk/impact"),
       easing: z.enum(cameraEasingKinds).optional().describe("电影缓动曲线：smooth/linear/easeIn/easeOut/easeOutExpo/cinematic"),
-    }).refine(item => !!(item.move || item.movePreset || item.size || item.angle || item.composition || item.damping !== undefined || item.shake !== undefined || item.shakeRate !== undefined || item.shakeStyle || item.easing), "至少给一个运镜、景别、角度或电影构图/阻尼/手持/缓动参数")).max(64).optional().describe("给已有镜头段套电影运镜/景别/角度/构图/阻尼/手持/缓动：支持基础 move 与电影原语（dollyZoom希区柯克变焦/whipPan甩镜/pushIn慢推/pullReveal拉远揭示/overShoulder过肩三分/steadicamFollow斯坦尼康跟拍/craneUp|craneDown摇臂升降/arcOrbitLeft|arcOrbitRight大弧线环绕），并可叠加 composition 三分法与提前量、damping 临界阻尼、shakeStyle(breath/walk/impact) 与 easing(6种电影缓动)。按 program 的 number 找到 cameraId 和 shotId。先 size 后 angle 再 move/movePreset，最后应用构图与阻尼/手持/缓动覆盖"),
+    }).refine(validShotHeight, heightConflict).refine(item => !!(item.style || item.heightMode || item.heightKeys || item.height !== undefined || item.heightDelta !== undefined || item.move || item.movePreset || item.size || item.angle || item.composition || item.damping !== undefined || item.shake !== undefined || item.shakeRate !== undefined || item.shakeStyle || item.easing), "至少给一个运镜、景别、角度或电影构图/阻尼/手持/缓动参数")).max(64).optional().describe("给已有镜头段套电影运镜/景别/角度/构图/阻尼/手持/缓动：支持基础 move 与电影原语（dollyZoom希区柯克变焦/whipPan甩镜/pushIn慢推/pullReveal拉远揭示/overShoulder过肩三分/steadicamFollow斯坦尼康跟拍/craneUp|craneDown摇臂升降/arcOrbitLeft|arcOrbitRight大弧线环绕），并可叠加 composition 三分法与提前量、damping 临界阻尼、shakeStyle(breath/walk/impact) 与 easing(6种电影缓动)。按 program 的 number 找到 cameraId 和 shotId。先 size 后 angle 再 move/movePreset，最后应用构图与阻尼/手持/缓动覆盖"),
     format: z.enum(["16:9", "2.39:1", "1.85:1", "4:3", "9:16"]).optional().describe("成片画幅：16:9横屏（默认）、2.39:1电影宽银幕、1.85:1遮幅、4:3、9:16竖屏短剧。用户说竖屏、短剧、抖音、宽银幕时设置；先于coverage执行（竖屏分镜的全景会放宽焦段）"),
     syncEditorView: z.boolean().optional().describe("true=将新增/更新的首台参考机位或主视角机位的position/target/focalLength同步写入编辑器初始观察视角draft.view，使生成后第一眼即与参考图构图一致；false=不改draft.view。当场景首次新建机位或创建名为“参考机位”的机位且未显式传false时默认同步"),
   }).refine(value => !!(value.upsert?.length || value.remove?.length || value.folders || value.coverage || value.moves?.length || value.format), "至少提供upsert、remove、folders、coverage、moves或format之一"),
@@ -735,10 +741,12 @@ export function createHolodeckDraft(options: DraftOptions) {
       cast: `需要群演、NPC或新角色时用addAsset新增演员：有戏份、对话、近景/特写或互动表演的角色默认用骨骼人物assetId=riggedPerson（已内置平滑融合、防滑步、LookAt视线注视、微呼吸、手臂IK、白模身份色带与39个影视动作预设）；大场面背景群演、路人、NPC默认用轻量胶囊人assetId=person（头、身子、腿三段关节：能寻路走动线、停留、坐、蹲、跪、弯腰、点头、倒地，没有手臂，开销小）；也可用listAssets找场景里已有的人物/动物素材复用。胶囊人走move动线、停留，pose不能用动作库animation，motion只认hips、spine、chest、neck、head和左右大腿（身子、头、腿三段，没有手臂）。position给站位坐标（y写0即可，默认开着重力会自动落到地面），name按身份起（如“挑夫1”）；新增后用worldAnimate为它建轨道。一轮最多${maxLifeCast}个，只能新增人物或动物；updateObject/removeObject只能改本轮新增的演员，不能动已有物体。`,
       cameras: {
         tool: "worldCameras({upsert?,remove?,folders?,coverage?,moves?,format?}) + worldAutoDirect({beats?,pace?,enableReactionShots?,enableActionCuts?,duration?})：架设4~8台分工机位后用worldAutoDirect按电影剪辑语法自动在多机位间切镜成片；coverage一步排好基础分镜，moves支持套用新电影运镜原语与构图阻尼参数。先worldRead life读取cameras、film.program。",
-        camera: "{id,name,frame:{position,target,focalLength(12–200毫米),roll?(度)},shots?,track?}；frame只是镜头段以外时刻的取景，不进成片。",
-        shots: "成片时间秒（0=演绎开始）：{id,start,end(≥start+0.2),frame,path?,keys?,easing?:'smooth'|'linear'|'easeIn'|'easeOut'|'easeOutExpo'|'cinematic',movePreset?:'pushIn'|'pullReveal'|'dollyZoom'|'arcOrbitLeft'|'arcOrbitRight'|'whipPanLeft'|'whipPanRight'|'craneUp'|'craneDown'|'steadicamFollow'|'overShoulder',composition?:{offsetX?,offsetY?,headroom?,leadRoom?},damping?(0–2秒临界阻尼),shake?(0–1手持晃动),shakeRate?(0.25–4),shakeStyle?:'breath'|'walk'|'impact',track?,front?,note?}。同一机位镜头段按时间排列、互不重叠；只有镜头段覆盖的时刻机位才上成片，空档黑场；几台机位重叠时front大的上画。切镜就是相邻时间放不同机位的镜头段。",
-        path: "机位轨迹锚点（2–256个）世界坐标{x,y,z}，只管位置；机位沿穿过锚点的平滑曲线走完这段镜头，frame.position应等于第一个锚点。推拉移升降环绕用锚点表达，朝向和焦段的变化写在keys里。",
-        keys: "镜头关键点（≤64个，按at排序）{id,at(0–1，这段镜头里的时间进度),focal(12–200毫米),pan,tilt,roll(度，−1440–1440，相对机位看向注视点的原朝向：pan左右转、tilt抬低头、roll绕镜头翻滚)}。曲线平滑穿过各关键点，焦段按倍率过渡；第一个关键点不在0时，0处取frame的焦段与原朝向，最后一个关键点之后保持不变。roll:360是整圈翻滚、720两圈；tilt超过90到360是翻跟头；pan:360原地转一圈。变焦就是不同关键点给不同focal；希区柯克变焦可直接用movePreset='dollyZoom'自动实时同步焦段与推拉距离。",
+        camera: "{id,name,frame:{position,target,focalLength(12–200毫米),roll?(度)},shots?,track?}；机位无镜头段时用frame监看。单镜全片监看时，普通镜头段外保持首尾画面和跟踪，手拍按全片时间采样；上成片仍只看剪辑区间。",
+        shots: "成片时间秒（0=演绎开始）：{id,start,end(≥start+0.2),frame,recording?,height?,heightMode?,style?,path?,keys?,easing?:'smooth'|'linear'|'easeIn'|'easeOut'|'easeOutExpo'|'cinematic',movePreset?:'pushIn'|'pullReveal'|'dollyZoom'|'arcOrbitLeft'|'arcOrbitRight'|'whipPanLeft'|'whipPanRight'|'craneUp'|'craneDown'|'steadicamFollow'|'overShoulder',composition?:{offsetX?,offsetY?,headroom?,leadRoom?},damping?(0–2秒临界阻尼),shake?(0–1手持晃动),shakeRate?(0.25–4),shakeStyle?:'breath'|'walk'|'impact',track?,front?,note?}。同一机位镜头段按时间排列、互不重叠；只有镜头段覆盖的时刻机位才上成片，空档黑场；几台机位重叠时front大的上画。切镜就是相邻时间放不同机位的镜头段。",
+        recording: "手拍完整取景数组{time,position,target,focalLength,roll?}，time从成片起点算秒，严格递增，剪辑段移动或变速不改它。不叠加path、keys、跟踪或定高；升降用moves的heightDelta，勿重建采样。",
+        height: "height为离地米数，heightMode为target保持目标（默认）或direction保持朝向。moves中用height定高、heightKeys:[{at,height}]替换机高曲线、heightDelta相对升降整轨。style为standard标准、handheld手持或steadicam斯坦尼康。",
+        path: "机位轨迹锚点（2–256个）世界坐标{x,y,z}，只管位置；机位沿穿过锚点的平滑曲线走完这段镜头，frame.position应等于第一个锚点。推拉移环绕用锚点表达；离地机高、朝向和焦段的变化写在keys里。",
+        keys: "镜头关键点（≤64个，按at排序）{id,at(0–1，这段镜头里的时间进度),focal(12–200毫米),pan,tilt,roll(度，−1440–1440，相对机位看向注视点的原朝向：pan左右转、tilt抬低头、roll绕镜头翻滚),height?(离地米，仅指定机高的点参与机高插值)}。曲线平滑穿过各关键点，焦段按倍率过渡；第一个关键点不在0时，0处取frame的焦段与原朝向，最后一个关键点之后保持不变。roll:360是整圈翻滚、720两圈；tilt超过90到360是翻跟头；pan:360原地转一圈。变焦就是不同关键点给不同focal；希区柯克变焦=path向主体推近的同时，关键点focal按机位到主体距离成比例减小（拉远则增大）。",
         track: "点跟踪{objectId?,point,mode:'aim'|'follow',smooth?(0–3秒),deadzone?(0–30度),limit?(5–180度),stabilize?(0–1防抖)}。有objectId时point是该物体本地坐标（人物头部约{x:0,y:1.6,z:0}），没有时是世界坐标定点。镜头段自己的track优先于机位的track，同一机位不同镜头段可跟不同目标。",
         folders: "{id,name,collapsed?,items:['camera:<机位id>'|'track:<动线id>']}",
       },
@@ -755,7 +763,7 @@ export function createHolodeckDraft(options: DraftOptions) {
         actorTrigger: "导航人物move/pose不支持trigger；乘坐摆拍人物可使用controller=object的attach及同轨pose，按start同时排期。",
         objectLoop: "controller=object不支持轨道loop=true；坐姿保持使用相应pose源时间；所有动线固定为开放路径，到末点结束，不循环。",
         actorKinds: { move: { points: "至少两个世界坐标[x,y,z]，y为落脚面顶面高度（楼板、平台、踏步，不是楼下地形）", traversal: ["auto", "walk", "crouch", "jump", "climb", "vault"] }, pose: { motion: "真实关节关键帧", animation: "仅使用实际动作库返回的id", action: "兼容基础动作", target: "仅面向目标，不执行目标交互" } },
-        objectKinds: { controller: "object", transform: "整个主体相对接受态的position/rotation/scale关键帧；pivot为根局部轴心，不改编辑初态。", attach: "直接附着真实targetId，position/rotation为目标根局部偏移。无bone可将已有骨骼人物摆入真实座椅；bone仅用于附着真实目标骨骼，拾物仍须接触验证。", pose: "controller=object也支持已有riggedPerson的动画库或motion骨骼姿态，可与attach同时播放，控制坐姿和交谈。" },
+        objectKinds: { controller: "object", transform: "整个主体相对接受态的position/rotation/scale关键帧；pivot为根局部轴心，不改编辑初态。", attach: "直接附着真实targetId，position/rotation为目标根局部偏移。无bone可将已有骨骼人物摆入真实座椅；bone仅用于附着真实目标骨骼，拾物仍须接触验证。", pose: "controller=object也支持已有riggedPerson的动画库或motion骨骼姿态，可与attach同时播放，控制坐姿和手势。" },
         trigger: "跨物件开门/拾物用真实源片段trigger，start仅为实际开始后的延迟。原地乘坐attach、同轨pose及本体effect直接按start排期，无需trigger。",
         embeddedParts: "常规part变换暂不可播放；爆炸effect可按真实effectParts飞散既有部件。座位位置读取readModelParts，门开合仍需独立物件。",
       },
@@ -782,7 +790,7 @@ export function createHolodeckDraft(options: DraftOptions) {
       tracks: tracks.map(({ scenarioId, ...track }) => ({ ...track, clips: getPerformanceClips(track, draft.objects.find(object => object.id === track.objectId)!) })),
       cameras: lifeCameras,
       timeline: draft.timeline ?? {},
-      film: { format: draft.film?.format ?? "16:9", seconds: lifeFilmSeconds, program: numberedProgram(lifeCameras, lifeFilmSeconds, draft.objects, getRouteAxes(draft)), note: "成片时间0秒=演绎开始；只有镜头段覆盖的时刻才有画面，空档为黑场；白模预演总时长上限60秒" },
+      film: { format: draft.film?.format ?? "16:9", seconds: lifeFilmSeconds, fullSeconds: getFullFilmSeconds(draft), program: numberedProgram(lifeCameras, lifeFilmSeconds, draft.objects, getRouteAxes(draft)), note: "成片时间0秒=演绎开始；仅剪辑成片的空档为黑场，单镜素材沿用全片表演时间线；白模预演总时长上限60秒" },
       objects: draft.objects.filter(object => object.visible).map(object => ({ id: object.id, name: object.name, assetId: object.asset.id, shape: object.asset.shape, rig: object.asset.shape === "riggedPerson" ? "riggedPerson" : undefined, at: [object.position.x, object.position.y, object.position.z], rotation: object.rotation, scale: object.scale, kind: object.asset.itemType, editableParts: !!(object.asset.model || object.asset.recipe || object.asset.blueprint), effectParts: effectParts.get(object.id), ...(object.navigation ? { route: object.navigation } : {}) })),
       objectGroups: draft.objectGroups ?? [],
       capabilities: lifeCapabilities(),
@@ -1047,29 +1055,30 @@ export function createHolodeckDraft(options: DraftOptions) {
   });
 
   // ACT: 机位与镜头段：按id整体新增/替换或删除机位，附带时间轴分组；草稿里实时预览，宿主统一校验。
-  const cameraMovePresetSet = new Set<string>(cameraMovePresets);
-  const worldCameras = tool("worldCameras", "新增、整体替换或删除机位（含精确frame:{position,target,focalLength,roll}、镜头段shots、轨迹锚点、镜头关键点、电影运镜原语movePreset、三分法与提前量composition、临界阻尼damping、三类手持shakeStyle、6种电影缓动easing、点跟踪与成片优先级），可设画幅format并可选syncEditorView将参考机位同步为编辑器初始视角draft.view。多机位架设后可调用worldAutoDirect按电影剪辑语法自动切镜成片；按参考图反推精准机位、焦段和构图时直接用upsert创建“参考机位 1”并设syncEditorView:true。用户说“第N镜”指成片program里number=N的那段（和界面时间轴成片行、导出的镜头表同一套镜号），按它的cameraId和shotId修改。先worldRead读取现状；upsert给完整机位对象，未列出的机位保持不变。", holodeckSchemas.worldCameras, ({ upsert, remove, folders, coverage, moves, format, syncEditorView }) => {
-    requireRead();
+  function coverageView(document: SceneDocument) {
+    const { view } = document;
+    return { position: { ...view.position }, target: { ...view.target }, focalLength: getCameraFocalLength(view.fov ?? 50, filmFormats[document.film?.format ?? "16:9"]) };
+  }
+  function planCameras(draft: SceneDocument, { upsert, remove, folders, coverage, moves, format, syncEditorView }: z.output<typeof holodeckSchemas.worldCameras>) {
     const hadCameras = (draft.cameras ?? []).length > 0;
     let cameras = [...(draft.cameras ?? [])];
     const film = format ? { ...draft.film, format } : draft.film;
-    if (format) setFilmFormat(format);
-    let talking: ReturnType<typeof withTalkClips>;
+    let staged: ReturnType<typeof applySceneCoverage>["staged"];
     let castObjects: SceneObject[] | undefined, castNames: string[] = [];
     if (coverage) {
       const view = draft.view;
-      // 按剧本分镜但没给够说话的人：按台词里的角色名找人，找不到的新建骨骼人物站好位（和界面同一套规则，只是不做射线检查）。
+      // 仅首次起稿可按剧本选角和排走位。已有轨道（包括静态姿势）时，补拍不能借分镜增人或写入表演。
+      const script = coverage.script && !getPerformanceTracks(draft.life, draft.objects, draft.objectGroups).length ? coverage.script : undefined;
       let subjectIds = coverage.subjectIds;
       const rigged = assets.get("riggedPerson");
-      if (coverage.script && (subjectIds?.length ?? 0) < 2 && rigged) {
-        const cast = castSpeakers({ ...draft, cameras }, coverage.script, { x: view.target.x, z: view.target.z }, rigged);
+      if (script && !subjectIds?.length && rigged) {
+        const cast = castSpeakers({ ...draft, cameras }, script, { x: view.target.x, z: view.target.z }, rigged);
         if (cast) { castObjects = cast.document.objects; subjectIds = cast.ids; castNames = cast.created; }
       }
-      const base = { ...draft, cameras, ...(castObjects ? { objects: castObjects } : {}) };
-      const result = applySceneCoverage(base, { view: { position: { ...view.position }, target: { ...view.target }, focalLength: getCameraFocalLength(view.fov ?? 50, 16 / 9) }, subjectIds, duration: coverage.seconds, script: coverage.script, pace: coverage.pace, createId: () => crypto.randomUUID() });
+      const base = { ...draft, cameras, ...(film ? { film } : {}), ...(castObjects ? { objects: castObjects } : {}) };
+      const result = applySceneCoverage(base, { view: coverageView(base), subjectIds, duration: coverage.seconds, script, pace: coverage.pace, createId: () => crypto.randomUUID() });
       cameras = result.cameras;
-      // 按对白分镜时说台词的骨骼人物配交谈动作（和界面同一套）。
-      if (coverage.script) { const spoken = withTalkClips({ ...base, cameras }, result.created); talking = withStageMoves({ ...base, ...(spoken ?? {}), cameras }, result.created, coverage.script) ?? spoken; }
+      staged = result.staged;
     }
     for (const id of remove ?? []) {
       if (!cameras.some(camera => camera.id === id)) throw new Error("要删除的机位不存在：" + id);
@@ -1089,26 +1098,14 @@ export function createHolodeckDraft(options: DraftOptions) {
       const camera = cameras[index];
       const shot = camera?.shots?.find(entry => entry.id === item.shotId);
       if (!camera || !shot) throw new Error(`镜头段不存在：${item.cameraId}/${item.shotId}，先worldRead life看film.program`);
-      const subject = draft.objects.find(object => object.id === (shot.track ?? camera.track)?.objectId);
+      const subject = (castObjects ?? draft.objects).find(object => object.id === (shot.track ?? camera.track)?.objectId);
       const height = subject ? (measureAssetFootprint(subject.asset)?.height ?? 1.75) * subject.scale.y : 1.75;
       cameras[index] = updateCameraTake(camera, item.shotId, take => {
-        let next = item.size ? applyTakeSize(take, item.size, height) : take;
-        if (item.angle) next = applyTakeAngle(next, item.angle);
-        const rawPreset = item.movePreset ?? (item.move === "whipPan" ? "whipPanRight" : item.move && cameraMovePresetSet.has(item.move) ? item.move : undefined);
-        if (rawPreset) {
-          next = applyTakeMovePreset(next, rawPreset as CameraMovePreset, () => crypto.randomUUID());
-        } else if (item.move) {
-          next = applyTakeMove(next, item.move as (typeof cameraMoveKinds)[number], () => crypto.randomUUID());
-        }
-        return {
-          ...next,
-          ...(item.composition ? { composition: { ...next.composition, ...item.composition } } : {}),
-          ...(item.damping !== undefined ? { damping: item.damping } : {}),
-          ...(item.shake !== undefined ? { shake: item.shake } : {}),
-          ...(item.shakeRate !== undefined ? { shakeRate: item.shakeRate } : {}),
-          ...(item.shakeStyle ? { shakeStyle: item.shakeStyle } : {}),
-          ...(item.easing ? { easing: item.easing } : {}),
-        };
+        const sized = item.size ? applyTakeSize(take, item.size, height) : take;
+        const angled = item.angle ? applyTakeAngle(sized, item.angle) : sized;
+        const move = item.movePreset ?? (item.move === "whipPan" ? "whipPanRight" : item.move);
+        const next = applyShotControls(angled, item, move, () => crypto.randomUUID(), camera.track);
+        return applyShotCinematicOverrides(next, item);
       });
     }
     if (cameras.length > 24) throw new Error("机位最多24个");
@@ -1128,24 +1125,43 @@ export function createHolodeckDraft(options: DraftOptions) {
       const fov = Math.round(Math.min(120, Math.max(10, getCameraFov(syncTarget.frame.focalLength, aspect))) * 100) / 100;
       nextView = { position: clone(syncTarget.frame.position), target: clone(syncTarget.frame.target), fov };
     }
-    const timeline = folders ? (folders.length ? { ...draft.timeline, folders } : undefined) : talking?.timeline ?? draft.timeline;
+    const timeline = folders ? (folders.length ? { ...draft.timeline, folders } : undefined) : staged?.timeline ?? draft.timeline;
     const { timeline: _timeline, cameras: _cameras, ...rest } = draft;
-    commit({ ...rest, ...(nextView ? { view: nextView } : {}), ...(castObjects ? { objects: castObjects } : {}), ...(talking?.life ? { life: talking.life } : {}), ...(film ? { film } : {}), ...(cameras.length ? { cameras } : {}), ...(timeline ? { timeline } : {}) });
+    const document: SceneDocument = { ...rest, ...(nextView ? { view: nextView } : {}), ...(castObjects ? { objects: castObjects } : {}), ...(staged?.life ? { life: staged.life } : {}), ...(film ? { film } : {}), ...(cameras.length ? { cameras } : {}), ...(timeline ? { timeline } : {}) };
+    return { document, cameras, nextView, castNames };
+  }
+
+  const worldCameras = tool("worldCameras", "新增、整体替换或删除机位（含精确frame:{position,target,focalLength,roll}、镜头段shots、轨迹锚点、镜头关键点、跟踪、手拍录制、成片优先级）。局部修改用moves，支持height定高、heightDelta整轨相对升降、heightKeys机高曲线、heightMode、style摄影风格；手拍升降只用heightDelta。可设画幅format并可选syncEditorView将参考机位同步为编辑器初始视角draft.view。用户要“分镜/拍成片/给这场戏排镜头/正反打”时优先用coverage一步排好；按参考图反推精准机位、焦段和构图时直接用upsert创建“参考机位 1”并设syncEditorView:true。用户说“第N镜”指成片program里number=N的那段（和界面时间轴成片行、导出的镜头表同一套镜号），按它的cameraId和shotId修改。先worldRead读取现状；upsert给完整机位对象，未列出的机位保持不变。", holodeckSchemas.worldCameras, args => {
+    requireRead();
+    const { document, cameras, nextView, castNames } = planCameras(draft, args);
+    commit(document);
     const shotsDuration = getCamerasDuration(cameras);
     const seconds = Math.min(maxFilmSeconds, shotsDuration > 0 ? shotsDuration : minFilmSeconds);
-    return { revision: revision(), cameras: cameras.map(camera => ({ id: camera.id, name: camera.name, shots: (camera.shots ?? []).map(shot => ({ id: shot.id, start: shot.start, end: shot.end, path: shot.path?.length ?? 0, track: shot.track?.objectId ?? (shot.track ? "point" : undefined) })) })), program: numberedProgram(cameras, seconds, draft.objects, getRouteAxes(draft)), ...(nextView ? { viewSynced: true, view: nextView } : {}), applied: false, ...(castNames.length ? { castCreated: castNames, castNote: "按台词新建了这些骨骼人物并站好位，需要调整站位用updateObject" } : {}) };
+    return { revision: revision(), cameras: cameras.map(camera => ({ id: camera.id, name: camera.name, shots: (camera.shots ?? []).map(shot => ({ id: shot.id, start: shot.start, end: shot.end, path: shot.path?.length ?? 0, track: shot.track?.objectId ?? (shot.track ? "point" : undefined) })) })), program: numberedProgram(cameras, seconds, draft.objects, getRouteAxes(draft)), ...(nextView ? { viewSynced: true, view: nextView } : {}), applied: false, ...(castNames.length ? { castCreated: castNames, castNote: "按剧本新建了这些骨骼人物并站好位，需要调整站位用updateObject" } : {}) };
   }, normalizeWorldCamerasArgs);
 
   // ---------- 导演工具：弱模型也能用的演绎与镜头“技能” ----------
-  function programRows() {
-    const cameras = draft.cameras ?? [];
+  async function readStageGeometry(signal?: AbortSignal) {
+    const current = revision();
+    const geometry = await options.stageGeometry?.(draft, signal);
+    signal?.throwIfAborted();
+    requireCurrent(current);
+    return geometry;
+  }
+  function describeProgram(rows: ReturnType<typeof numberedProgram>, geometry?: StageGeometry) {
+    const brief = describeStage(draft, rows, geometry);
+    brief.shots = brief.shots.map((line, index) => rows[index]?.controls ? `${line} · ${rows[index]!.controls}` : line);
+    return brief;
+  }
+  async function stageBrief(signal?: AbortSignal) {
+    const geometry = await readStageGeometry(signal);
+    return describeProgram(programRows(), geometry);
+  }
+  function programRows(document = draft) {
+    const cameras = document.cameras ?? [];
     const shotsDuration = getCamerasDuration(cameras);
     const seconds = Math.min(maxFilmSeconds, shotsDuration > 0 ? shotsDuration : minFilmSeconds);
-    return cameras.length ? numberedProgram(cameras, seconds, draft.objects, getRouteAxes(draft), (id, time) => stagePoseAt(draft, id, time)?.at) : [];
-  }
-  function commitCameras(cameras: SceneCamera[]) {
-    if (cameras.length > 24) throw new Error("机位最多24个，请先用clear清掉旧镜头或少摆几个");
-    commit({ ...draft, cameras });
+    return cameras.length ? numberedProgram(cameras, seconds, document.objects, getRouteAxes(document), (id, time) => stagePoseAt(document, id, time)?.at) : [];
   }
   const pick = (item: Record<string, unknown>, ...keys: string[]) => { for (const key of keys) if (item[key] !== undefined && item[key] !== null && item[key] !== "") return item[key]; return undefined; };
   const text = (value: unknown) => typeof value === "string" ? value : typeof value === "number" ? String(value) : undefined;
@@ -1156,7 +1172,6 @@ export function createHolodeckDraft(options: DraftOptions) {
       who: text(pick(item, "who", "name", "actor", "character", "role", "subject")) ?? "",
       do: text(pick(item, "do", "action", "verb", "act", "type", "motion")) ?? "",
       ...(Array.isArray(to) ? { to: to.map(Number) } : text(to) ? { to: text(to)! } : {}),
-      ...(text(pick(item, "line", "text", "say", "dialogue", "content", "words")) ? { line: text(pick(item, "line", "text", "say", "dialogue", "content", "words"))! } : {}),
       ...(number(pick(item, "seconds", "duration", "time", "length")) !== undefined ? { seconds: number(pick(item, "seconds", "duration", "time", "length"))! } : {}),
       ...(pick(item, "with", "together", "simultaneous", "parallel", "same") === true ? { with: true } : {}),
       ...(number(pick(item, "at", "start", "startAt", "begin")) !== undefined ? { at: number(pick(item, "at", "start", "startAt", "begin"))! } : {}),
@@ -1173,11 +1188,12 @@ export function createHolodeckDraft(options: DraftOptions) {
     if (blocked.length) return "预演发现走不通：" + blocked.slice(0, 6).map(track => `${track.name ?? track.trackId}（${track.blocked}）`).join("；") + "。多半是去处被家具挡住或太挤：给这个人换个去处（to写旁边的物体名或[x,z]坐标）再stageAct一次。";
     return report.allCompleted ? `预演通过：${report.tracks.length}个人都演完了。` : `预演到${report.sampledRange.to.toFixed(1)}秒${report.stopReason === "wallTimeBudget" ? "（场景大、戏长，预演计算用完预算就停在这里）" : ""}，${report.tracks.filter(track => track.completed).length}/${report.tracks.length}个人演完，后面的没有验证。`;
   }
-  const stageRead = tool("stageRead", "看舞台（演绎、摆镜头前先调用一次）：用名字列出场景里的人（在哪、朝哪、正在做什么）、能当走位目标的物件、已有镜头（第N镜）。之后stageAct、stageShots都直接用这里的名字，不用ID、不用算坐标。", holodeckSchemas.stageRead, () => {
+  const stageRead = tool("stageRead", "看舞台（演绎、摆镜头前先调用一次）：用名字列出场景里的人（在哪、朝哪、正在做什么）、能当走位目标的物件、已有镜头（第N镜）。之后stageAct、stageShots都直接用这里的名字，不用ID、不用算坐标。", holodeckSchemas.stageRead, async (_args, signal) => {
+    const brief = await stageBrief(signal);
     read = true;
-    return { revision: revision(), ...describeStage(draft, programRows(), options.stageGeometry?.()) };
+    return { revision: revision(), ...brief };
   });
-  const stageAct = tool("stageAct", `安排表演（首选）：用名字说“谁、做什么、去哪/对谁”，坐标、时长、动作库、寻路、坐到椅子上、胶囊人换骨骼人物、预演全部自动完成。主角/有戏份/对话/互动角色默认骨骼人物（内置39个影视表演动作、动作平滑融合、防滑步、LookAt视线注视、微呼吸、手臂IK与身份色带）。actions按顺序一条接一条发生；with:true=和上一条同时开始；同一个人总是做完一条再做下一条。do可用：移动 走到/跑到/冲到/蹲行到/飞身到（轻功上房翻墙）/开到（车辆）/离开/拔腿逃跑/蹲伏潜行；绕圈 绕圈/绕圈跑（to写绕着谁或哪件东西）；说话 交谈（line写台词，to写对谁说）；姿势 坐下（to写椅子、凳子、沙发或桌子名就坐到空座位）/起身/站着/蹲下/跪下/倒地/抱臂/看向/停下；影视高频表演动作（39个预设） 挥手/招手/挥手招呼/鞠躬/鞠躬行礼/抱拳/点头/倾听点头/摇头/指向/指责/对峙/震惊后退/拍桌/推门/递物/举杯/搀扶/回眸/警戒观察/出拳/拔械/挥砍/格挡/中招踉跄/拥抱/摊手无奈/沉思踱步/托腮思考/鼓掌/捂脸/捂脸崩溃/耸肩/举手/双臂展开/开枪（to写打谁）；动作 拾取/伸手/推/起跳/翻滚/攀爬/吃喝/开箱/干活；物体效果 起火/冒烟/爆炸（who写物体名）。场景里没有的角色先放cast里新建；已在场的角色直接用他的名字。用户要求用胶囊人就给capsule:true。keep:true=保留原有表演从结尾接着排。返回done、skipped、rehearsal。`, holodeckSchemas.stageAct, async (args, signal) => {
+  const stageAct = tool("stageAct", `安排表演（首选）：用名字说“谁、做什么、去哪/对谁”，坐标、时长、动作库、寻路、坐到椅子上、胶囊人换骨骼人物、预演全部自动完成。主角/有戏份/对话/互动角色默认骨骼人物（内置39个影视表演动作、动作平滑融合、防滑步、LookAt视线注视、微呼吸、手臂IK与身份色带）。actions按顺序一条接一条发生；with:true=和上一条同时开始；同一个人总是做完一条再做下一条。do可用：移动 走到/跑到/冲到/蹲行到/飞身到（轻功上房翻墙）/开到（车辆）/离开/拔腿逃跑/蹲伏潜行；绕圈 绕圈/绕圈跑（to写绕着谁或哪件东西）；说话 交谈（line写台词，to写对谁说）；姿势 坐下（to写椅子、凳子、沙发或桌子名就坐到空座位）/起身/站着/蹲下/跪下/倒地/抱臂/看向/停下；影视高频表演动作（39个预设） 挥手/招手/挥手招呼/鞠躬/鞠躬行礼/抱拳/点头/倾听点头/摇头/指向/指责/对峙/震惊后退/拍桌/推门/递物/举杯/搀扶/回眸/警戒观察/出拳/拔械/挥砍/格挡/中招踉跄/拥抱/摊手无奈/沉思踱步/托腮思考/鼓掌/捂脸/捂脸崩溃/耸肩/举手/双臂展开/开枪（to写打谁）；动作 拾取/伸手/推/起跳/翻滚/攀爬/吃喝/开箱/干活；物体效果 起火/冒烟/爆炸（who写物体名）。场景里没有的角色先放cast里新建；已经在场的角色直接用他的名字，不要换个名字再建一个。胶囊人有头、身子、腿三段关节，坐下、蹲、跪、倒地、点头、摇头、鞠躬自己就能做；用户要求用胶囊人就给capsule:true：全程保持胶囊人（之前被换成骨骼人物的会换回来），挥手、开枪这类手上的动作做成朝对方身子一倾。默认把提到的人整个重新安排；keep:true=保留原有表演，从现有演绎的结尾接着往下排（整场剧本一次最多150条，再长就分两次，后半段加keep:true）。返回done（实际安排）、skipped（没做成的原因）、rehearsal（预演结果）。`, holodeckSchemas.stageAct, async (args, signal) => {
     read = true;
     const input: StageActInput = {
       ...(args.cast?.length ? { cast: args.cast.map(member => ({ name: member.name, ...(member.role ? { role: member.role } : {}), ...(member.near ? { near: member.near } : {}), ...(member.at ? { at: member.at } : {}) })) } : {}),
@@ -1187,20 +1203,19 @@ export function createHolodeckDraft(options: DraftOptions) {
       ...(args.capsule ?? options.capsule ? { capsule: true } : {}),
     };
     const base = draft;
-    const geometry = options.stageGeometry?.();
+    const geometry = await readStageGeometry(signal);
     const plan = (forceObject?: ReadonlySet<string>) => planStageActs(base, input, { rigged: assets.get("riggedPerson"), capsule: assets.get("person"), createId: () => crypto.randomUUID(), maxCast: maxLifeCast, ...(forceObject ? { forceObject } : {}), ...(geometry ? { geometry } : {}) });
     let result = plan();
+    const report: { done: string[]; removed?: string[]; created?: string[]; upgraded?: string[]; notes?: string[]; skipped?: string[] } = { done: result.done, ...(result.removed.length ? { removed: result.removed } : {}), ...(result.created.length ? { created: result.created } : {}), ...(result.upgraded.length ? { upgraded: result.upgraded } : {}), ...(result.notes.length ? { notes: result.notes } : {}), ...(result.skipped.length ? { skipped: result.skipped } : {}) };
+    if (!result.changedTrackIds.length && !result.removed.length) return { ok: false, ...report, verbs: stageVerbNames.join("、"), hint: "一条都没安排成：按skipped里的原因改参数再调用（人名、物体名用stageRead列出的name）。" };
+    commit(result.document);
     if (result.changedTrackIds.length) {
       stageActUsed = true;
       for (const action of input.actions) {
         if (!action.who || /们$|全部|所有|大家/.test(action.who)) continue;
         if (!stagedActors.includes(action.who)) stagedActors.push(action.who);
-        if (action.line && /说|谈|话|喊|问|答|吵|劝|念|台词|talk|say/i.test(action.do)) stagedLines.push({ who: action.who, line: action.line });
       }
     }
-    const report: { done: string[]; removed?: string[]; created?: string[]; upgraded?: string[]; notes?: string[]; skipped?: string[] } = { done: result.done, ...(result.removed.length ? { removed: result.removed } : {}), ...(result.created.length ? { created: result.created } : {}), ...(result.upgraded.length ? { upgraded: result.upgraded } : {}), ...(result.notes.length ? { notes: result.notes } : {}), ...(result.skipped.length ? { skipped: result.skipped } : {}) };
-    if (!result.changedTrackIds.length && !result.removed.length) return { ok: false, ...report, verbs: stageVerbNames.join("、"), hint: "一条都没安排成：按skipped里的原因改参数再调用（人名、物体名用stageRead列出的name）。" };
-    commit(result.document);
     let rehearsal: string | undefined;
     if (worldRehearse && result.changedTrackIds.length) {
       try {
@@ -1228,7 +1243,7 @@ export function createHolodeckDraft(options: DraftOptions) {
             const object = draft.objects.find(item => item.id === id);
             const target = track && object ? getPerformanceClips(track, object).filter(clip => clip.kind === "move" && clip.enabled !== false).at(-1) : undefined;
             const last = target?.kind === "move" ? target.points.at(-1) : undefined;
-            try { return object && last ? diagnoseWalk(draft, { x: object.position.x, z: object.position.z }, { x: last[0]!, z: last[2]! }, options.stageGeometry?.()) : undefined; } catch { return undefined; }
+            try { return object && last ? diagnoseWalk(draft, { x: object.position.x, z: object.position.z }, { x: last[0]!, z: last[2]! }, geometry) : undefined; } catch { return undefined; }
           });
           report.notes = [...new Set([...(report.notes ?? []), ...names.map((name, index) => reasons[index] ? `${name}的导航走不到：${reasons[index]}。这次已改成按算好的路线直接走过去，照样能到` : `${name}的导航走不通（去处太挤或被家具挡住），已改成按算好的路线直接走过去，照样能到`)])];
           report.done = retry.done;
@@ -1237,121 +1252,97 @@ export function createHolodeckDraft(options: DraftOptions) {
         rehearsal = checked.success ? summarizeRehearsal(checked.data) : undefined;
       } catch (error) { signal?.throwIfAborted(); rehearsal = "预演没有跑完：" + (error instanceof Error ? error.message : String(error)).slice(0, 300); }
     }
-    return { ok: true, ...report, performanceSeconds: result.seconds, ...(rehearsal ? { rehearsal } : {}), next: (draft.cameras?.length ? "已有镜头可能没覆盖新的表演：需要时用stageShots重新分镜（auto）或接着加镜头（shots）。" : "要拍成片就调用stageShots（最省事：auto一键分镜）。") + "要改某人的动作，再对这个人调用一次stageAct。" };
+    return { ok: true, ...report, performanceSeconds: result.seconds, ...(rehearsal ? { rehearsal } : {}), next: draft.cameras?.some(camera => camera.enabled !== false && camera.shots?.length) ? "已有镜头，仅在用户要求改剪辑或补拍时用stageShots.edit或shots。" : "要拍成片就调用stageShots（可用auto一键分镜）。" };
   }, normalizeStageActArgs);
-  // 兜底：本轮安排了表演却没摆镜头、场景里也没有镜头时，交付前按刚才的表演自动一键分镜（有台词按台词切），弱模型忘了第二步也有成片可看。
-  let stageActUsed = false, stageShotsUsed = false, autoCoverageNote = "";
-  const stagedActors: string[] = [], stagedLines: { who: string; line: string }[] = [];
-  async function autoCoverage() {
-    if (!stageActUsed || stageShotsUsed || draft.cameras?.length) return;
+  // 只有取景框的勘景机位不参与成片；明确清空镜头时不自动补镜。
+  let stageActUsed = false, clearedShots = false, autoCoverageNote = "";
+  const stagedActors: string[] = [];
+  async function autoCoverage(signal?: AbortSignal) {
+    if (!stageActUsed || clearedShots || draft.cameras?.some(camera => camera.enabled !== false && camera.shots?.length)) return;
     const labels = stageLabels(draft);
-    const exists = (name: string) => !!resolveStageRef(draft, name, { kind: "actor", labels });
-    const speakers = [...new Set(stagedLines.map(item => item.who))].filter(exists);
-    const who = (speakers.length >= 2 ? speakers : stagedActors.filter(exists)).slice(0, 6);
-    const script = speakers.length >= 2 ? stagedLines.filter(item => speakers.includes(item.who)).map(item => `${item.who}：${item.line}`).join("\n") : undefined;
+    const who = stagedActors.filter(name => resolveStageRef(draft, name, { kind: "actor", labels })).slice(0, 6);
     try {
-      await stageShots.execute({ auto: { ...(who.length ? { who } : {}), ...(script ? { script } : {}) } });
-      autoCoverageNote = script ? "没有镜头，已按台词自动分镜。" : "没有镜头，已按表演自动一键分镜。";
-    } catch { /* 分镜不了（比如没有人）就保留表演，不影响交付 */ }
+      const result = await stageShots.execute({ auto: who.length ? { who } : {} }, signal) as { ok: boolean; notes?: string[] };
+      autoCoverageNote = result.ok && programRows().length ? "已按表演自动分镜。" : `已保留表演，自动分镜未完成：${result.notes?.join("；") || "没有可播放的镜头段"}`;
+    } catch (error) {
+      signal?.throwIfAborted();
+      autoCoverageNote = "已保留表演，自动分镜未完成：" + (error instanceof Error ? error.message : String(error)).slice(0, 300);
+    }
   }
-  function extractShotCinematicOptions(value: Record<string, unknown>): StageShotCinematicOptions {
-    const parsedComposition = value.composition !== undefined ? cameraCompositionSchema.safeParse(value.composition) : undefined;
-    const damping = number(value.damping);
-    const shake = number(value.shake);
-    const shakeRate = number(value.shakeRate);
-    const shakeStyle = typeof value.shakeStyle === "string" && (cameraShakeStyles as readonly string[]).includes(value.shakeStyle) ? value.shakeStyle as CameraShakeStyle : undefined;
-    const easing = typeof value.easing === "string" && (cameraEasingKinds as readonly string[]).includes(value.easing) ? value.easing as CameraEasing : undefined;
-    const movePreset = typeof value.movePreset === "string" && (cameraMovePresets as readonly string[]).includes(value.movePreset) ? value.movePreset as CameraMovePreset : undefined;
-    return {
-      ...(parsedComposition?.success ? { composition: parsedComposition.data } : {}),
-      ...(damping !== undefined && damping >= 0 && damping <= 2 ? { damping } : {}),
-      ...(shake !== undefined && shake >= 0 && shake <= 1 ? { shake } : {}),
-      ...(shakeRate !== undefined && shakeRate >= 0.25 && shakeRate <= 4 ? { shakeRate } : {}),
-      ...(shakeStyle ? { shakeStyle } : {}),
-      ...(easing ? { easing } : {}),
-      ...(movePreset ? { movePreset } : {}),
-    };
-  }
-
-  const stageShots = tool("stageShots", "摆镜头（首选）：auto一键分镜——who给要拍的人名（两人=对话正反打，3到6人=群戏，一人=围着他拍），script给台词（每行“角色：台词”，按台词切到说话的人），pace节奏快/正常/慢。shots逐个摆镜头，按顺序接在成片后面：{who拍谁, size景别 大全景/全景/中景/近景/特写, angle角度 平视/俯拍/仰拍/顶拍/倾斜, side机位在哪 正面/左侧/右侧/背面/过肩:对手名, move运镜 推/拉/慢推(pushIn)/拉远揭示(pullReveal)/希区柯克变焦(dollyZoom)/左甩镜/右甩镜(whipPan)/过肩三分(overShoulder)/斯坦尼康跟拍(steadicamFollow)/摇臂升(craneUp)/摇臂降(craneDown)/左移/右移/左摇/右摇/环绕/变焦/跟拍/呼吸手持/步行手持/冲击手持, movePreset显式原语, composition三分法与提前量, damping阻尼, shakeStyle手持风格, easing缓动, seconds时长, line台词字幕}。edit按镜号改已有镜头（全路径自动防穿墙）。format画幅 横屏/竖屏/宽银幕。clear:true先删掉所有旧镜头。多机位架好后也可用worldAutoDirect按电影剪辑语法自动切镜。", holodeckSchemas.stageShots, async ({ auto, shots, edit, format, clear }) => {
+  const stageShots = tool("stageShots", "摆镜头（首选）：auto一键分镜——who给要拍的人名（两人=正反打，3到6人=群戏，一人=围着他拍），优先跟随已编排的走位和动作切镜，仅无表演时可用script按角色与可见动作起稿，seconds成片总秒数，pace节奏快/正常/慢。shots逐个摆镜头，按顺序接在成片后面：{who拍谁, size景别 大全景/全景/中景/近景/特写, angle角度 平视/俯拍/仰拍/顶拍/倾斜, side机位在哪 正面/左侧/右侧/背面/过肩:对手名, move运镜、movePreset电影预设、composition构图、damping阻尼、shakeStyle手持、easing缓动、line字幕、seconds上画时长}。shots和edit均支持height离地米、heightDelta整轨相对升降米、heightKeys:[{at:0–1进度,height:米}]、heightMode保持目标或朝向、style摄影风格；定高跟拍用move:跟拍+height。edit按镜号改已有镜头：{shot:3,size:'特写'}、{shot:2,seconds:5}（后面的镜头跟着挪）、{shot:4,remove:true}。format画幅 横屏/竖屏/宽银幕。clear:true先删掉所有旧镜头。机位坐标、焦段、跟拍都自动算，返回现在的镜头表（第N镜）。", holodeckSchemas.stageShots, async ({ auto, shots, edit, format, clear }, signal) => {
     read = true;
-    stageShotsUsed = true;
     const done: string[] = [], notes: string[] = [];
+    // 先在局部排完整套镜头；找不到人、镜头超限或校验失败时，旧片和画幅都不变。
+    let planned = draft;
+    const subjectIds: string[] = [];
+    if (auto?.who?.length) {
+      const labels = stageLabels(draft);
+      for (const name of auto.who) {
+        const object = resolveStageRef(draft, name, { kind: "actor", labels }) ?? resolveStageRef(draft, name, { labels });
+        if (!object) notes.push(`分镜：场景里没有“${name}”`);
+        else if (!subjectIds.includes(object.id)) subjectIds.push(object.id);
+      }
+      if (!subjectIds.length) return { ok: false, notes, hint: "请先用 stageRead 核对主体名称。" };
+    }
     if (format) {
       const value = parseFilmFormat(format);
-      if (value) { await worldCameras.execute({ format: value }); done.push(`画幅改成${value}`); }
-      else notes.push(`不认识画幅“${format}”（横屏、竖屏、宽银幕、4:3）`);
+      if (!value) return { ok: false, notes: [`不认识画幅“${format}”（横屏、竖屏、宽银幕、4:3）`] };
+      planned = { ...planned, film: { ...planned.film, format: value } };
+      done.push(`画幅改成${value}`);
     }
-    if (clear && draft.cameras?.length) { commitCameras([]); done.push("删掉了所有旧镜头"); }
+    if (clear && planned.cameras?.length) { planned = { ...planned, cameras: [] }; done.push("删掉了所有旧镜头"); }
+    const setupCount = done.length;
+    const geometry = auto || shots?.length || edit?.length ? await readStageGeometry(signal) : undefined;
     if (auto) {
-      const labels = stageLabels(draft);
-      const subjectIds: string[] = [];
-      for (const name of auto.who ?? []) {
-        const object = resolveStageRef(draft, name, { kind: "actor", labels }) ?? resolveStageRef(draft, name, { labels });
-        if (object && !subjectIds.includes(object.id)) subjectIds.push(object.id); else if (!object) notes.push(`分镜：场景里没有“${name}”`);
-      }
       const pace = parsePace(auto.pace as number | string | undefined);
       const seconds = number(auto.seconds);
-      const beats = performanceBeats(draft);
-      // 已经排了表演（有台词或走动）：按表演的真实时间切镜、全程覆盖；还没人演、只给了台词时才按台词估时长分镜（并给人加上说话动作）。
-      if (beats.talks.length || beats.moves.length && !auto.script) {
-        const view = draft.view;
-        const coverage = planPerformanceCoverage(draft, { ...(subjectIds.length ? { who: subjectIds } : {}), ...(pace ? { pace } : {}), ...(seconds && seconds >= 2 ? { targetSeconds: seconds } : {}) });
-        const kept = (draft.cameras ?? []).filter(camera => !camera.name.startsWith("分镜·"));
-        const plan = planExplicitShots({ ...draft, cameras: kept }, coverage.inputs, { geometry: options.stageGeometry?.(), createId: () => crypto.randomUUID(), startAt: 0, prefix: "分镜·", bySubject: true, view: { position: { ...view.position }, target: { ...view.target }, focalLength: getCameraFocalLength(view.fov ?? 50, 16 / 9) } });
-        commitCameras(tidyShotOverlaps(plan.cameras));
-        done.push(`一键分镜（跟着表演切：${coverage.lines}句台词切到说话的人、走动跟拍，0–${Math.round(coverage.end * 10) / 10}秒全程有镜头，共${coverage.inputs.length}镜）`);
+      const beats = performanceBeats(planned);
+      // 有表演就按真实时间切镜，不能让剧本文字覆盖已经排好的动作。
+      if (beats.talks.length || beats.moves.length || beats.acts.length) {
+        const coverage = planPerformanceCoverage(planned, { ...(subjectIds.length ? { who: subjectIds } : {}), ...(pace ? { pace } : {}), ...(seconds && seconds >= 2 ? { targetSeconds: seconds } : {}) });
+        const kept = (planned.cameras ?? []).filter(keepCameraOnCoverage);
+        const plan = planExplicitShots({ ...planned, cameras: kept }, coverage.inputs, { geometry, createId: () => crypto.randomUUID(), startAt: 0, prefix: coveragePrefix, bySubject: true, view: coverageView(planned) });
+        if (plan.done.length) {
+          planned = { ...planned, cameras: tidyShotOverlaps(plan.cameras) };
+          done.push(`按表演分镜，新增${plan.done.length}镜`);
+        }
         notes.push(...plan.notes.slice(0, 6));
       } else {
-      const result = await worldCameras.execute({ coverage: { ...(subjectIds.length ? { subjectIds } : {}), ...(auto.script ? { script: auto.script } : {}), ...(pace ? { pace } : {}), ...(seconds && seconds >= 2 ? { seconds } : {}) } }) as { castCreated?: string[] };
-      done.push(`一键分镜（${subjectIds.length >= 3 ? "群戏" : subjectIds.length === 2 ? "对话正反打" : subjectIds.length === 1 ? "围绕一人" : "自动挑主体"}${auto.script ? "，按台词切镜" : ""}）`);
-      if (result.castCreated?.length) notes.push(`按台词新建了角色：${result.castCreated.join("、")}`);
+        const result = planCameras(planned, { coverage: { ...(subjectIds.length ? { subjectIds } : {}), ...(auto.script ? { script: auto.script } : {}), ...(pace ? { pace } : {}), ...(seconds && seconds >= 2 ? { seconds } : {}) } });
+        planned = result.document;
+        done.push(`一键分镜（${subjectIds.length >= 3 ? "群戏" : subjectIds.length === 2 ? "正反打" : subjectIds.length === 1 ? "围绕一人" : "自动挑主体"}）`);
+        if (result.castNames.length) notes.push(`按剧本新建了角色：${result.castNames.join("、")}`);
       }
     }
     if (shots?.length) {
       // 花哨运镜太多画面会晕（2026-11-16 用户：镜头有点迷幻、不够清晰）：提醒模型收着用。
-      const fancy = shots.filter(item => /环绕|绕|倾斜|荷兰|斜|手持|晃|变焦|甩镜|dolly ?zoom|whip ?pan/i.test(`${(item as Record<string, unknown>).move ?? ""}${(item as Record<string, unknown>).movePreset ?? ""}${(item as Record<string, unknown>).angle ?? ""}`)).length;
-      if (fancy >= 3) notes.push(`环绕、倾斜、手持、变焦、甩镜用了${fancy}次，画面容易晕、看不清；没特别要求时只留一两个关键镜头用，其余用固定机位、慢推或跟拍`);
-      const rows = programRows();
-      const view = draft.view;
-      const plan = planExplicitShots(draft, shots.map(item => {
+      const fancy = shots.filter(item => item.style === "handheld" || /环绕|绕|倾斜|荷兰|斜|手持|晃|变焦|甩镜|dolly ?zoom|whip ?pan/i.test(`${item.move ?? ""}${item.movePreset ?? ""}${item.angle ?? ""}`)).length;
+      if (fancy >= 3) notes.push(`环绕、倾斜、手持、变焦用了${fancy}次，画面容易晕、看不清；没特别要求时只留一两个关键镜头用，其余用固定机位、推拉或跟拍`);
+      const rows = programRows(planned);
+      const plan = planExplicitShots(planned, shots.map(item => {
         const value = item as Record<string, unknown>;
-        return {
-          who: text(pick(value, "who", "subject", "name", "target")),
-          size: text(pick(value, "size", "shotSize", "景别")),
-          angle: text(pick(value, "angle", "角度")),
-          side: text(pick(value, "side", "position", "from")),
-          move: text(pick(value, "move", "movement", "motion", "运镜")),
-          seconds: number(pick(value, "seconds", "duration", "length")),
-          start: number(value.start),
-          line: text(pick(value, "line", "text", "note", "dialogue")),
-          ...extractShotCinematicOptions(value),
-        };
-      }), { geometry: options.stageGeometry?.(), createId: () => crypto.randomUUID(), startAt: clear || !rows.length ? 0 : rows.at(-1)!.end, view: { position: { ...view.position }, target: { ...view.target }, focalLength: getCameraFocalLength(view.fov ?? 50, 16 / 9) } });
-      commitCameras(tidyShotOverlaps(plan.cameras));
+        return { ...item, line: text(pick(value, "line", "text", "note", "dialogue")), who: text(pick(value, "who", "subject", "name", "target")), size: text(pick(value, "size", "shotSize", "景别")), angle: text(pick(value, "angle", "角度")), side: text(pick(value, "side", "position", "from")), move: text(pick(value, "move", "movement", "motion", "运镜")), seconds: number(pick(value, "seconds", "duration", "length")), start: number(value.start) };
+      }), { geometry, createId: () => crypto.randomUUID(), startAt: rows.at(-1)?.end ?? 0, view: coverageView(planned) });
+      if (plan.done.length) planned = { ...planned, cameras: tidyShotOverlaps(plan.cameras) };
       done.push(...plan.done); notes.push(...plan.notes);
     }
     if (edit?.length) {
-      const currentRows = programRows();
-      const plan = editProgramShots(draft, currentRows, edit.map(item => ({
-        shot: item.shot,
-        ...(item.size ? { size: item.size } : {}),
-        ...(item.angle ? { angle: item.angle } : {}),
-        ...(item.move ? { move: item.move } : {}),
-        ...(item.seconds ? { seconds: item.seconds } : {}),
-        ...(item.remove ? { remove: true } : {}),
-        ...(item.line ? { line: item.line } : {}),
-        ...extractShotCinematicOptions(item as Record<string, unknown>),
-      })), () => crypto.randomUUID(), options.stageGeometry?.());
-      commitCameras(tidyShotOverlaps(plan.cameras));
+      const plan = editProgramShots(planned, programRows(planned), edit, () => crypto.randomUUID(), geometry);
+      const retimed = edit.some(item => item.remove || item.seconds !== undefined);
+      if (plan.done.length) planned = { ...planned, cameras: retimed ? tidyShotOverlaps(plan.cameras) : plan.cameras };
       done.push(...plan.done); notes.push(...plan.notes);
     }
-    if (!done.length && !notes.length) return { ok: false, hint: "没有要做的：给auto（一键分镜）、shots（逐个镜头）、edit（按镜号改）、format或clear之一。" };
+    if ((auto || shots?.length || edit?.length) && done.length === setupCount) return { ok: false, notes, hint: "没有镜头操作成功，已保留原片和画幅。" };
+    if (!done.length) return { ok: false, hint: "没有要做的：给auto（一键分镜）、shots（逐个镜头）、edit（按镜号改）、format或clear之一。" };
+    if ((planned.cameras?.length ?? 0) > 24) throw new Error("机位最多24个，请减少新增机位，未经用户指定不要清空旧镜头");
+    commit(planned);
     const rows = programRows();
-    return { ok: done.length > 0, done, ...(notes.length ? { notes } : {}), shots: describeStage(draft, rows).shots, filmSeconds: Math.round((rows.at(-1)?.end ?? 0) * 100) / 100, next: "镜头表里⚠台词说不完的镜头可以用edit改seconds；完成后用一两句话告诉用户结果。" };
+    if (clear || edit?.some(item => item.remove) || rows.length) clearedShots = !rows.length;
+    const { shots: shotList, performanceSeconds, filmSeconds, fullSeconds } = describeProgram(rows);
+    return { ok: true, done, ...(notes.length ? { notes } : {}), shots: shotList, performanceSeconds, filmSeconds, fullSeconds, next: "按实际镜头表核对时长和动作覆盖，完成后用一两句话告诉用户结果。" };
   });
 
-  const worldAutoDirect = tool("worldAutoDirect", "AI 导演自动剪辑：在当前场景已架设的多台启用机位间，融合表演轨道与可选 AI 结构化节拍表（beats），按 30° 防跳切、180° 轴线守恒、Cut on Action 动作切点、情绪张力停留时长曲线与长台词听者反应镜自动生成零黑场成片剪辑轨，并返回逐镜决策摘要与剪辑语法审计。建议先架设 4~8 台分工机位（主机位 Master、正反打 OTS、跟拍游机、特写/细节、高位摇臂），再调用本工具自动切镜。", holodeckSchemas.worldAutoDirect, args => {
+  const worldAutoDirect = tool("worldAutoDirect", "AI 导演自动剪辑：在当前场景已架设的多台启用机位间，融合表演轨道与可选 AI 结构化节拍表（beats），按 30° 防跳切、180° 轴线守恒、Cut on Action 动作切点、情绪张力停留时长曲线与长台词听者反应镜自动生成零黑场成片剪辑轨，并返回逐镜决策摘要与剪辑语法审计。建议先架设 4~8 台分工机位（主机位 Master、正反打 OTS、跟拍游机、特写/细节、高位摇臂），再调用本工具自动切镜。", holodeckSchemas.worldAutoDirect, async (args, signal) => {
     read = true;
     const enabledCameras = (draft.cameras ?? []).filter(camera => camera.enabled !== false);
     if (!enabledCameras.length) {
@@ -1378,7 +1369,7 @@ export function createHolodeckDraft(options: DraftOptions) {
         ...(beat.line ? { line: beat.line } : {}),
       };
     });
-    const geometry = options.stageGeometry?.();
+    const geometry = await readStageGeometry(signal);
     const directed = autoDirectLiveProgram(draft, {
       ...(beats?.length ? { beats } : {}),
       ...(args.pace !== undefined ? { pace: args.pace } : {}),
@@ -1390,8 +1381,9 @@ export function createHolodeckDraft(options: DraftOptions) {
       ...(geometry ? { sight: geometry.sight } : {}),
       createId: () => crypto.randomUUID(),
     });
-    commitCameras(directed.updatedCameras);
-    stageShotsUsed = true;
+    if (directed.updatedCameras.length > 24) throw new Error("机位最多24个，请减少机位");
+    commit({ ...draft, cameras: directed.updatedCameras });
+    clearedShots = false;
     const audit = auditProgramShots(draft, { duration: directed.summary.duration, geometry });
     const rows = programRows();
     return {
@@ -1515,7 +1507,7 @@ export function createHolodeckDraft(options: DraftOptions) {
         // Contact Sheet 渲染失败时优雅退回纯文本剪辑审计，不阻断主视口观察与交付。
       }
     }
-    const audit = auditProgramShots(scene, { geometry: options.stageGeometry?.() });
+    const audit = auditProgramShots(scene, { geometry: await options.stageGeometry?.(scene, signal) });
     return { shotAudit: compactShotAudit(audit) };
   }
 
@@ -1535,9 +1527,9 @@ export function createHolodeckDraft(options: DraftOptions) {
     const directStatus = lifeStatusSchema.safeParse(detail && "lifeStatus" in detail ? detail.lifeStatus : undefined);
     const nestedStatus = lifeStatusSchema.safeParse(viewport && "lifeStatus" in viewport ? viewport.lifeStatus : undefined);
     observedLifeStatus = directStatus.success ? directStatus.data : nestedStatus.success ? nestedStatus.data : undefined;
-    const placement = placementReportSchema.safeParse(detail && "placement" in detail ? detail.placement : undefined);
+    const placement = placementReportSchema.safeParse(detail && "placement" in detail ? detail.placement : viewport && "placement" in viewport ? viewport.placement : undefined);
     observedPlacement = placement.success ? placement.data : undefined;
-    const routes = routeReportSchema.safeParse(detail && "routes" in detail ? detail.routes : undefined);
+    const routes = routeReportSchema.safeParse(detail && "routes" in detail ? detail.routes : viewport && "routes" in viewport ? viewport.routes : undefined);
     observedRoutes = routes.success ? routes.data : undefined;
     const details = {
       baseRevision,
@@ -1551,7 +1543,7 @@ export function createHolodeckDraft(options: DraftOptions) {
     const text = JSON.stringify(details);
     observedRevision = current;
     checkedRevision = "";
-    const content: HolodeckContent[] = [{ type: "text" as const, text }, ...observation.content];
+    const content: HolodeckContent[] = [{ type: "text" as const, text }, ...observation.content.filter(block => block.type === "image")];
     if (shotReview?.image) content.push(shotReview.image);
     return { content, details };
   });
@@ -1583,7 +1575,7 @@ export function createHolodeckDraft(options: DraftOptions) {
   });
 
   // ACT: 一步交付：提交、观察、核对合成一次调用，模型少等两次往返；三步各自的校验照旧，任一步失败就整体报错。
-  const worldSubmit = tool("worldSubmit", "改完后一步提交并核对（等于worldPropose(useCurrentDraft)→worldObserve→worldCheck）：返回真实视口截图和findings（穿插、被托高、走不到的路径点、演绎阻塞）；当场景存在多段成片镜头（>=2段shots）时，自动附带分镜入/中/出点 Contact Sheet 审片联板图与剪辑语法诊断（30°跳切/180°越轴/视线遮挡/出画），供看片修镜。按findings与shotAudit改完再调用一次；没问题就直接用一两句话总结。简单的删除、改名、显隐、挪动、换款式可以不调用，结束时系统自动补齐。", holodeckSchemas.worldSubmit, async ({ summary }, signal) => {
+  const worldSubmit = tool("worldSubmit", "改完后一步提交并核对（等于worldPropose(useCurrentDraft)→worldObserve→worldCheck）：返回真实视口截图和findings（穿插、被托高、走不到的路径点、演绎阻塞）；当场景存在多段成片镜头（>=2段shots）时，自动附带分镜入/中/出点 Contact Sheet 审片联板图与剪辑语法诊断（30°跳切/180°越轴/视线遮挡/出画），供看片修镜。按findings与shotAudit改完再调用一次；没问题就直接用一两句话总结。同修订沿用上次截图，提交不等于采用。简单的删除、改名、显隐、挪动、换款式可以不调用，结束时系统自动补齐。", holodeckSchemas.worldSubmit, async ({ summary }, signal) => {
     requireRead();
     if (proposedRevision !== revision()) await worldPropose.execute({ baseRevision, useCurrentDraft: true, summary: summary || "提交本轮草稿" }, signal);
     const current = revision();
@@ -1670,6 +1662,10 @@ export function createHolodeckDraft(options: DraftOptions) {
       const helper = createAiSceneDraft({ document: draft, assets: [...assets.values()], readonlyCatalog: true, mode, selectedId: modelObjectId ?? selected?.id, anchor: helperAnchor });
       const selectedTool = helper.tools.find(item => item.name === def.name)!;
       let values = args;
+      if (options.referenceScene && def.name === "buildRoomShell") {
+        const room = buildRoomShellSchema.parse(args);
+        values = { ...room, walls: { south: true, ...room.walls } };
+      }
       if (mode === "model" && def.name === "createModel" && modelObjectId && args && typeof args === "object") {
         const replaceId = (args as { replaceId?: unknown }).replaceId;
         if (isOptionalIdPlaceholder(replaceId)) values = { ...args, replaceId: modelObjectId };
@@ -1752,14 +1748,14 @@ export function createHolodeckDraft(options: DraftOptions) {
     tools,
     agentTools: options.toolset === "stage" && lifeOnly ? [stageRead, stageAct, stageShots, worldAutoDirect, worldPerformanceRemove] : tools.filter(item => !hiddenFromAgent.has(item.name)),
     /** 舞台简报（和stageRead同一份）：快速通道直接附在用户消息里，省掉一次往返。 */
-    stageBrief: () => describeStage(draft, programRows(), options.stageGeometry?.()),
+    stageBrief,
     baseRevision,
     getRehearsalSummary,
     get autoCoverageNote() { return autoCoverageNote; },
     async finalize(signal?: AbortSignal) {
       signal?.throwIfAborted();
       if (JSON.stringify(draft) === original) return;
-      await autoCoverage();
+      await autoCoverage(signal);
       signal?.throwIfAborted();
       if (lifeOnly) {
         const changedIds = getChangedPerformanceTrackIds();
@@ -1794,7 +1790,7 @@ export function createHolodeckDraft(options: DraftOptions) {
 
 export { referenceImageLifeProtocol, referenceImageSceneProtocol } from "./directorSkills";
 
-export function createHolodeckPrompt(mode: "scene" | "model", lifeGroupId?: string, performanceOnly = false, options: { fast?: boolean; briefAttached?: boolean } = {}) {
+export function createHolodeckPrompt(mode: "scene" | "model", lifeGroupId?: string, performanceOnly = false, options: { fast?: boolean; briefAttached?: boolean; external?: boolean; referenceScene?: boolean } = {}) {
   // 快速演绎通道：仅演戏与分镜，零多余回合，不加载建景/建模/地形规则。
   if ((lifeGroupId || performanceOnly) && options.fast) {
     return `你是 WauleFlow 白模预演的演绎导演助手：仅负责人物表演（走位、动作、对白）与镜头分镜，不能删改房子、家具、地形或天气。${lifeGroupId ? "用户当前选中的角色优先。" : ""}
@@ -1837,7 +1833,8 @@ ${formatDirectorSkillCatalog(["modeling", "referenceImage"])}
   return `你是 WauleFlow 白模预演世界作者（工作于私有草稿，**核心定制建筑/地标/道具默认以 Kiln 编写 Three.js 代码生成为主力**，配合 \`buildRoomShell\`、真实地形水体、电影相机、内置骨骼演员表演与多机位自动剪辑）。
 
 ## 核心工作流（严格按需加载 Skill，严禁串味）
-1. **先判别任务类型，再按需加载对应 Skill**：首轮用 \`worldRead()\` 读取当前场景现状，并**在同一轮并行调用 \`worldSkill({names:[...]})\`** 只加载当前任务真正需要的 1~3 个技能（若需新建定制建筑、地标、参考图主体或特色模型，首轮同时并行调用 \`kilnPrepare\`；极简修改如删物体/改名/挪位置可不加载）：
+${options.referenceScene ? "按本轮参考图建景时首轮加载 referenceImage 技能；单图也要推断补全可反拍的完整空间。" : ""}
+1. **先判别任务类型，再按需加载对应 Skill**：首轮用 \`worldRead()\` 读取当前场景现状，并**${options.external ? "依次调用" : "在同一轮并行调用"} \`worldSkill({names:[...]})\`** 只加载当前任务真正需要的 1~3 个技能（若需新建定制建筑、地标、参考图主体或特色模型，首轮${options.external ? "随后" : "同时并行"}调用 \`kilnPrepare\`；极简修改如删物体/改名/挪位置可不加载）：
 ${formatDirectorSkillCatalog()}
 2. **建模策略铁律（代码建模为主，内置库为辅）**：
    - **按文本或参考图创建真实地标、特定建筑、桥梁、广场雕塑、载具、特色家具或核心场景主体时，默认优先用 Kiln 编写 Three.js 参数化代码生成真实 GLB**，不要拿通用内置库存建筑凑合，也不要拿 \`createModel\` 简单方块冒充高精建模。
@@ -1849,8 +1846,8 @@ ${formatDirectorSkillCatalog()}
 4. **空间与修改底线**：
    - 坐标单位米、+Y 朝上；宿主物体 \`rotation\` 为 XYZ 欧拉角度数；\`height\` 是模型几何底面的世界 Y（不是离地偏移），新物体默认开启重力，需悬空/埋地设 \`gravityEnabled: false\`。
    - 仅执行用户本轮明确要求，局部修改保留未涉及的物体、摆放、地形、时间、天气、机位与已删除树木记录；开始时用一两句话简述将执行的操作，不输出内部思考。
-   - ${outputBudgetInstruction}
+   - ${options.external ? "每次只调用一个草稿工具并等待结果，同类多件用数组一次传。以 worldTools 中 via 为准：worldTool 传 {name,args}，其余按工具名直接传参。" : outputBudgetInstruction}
 5. **交付与真实核验**：
-   - 修改完场景/模型/机位后调用 \`worldSubmit\` 一步完成提交、获取真实视口截图（有启用机位时返回第 1 张机位真图 + 第 2 张全局斜高角鸟瞰图；多镜头成片额外附 Contact Sheet 审片联板与剪辑诊断）和 findings 核对；发现构图偏差、穿插、遮挡或越轴立即修正并复核，不凭工具成功盲交。
+   - 修改完场景/模型/机位后调用 \`worldSubmit\` 一步完成提交、获取真实视口截图（有启用机位时返回机位真图和可用的补充视角，以 views 标注为准；多镜头成片额外附 Contact Sheet 审片联板与剪辑诊断）和 findings 核对；发现构图偏差、穿插、遮挡或越轴立即修正并复核，不凭工具成功盲交。
    - 简单删改/挪动/换款/调时天做完直接总结，由系统收尾补齐核验。停止或未完成核验时宿主不覆盖原场景。最后用简短中文汇报实际完成的变化与仍未验证的能力。`;
 }

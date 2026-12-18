@@ -1,7 +1,12 @@
 import type { z } from "zod";
+import { kilnSourceGuide } from "./sourcePolicy";
 
 export type JsonSchemaNode = {
   type?: string | string[];
+  description?: string;
+  maxLength?: number;
+  propertyNames?: JsonSchemaNode;
+  not?: JsonSchemaNode;
   properties?: Record<string, JsonSchemaNode>;
   required?: string[];
   items?: JsonSchemaNode | JsonSchemaNode[];
@@ -20,11 +25,6 @@ export type JsonSchemaNode = {
   pattern?: string;
   format?: string;
   additionalProperties?: boolean | JsonSchemaNode;
-};
-
-export type SharedKilnSchemas = {
-  capture?: JsonSchemaNode;
-  shot?: JsonSchemaNode;
 };
 
 export const kilnOperationNames = [
@@ -62,16 +62,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function isBlankString(value: unknown): value is string {
   return typeof value === "string" && value.trim() === "";
-}
-
-function isOpaqueRecordSchema(schema: JsonSchemaNode | undefined): boolean {
-  if (!schema) return false;
-  return schema.type === "object"
-    && !schema.properties
-    && !schema.anyOf
-    && !schema.oneOf
-    && !schema.allOf
-    && !schema.$ref;
 }
 
 function resolveRef(schema: JsonSchemaNode, root: JsonSchemaNode, visited = new Set<string>()): JsonSchemaNode {
@@ -306,42 +296,55 @@ function normalizeEditEntry(entry: unknown): unknown {
   return next;
 }
 
-export function extractSharedKilnSchemas(renderSchema: JsonSchemaNode | undefined): SharedKilnSchemas {
-  const capture = renderSchema?.properties?.capture;
-  if (!capture) return {};
+export function configureKilnSchemas(schemas: Map<string, JsonSchemaNode>, referencePattern: RegExp, sourcePattern: RegExp) {
+  const render = schemas.get("kiln_render")?.properties;
+  const capture = render?.capture;
+  if (!render?.params || !capture) throw new Error("Kiln 缺少渲染参数定义，请调用 kilnPrepare 检查安装");
   const branches = capture.anyOf ?? capture.oneOf ?? [];
   const advanced = branches.find(branch => branch.properties?.shots);
   const shot = advanced?.properties?.shots?.items;
-  return {
-    capture,
-    shot: shot && !Array.isArray(shot) ? shot : undefined,
+  if (!advanced || !shot || Array.isArray(shot)) throw new Error("Kiln 缺少版本化镜头定义");
+  // SDK 为缩短工具描述将这些输入声明为 opaque record，实际按对应的严格契约解析。
+  render.params = {
+    type: "object", additionalProperties: false,
+    description: "defineParams 变体仅预览。sweep:true 检查取值范围，不出图，不能与 preset 或 values 同传。",
+    properties: {
+      preset: { type: "string", maxLength: 40 },
+      values: {
+        type: "object", propertyNames: { type: "string", maxLength: 40 },
+        additionalProperties: { anyOf: [{ type: "number" }, { type: "boolean" }, { type: "string", maxLength: 60 }] },
+      },
+      sweep: { type: "boolean" },
+    },
+    not: { required: ["sweep"], properties: { sweep: { const: true } }, anyOf: [{ required: ["preset"] }, { required: ["values"] }] },
   };
+  const reference = { type: "string", pattern: referencePattern.source, description: "工作区内完整的 sha256: 源码修订引用。" };
+  for (const name of kilnOperationNames) {
+    const schema = schemas.get(name);
+    const fields = schema?.properties;
+    if (!schema || !fields) throw new Error(`Kiln 缺少 ${name} 输入定义`);
+    if (fields.code) fields.code.description = kilnSourceGuide;
+    if (fields.programRef) fields.programRef = reference;
+    if (fields.compare?.properties?.programRef) fields.compare.properties.programRef = reference;
+    if (programReferenceOperations.has(name)) {
+      fields.file = { type: "string", pattern: sourcePattern.source, description: "仅限工作区内已保存的 Kiln 源码路径。" };
+      schema.allOf = [{ oneOf: ["code", "programRef", "file"].map(key => ({ required: [key] })) }];
+    }
+    if (name === "kiln_edit") fields.capture = capture;
+    if (name === "kiln_view_interior") fields.capture = advanced;
+    if (name === "kiln_inspect" || name === "kiln_screenshot_animation") fields.shot = shot;
+  }
 }
 
 export function normalizeKilnOperationArgs(
   operationName: string,
   rawArgs: Record<string, unknown>,
   operationSchema: JsonSchemaNode | undefined,
-  sharedSchemas: SharedKilnSchemas,
 ): Record<string, unknown> {
-  let effectiveSchema = operationSchema;
-  if (operationSchema?.properties && (sharedSchemas.capture || sharedSchemas.shot)) {
-    const patchedProperties: Record<string, JsonSchemaNode> = { ...operationSchema.properties };
-    let patched = false;
-    if (sharedSchemas.capture && isOpaqueRecordSchema(patchedProperties.capture)) {
-      patchedProperties.capture = sharedSchemas.capture;
-      patched = true;
-    }
-    if (sharedSchemas.shot && isOpaqueRecordSchema(patchedProperties.shot)) {
-      patchedProperties.shot = sharedSchemas.shot;
-      patched = true;
-    }
-    if (patched) effectiveSchema = { ...operationSchema, properties: patchedProperties };
-  }
   const preparedRawArgs = operationName === "kiln_edit" && Array.isArray(rawArgs.edits)
     ? { ...rawArgs, edits: rawArgs.edits.map(normalizeEditEntry) }
     : rawArgs;
-  const cleaned = cleanBySchema(preparedRawArgs, effectiveSchema, effectiveSchema ?? {}, false);
+  const cleaned = cleanBySchema(preparedRawArgs, operationSchema, operationSchema ?? {}, false);
   const result: Record<string, unknown> = isPlainObject(cleaned) ? { ...cleaned } : { ...preparedRawArgs };
 
   // 源引用三选一（code / programRef / file）：已给出 programRef 或 file 时，去掉占位空串 code:""。

@@ -1,18 +1,20 @@
 <template>
   <div class="transportGroup">
     <button type="button" :disabled="disabled" :aria-label="translate('回到开头')" :title="translate('回到开头（Home）')" @click="emit('rewind')"><icon-player-skip-back :size="16" /></button>
+    <button v-if="frameStep" type="button" :disabled="disabled" :aria-label="translate('上一帧')" :title="translate('上一帧（时间尺上按 ←）')" @click="emit('stepFrame', -1)"><icon-chevron-left :size="16" /></button>
     <button type="button" class="playButton" :disabled="disabled" :aria-label="playLabel" :title="playLabel" @click="emit('togglePlayback')"><component :is="completed ? IconRotate : running ? IconPlayerPause : IconPlayerPlay" :size="17" /></button>
+    <button v-if="frameStep" type="button" :disabled="disabled" :aria-label="translate('下一帧')" :title="translate('下一帧（时间尺上按 →）')" @click="emit('stepFrame', 1)"><icon-chevron-right :size="16" /></button>
   </div>
-  <output class="timeReadout" :aria-label="translate('当前位置及总时长')"><b><slot /></b><span class="total">/ {{ totalLabel }}</span></output>
+  <output class="timeReadout" dir="ltr" aria-live="off" :aria-label="translate('当前位置及总时长')"><b><slot /></b><span class="total">/ {{ totalLabel }}</span></output>
 </template>
 
 <script setup lang="ts">
 import { computed } from "vue";
-import { IconPlayerPause, IconPlayerPlay, IconPlayerSkipBack, IconRotate } from "@tabler/icons-vue";
+import { IconChevronLeft, IconChevronRight, IconPlayerPause, IconPlayerPlay, IconPlayerSkipBack, IconRotate } from "@tabler/icons-vue";
 import { translate } from "@wauleflow/i18n/vue";
 
-const props = defineProps<{ disabled?: boolean; running?: boolean; completed?: boolean; totalLabel: string }>();
-const emit = defineEmits<{ rewind: []; togglePlayback: [] }>();
+const props = defineProps<{ disabled?: boolean; running?: boolean; completed?: boolean; totalLabel: string; frameStep?: boolean }>();
+const emit = defineEmits<{ rewind: []; togglePlayback: []; stepFrame: [direction: -1 | 1] }>();
 const playLabel = computed(() => props.completed ? translate("重播") : props.running ? translate("暂停") : translate("播放"));
 </script>
 

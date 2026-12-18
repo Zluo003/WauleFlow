@@ -310,10 +310,24 @@ function memberName(node: AstNode, scope: LexicalScope, loops: readonly LoopFram
   throw new Error("只允许点属性、0～2048 的整数下标，或对静态数组的纯数值下标访问，不能动态访问对象属性");
 }
 
-export function validateSourcePolicy(code: string, helperNames: ReadonlySet<string>) {
+export const kilnSourceGuide = 'Kiln 源码是普通 JavaScript 脚本，不用 import/export。顶层声明 const meta 和无参 function build()，直接调用全局 helper，不传 kit。示例：const meta={name:"Gate"}; function build(){const root=createRoot("Gate"); createPart("Wall",boxGeo(6,3,1),gameMaterial("#cccccc"),{parent:root}); return root;}';
+
+function parseSource(code: string, allowBuildExport = false) {
   if (!code.trim() || Buffer.byteLength(code, "utf8") > 64 * 1024) throw new Error("Kiln 源码须为非空且不超过 64 KiB 的 JavaScript");
   if (Buffer.from(code, "utf8").toString("utf8") !== code) throw new Error("Kiln 源码必须是可完整保存的 Unicode 文本");
-  const tree = parse(code, { ecmaVersion: 2022, sourceType: "script" }) as unknown as AstNode;
+  try {
+    return parse(code, { ecmaVersion: 2022, sourceType: "script" }) as unknown as AstNode;
+  } catch (error) {
+    if (!(error instanceof SyntaxError) || !("pos" in error) || typeof error.pos !== "number") throw error;
+    const keyword = /^(import|export)\b/.exec(code.slice(error.pos))?.[1];
+    if (!keyword) throw error;
+    if (keyword !== "export" || !allowBuildExport || !error.message.includes("sourceType: module")) throw new Error(kilnSourceGuide);
+    // 仅识别误写的导出声明；保存与执行仍只接受经过完整校验的普通脚本。
+    return parse(code, { ecmaVersion: 2022, sourceType: "module" }) as unknown as AstNode;
+  }
+}
+
+function collectSourceScopes(tree: AstNode, helperNames: ReadonlySet<string>) {
   const scopes = new WeakMap<AstNode, LexicalScope>();
   const rootScope = createScope(undefined, true);
   const globals = new Set([...helperNames, ...pureGlobals, "THREE", "Math"]);
@@ -333,6 +347,7 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
     if (Array.isArray(value)) { value.forEach(item => collect(item, scope, depth + 1)); return; }
     if (!isNode(value)) return;
     if (++count > 16000) throw new Error("源码语法节点超过上限");
+    if (value.type === "ImportExpression" || (value.type === "MetaProperty" && (value.meta as AstNode).name === "import")) throw new Error(kilnSourceGuide);
     if (!allowedNodes.has(value.type)) throw new Error(`不允许的 JavaScript 语法：${value.type}`);
     if (value.type === "Identifier" && bannedNames.has(String(value.name))) throw new Error(`不允许访问 ${value.name}`);
     if (["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"].includes(value.type)) {
@@ -424,6 +439,73 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
     else throw new Error("不支持的变量声明");
   }
   collect(tree, rootScope);
+  return { scopes, rootScope, globals, localFunctions, functionNodeInfo, bindingKey, mutatedArrayLengths };
+}
+
+// 在 SDK 计算 programRef 之前统一入口，避免保存、预览和精确编辑引用不同源码。
+export function normalizeKilnSource(code: string, helperNames: ReadonlySet<string>) {
+  if (!/\b(?:import|export|kit)\b/.test(code)) return code;
+  const tree = parseSource(code, true);
+  const edits: { start: number; end: number; text: string }[] = [];
+  let build: AstNode | undefined;
+  const statements = tree.body as AstNode[];
+  for (const [index, statement] of statements.entries()) {
+    const exported = statement.type === "ExportDefaultDeclaration" || statement.type === "ExportNamedDeclaration";
+    const fn = exported ? statement.declaration : statement;
+    if (!isNode(fn) || fn.type !== "FunctionDeclaration" || !isNode(fn.id) || fn.id.name !== "build") {
+      if (statement.type === "ImportDeclaration" || statement.type.startsWith("Export")) throw new Error(kilnSourceGuide);
+      continue;
+    }
+    if (build) throw new Error(`只能声明一个建模入口。${kilnSourceGuide}`);
+    build = fn;
+    if (exported) {
+      statements[index] = fn;
+      edits.push({ start: statement.start, end: fn.start, text: "" });
+    }
+  }
+  if (!build) return code;
+  const params = build.params as AstNode[];
+  const hasKit = params.length === 1 && params[0].type === "Identifier" && params[0].name === "kit";
+  if (!hasKit && !edits.length) return code;
+  if (!hasKit && params.length) throw new Error(kilnSourceGuide);
+  const { scopes, rootScope, functionNodeInfo } = collectSourceScopes(tree, helperNames);
+  if (hasKit) {
+    const body = build.body as AstNode;
+    const kitScope = functionNodeInfo.get(build)!.paramsScope;
+    edits.push({ start: (build.id as AstNode).end, end: body.start, text: "()" });
+    const visit = (node: AstNode, parent?: AstNode, outer?: AstNode): void => {
+      if (node.type === "Identifier" && node.name === "kit" && resolveBinding(scopes.get(node), "kit") === kitScope) {
+        if (parent?.type === "Property" && parent.key === node && !parent.shorthand) return;
+        if (parent?.type === "MemberExpression" && parent.property === node && !parent.computed) return;
+        if (parent?.type !== "MemberExpression" || parent.object !== node || parent.computed || parent.optional) throw new Error(kilnSourceGuide);
+        const property = parent.property as AstNode;
+        const name = String(property.name);
+        const direct = outer?.type === "CallExpression" && outer.callee === parent && helperNames.has(name);
+        const three = name === "THREE" && outer?.type === "MemberExpression" && outer.object === parent;
+        if (!direct && !three) throw new Error(`不能使用 kit.${name}，请用 kiln_discover 查询真实 API。${kilnSourceGuide}`);
+        edits.push({ start: parent.start, end: property.start, text: parent.start === node.start ? "" : " " });
+      }
+      for (const child of Object.values(node)) {
+        if (isNode(child)) visit(child, node, parent);
+        else if (Array.isArray(child)) child.forEach(item => { if (isNode(item)) visit(item, node, parent); });
+      }
+    };
+    visit(body);
+  }
+  edits.sort((left, right) => left.start - right.start);
+  let offset = 0;
+  let source = rootScope.declarations.has("meta") ? "" : 'const meta={name:"Model"};\n';
+  for (const edit of edits) {
+    source += code.slice(offset, edit.start) + edit.text;
+    offset = edit.end;
+  }
+  return source + code.slice(offset);
+}
+
+export function validateSourcePolicy(code: string, helperNames: ReadonlySet<string>) {
+  const tree = parseSource(code);
+  const { scopes, rootScope, globals, localFunctions, functionNodeInfo, bindingKey, mutatedArrayLengths } = collectSourceScopes(tree, helperNames);
+  const build = localFunctions.get(bindingKey(rootScope, "build"));
 
   const loops: LoopFrame[] = [];
   const functionStack: LocalFunctionInfo[] = [];
@@ -472,6 +554,7 @@ export function validateSourcePolicy(code: string, helperNames: ReadonlySet<stri
         const isFnDeclName = parent?.type === "FunctionDeclaration" && key === "id";
         if (!property && !objectKey) {
           const binding = resolveBinding(scope, name);
+          if (name === "kit" && (!binding || (binding === build?.paramsScope && !build.params.get(name)?.defaultNode))) throw new Error(kilnSourceGuide);
           if (!globals.has(name) && !binding) throw new Error(`当前词法作用域没有声明 ${name}，请使用 kiln_discover 查询真实 API`);
           if (binding && !isFnDeclName) {
             const refKey = bindingKey(binding, name);

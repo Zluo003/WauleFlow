@@ -41,6 +41,7 @@ export function createLifeObject(group: Group, index: number, seed: number): Lif
   group.traverse(node => { for (const clip of node.animations) if (!clips.has(clip)) clips.set(clip, node); });
   const mixers = new Map<Object3D, AnimationMixer>();
   const entries: AnimationEntry[] = [];
+  const personIdle: AnimationEntry[] = [];
   for (const [clip, owner] of clips) {
     if (!(clip.duration > 0)) continue;
     const tracks = clip.tracks.filter(track => {
@@ -53,7 +54,9 @@ export function createLifeObject(group: Group, index: number, seed: number): Lif
     let mixer = mixers.get(root);
     if (!mixer) { mixer = new AnimationMixer(root); mixers.set(root, mixer); }
     const actualClip = new AnimationClip(clip.name, clip.duration, tracks, clip.blendMode);
-    entries.push({ clip: actualClip, action: mixer.clipAction(actualClip), index: entries.length });
+    const entry = { clip: actualClip, action: mixer.clipAction(actualClip), index: entries.length };
+    entries.push(entry);
+    if (owner.name === "riggedPerson" && clip.name === "Idle") personIdle.push(entry);
   }
   const phase = Math.abs(Math.imul(index + 1, 2654435761) ^ Math.imul(seed, 1597334677)) % 37 / 37;
   const walkPattern = /walk|walking|locomotion|move|fly|flight|swim|行走|走路|步行|飞行|游泳/i;
@@ -68,6 +71,8 @@ export function createLifeObject(group: Group, index: number, seed: number): Lif
     return candidates.filter(entry => entry.clip.name === name);
   }
   function choose(action: LifeAction, speed: number) {
+    // 内置人物用双脚落地的中性站姿，避免等待或叠加手势时看起来正在迈步。显式指定的动作不走这里。
+    if (action === "idle" && personIdle.length) return personIdle;
     const pace = Math.abs(speed);
     const libraryId = action === "walk" && pace > 0.02 ? pace > 4.5 ? "cc0Sprint" : pace > 2.2 ? "cc0Run" : "cc0Walk" : action === "idle" ? "cc0Idle" : undefined;
     const library = libraryId ? entries.filter(entry => entry.clip.name === libraryId) : [];
@@ -90,6 +95,10 @@ export function createLifeObject(group: Group, index: number, seed: number): Lif
   let currentAnimation: LifeLibraryAnimation | undefined;
   let currentRate = 1;
   let disposed = false;
+  function applyPose() {
+    motionPlayer.apply(currentMotion);
+    if (!currentMotion && !currentAnimation && currentAction === "walk") for (const rig of capsules) gaitCapsuleRig(rig, distance, currentSpeed);
+  }
   function animate(seconds: number, speed: number, action: LifeAction = Math.abs(speed) > 0.02 ? "walk" : "idle", motion?: SkeletalMotionContext, animation?: LifeLibraryAnimation, rate = 1, travelledDistance?: number) {
     if (disposed || !Number.isFinite(seconds) || !Number.isFinite(speed)) return;
     if (!Number.isFinite(rate) || rate <= 0) throw new Error("预设动作播放速率无效");
@@ -99,11 +108,11 @@ export function createLifeObject(group: Group, index: number, seed: number): Lif
     const switchingMotion = !!motion !== !!currentMotion || animation?.name !== currentAnimation?.name;
     motionPlayer.restoreBase();
     currentMotion = undefined;
-    const deterministicGait = travelledDistance !== undefined && Number.isFinite(travelledDistance);
-    const firstFrame = deterministicGait || lastTime === undefined || seconds < lastTime;
+    const absoluteSample = travelledDistance !== undefined && Number.isFinite(travelledDistance);
+    const firstFrame = absoluteSample || lastTime === undefined || seconds < lastTime;
     const delta = firstFrame ? 0 : seconds - lastTime!;
-    if (!deterministicGait && lastTime !== undefined && seconds < lastTime) { distance = 0; mixers.forEach(mixer => mixer.stopAllAction()); }
-    distance = deterministicGait ? Math.max(0, travelledDistance) : distance + delta * Math.abs(speed);
+    if (!absoluteSample && lastTime !== undefined && seconds < lastTime) { distance = 0; mixers.forEach(mixer => mixer.stopAllAction()); }
+    distance = absoluteSample ? Math.max(0, travelledDistance) : distance + delta * Math.abs(speed);
     lastTime = seconds;
     currentAction = action;
     currentSpeed = speed;
@@ -116,24 +125,23 @@ export function createLifeObject(group: Group, index: number, seed: number): Lif
       if (!playing && !desired) continue;
       let weight = playing ? entry.action.getEffectiveWeight() : 0;
       if (!playing) { entry.action.reset().play(); entry.action.time = phase * entry.clip.duration; }
-      weight = deterministicGait || firstFrame || switchingMotion ? desired : MathUtils.damp(weight, desired, 16, delta);
+      weight = firstFrame || switchingMotion ? desired : MathUtils.damp(weight, desired, 16, delta);
       entry.action.setEffectiveWeight(weight);
       const movingClip = walkPattern.test(entry.clip.name) || runPattern.test(entry.clip.name);
-      const absoluteSample = !!animation && selected.has(entry);
-      const deterministicSample = deterministicGait && !animation && movingClip && desired > 0;
-      if (absoluteSample) entry.action.time = MathUtils.clamp(animation.time, 0, entry.clip.duration - 0.000001);
-      else if (deterministicSample) {
-        const nominal = /sprint/i.test(entry.clip.name) ? 5.5 : runPattern.test(entry.clip.name) ? 3.5 : 1.35;
-        entry.action.time = ((phase * entry.clip.duration) + distance / nominal) % entry.clip.duration;
+      const nominal = /sprint/i.test(entry.clip.name) ? 5.5 : runPattern.test(entry.clip.name) ? 3.5 : 1.35;
+      if (animation && desired) entry.action.time = MathUtils.clamp(animation.time, 0, entry.clip.duration - 0.000001);
+      else if (absoluteSample && desired) {
+        // 跳时没有帧间增量：步态按累计路程，原地预设按时间定位，均不依赖上一次取景。
+        const elapsed = movingClip ? distance / nominal : seconds * currentRate;
+        entry.action.time = MathUtils.euclideanModulo(phase * entry.clip.duration + elapsed, entry.clip.duration);
       }
-      entry.action.setEffectiveTimeScale(absoluteSample || deterministicSample ? 0 : movingClip ? MathUtils.clamp(Math.abs(speed) / (/sprint/i.test(entry.clip.name) ? 5.5 : runPattern.test(entry.clip.name) ? 3.5 : 1.35), 0.1, 3) : currentRate);
+      entry.action.setEffectiveTimeScale(absoluteSample || (animation && desired) ? 0 : movingClip ? MathUtils.clamp(Math.abs(speed) / nominal, 0.1, 3) : currentRate);
       if (!desired && weight < 0.001) entry.action.stop();
     }
     mixers.forEach(mixer => mixer.update(delta));
-    motionPlayer.apply(motion);
-    if (!motion && !animation) for (const rig of capsules) gaitCapsuleRig(rig, distance, action === "walk" || !action ? speed : 0);
     currentMotion = motion;
     currentAnimation = animation ? { ...animation } : undefined;
+    applyPose();
   }
   return {
     group, animate,
@@ -164,7 +172,7 @@ export function createLifeObject(group: Group, index: number, seed: number): Lif
         entry.action.setEffectiveTimeScale(saved.timeScale);
       }
       mixers.forEach(mixer => mixer.update(0));
-      motionPlayer.apply(currentMotion);
+      applyPose();
     },
     dispose() {
       if (disposed) return;

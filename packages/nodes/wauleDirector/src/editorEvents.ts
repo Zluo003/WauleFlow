@@ -1,4 +1,5 @@
 import { z } from "@wauleflow/nodes-scaffold/runtime";
+import { getExportShots } from "./exportRender";
 import { sceneAtmosphereSchema, sceneLightingSchema, sceneTimeSchema, sceneWeatherLayersSchema } from "./sceneValidation";
 import type { SceneDocument } from "./sceneDocument";
 
@@ -30,7 +31,7 @@ export const editorEvents = {
     parameters: z.strictObject({}),
   },
   editorState: {
-    description: "读编辑器现状：忙不忙、提示、打开的面板、选中项、物体清单（名字/id/位置）、分组、时间天气、成片（画幅、时长、播放头、第N镜列表）、机位、演绎人物、撤销步数、内置Agent（是否在回复、可选模型、最近回复）、后台任务。操作前先读一次。",
+    description: "读编辑器现状：忙不忙、提示、打开的面板、选中项、物体清单（名字/id/位置）、分组、时间天气、成片（画幅、时长、播放头、LIVE 镜号 film.shots）、机位、逐镜全片导出镜号 exportShots、演绎人物、撤销步数、内置Agent（是否在回复、可选模型、最近回复）、后台任务。操作前先读一次。",
     parameters: z.strictObject({
       objects: z.boolean().optional().describe("false=不列物体清单（场景物体很多时省篇幅）；默认列前200个"),
       query: z.string().trim().max(80).optional().describe("只列名字或素材名带这几个字的物体"),
@@ -158,9 +159,9 @@ export const editorEvents = {
     }),
   },
   editorCameras: {
-    description: "机位与镜头段（时间轴上的操作）：add在当前视角加一台机位（name可起名）；remove/rename/enable/disable某台机位；format改成片画幅；createShot给camera在start到end秒（成片时间）加一段镜头；retimeShot改第N镜的start/end；removeShot删第N镜；splitShot在成片第at秒把第N镜切成两段；fixLineTiming一键拉长台词说不完的镜头。摆镜头、改景别运镜用stageShots/worldCameras。",
+    description: "机位与镜头段（时间轴上的操作）：add在当前视角加一台机位（name可起名）；remove/rename/enable/disable某台机位；format改成片画幅；createShot给camera在start到end秒（成片时间）加一段镜头；retimeShot改第N镜的start/end；removeShot删第N镜；splitShot在成片第at秒把第N镜切成两段。摆镜头、改景别运镜用stageShots/worldCameras。",
     parameters: z.strictObject({
-      action: z.enum(["add", "remove", "rename", "enable", "disable", "format", "createShot", "retimeShot", "removeShot", "splitShot", "fixLineTiming"]),
+      action: z.enum(["add", "remove", "rename", "enable", "disable", "format", "createShot", "retimeShot", "removeShot", "splitShot"]),
       camera: cameraName.optional(),
       shot: shotNumber.optional(),
       name: z.string().trim().min(1).max(80).optional(),
@@ -180,24 +181,26 @@ export const editorEvents = {
     }),
   },
   editorAutoCoverage: {
-    description: "一键分镜（时间轴上的“分镜”按钮）：按场景里的人和演绎自动排“分镜·”机位并剪好，带遮挡避让；script给台词（每行“角色：台词”）就按对白切镜；pace节奏0.6快切、1正常、1.6舒缓。场景还空着且剧本写了地点时会先搭景。",
+    description: "一键分镜（时间轴上的“分镜”按钮）：按场景里的人和演绎自动排“分镜·”机位并剪好，带遮挡避让；script给角色、可见动作和走位；pace节奏0.6快切、1正常、1.6舒缓。场景还空着且剧本写了地点时会先搭景。",
     parameters: z.strictObject({
       script: z.string().trim().min(1).max(20000).optional(),
       pace: z.number().finite().min(0.4).max(2.5).optional(),
     }),
   },
   editorPrevisScript: {
-    description: "剧本一键预演（“粘贴剧本/按剧本一键预演”按钮）：按剧本地点搭景、按角色站位、定日夜、按对白分镜并打开时间轴。不给script时用画布上连进来的上游剧本。多场剧本只做第一场。",
+    description: "剧本一键预演（“粘贴剧本/按剧本一键预演”按钮）：按剧本地点搭景、按角色站位、定日夜、按可见动作分镜并打开时间轴。不给script时用画布上连进来的上游剧本。多场剧本只做第一场。",
     parameters: z.strictObject({ script: z.string().trim().min(1).max(20000).optional() }),
   },
   editorExport: {
-    description: "导出白模预演视频（720p 或 1080p）：mode=program 按 LIVE 自动切镜合成导出 1 个干净完整视频；mode=cameras 导出每台启用机位的独立同步视频。to=canvas（默认）在画布右侧建视频节点；to=files 存进工作区返回路径。longEdge 1280（720p）或 1920（1080p）。超时会返回 jobId 再用 editorWait 等。",
+    description: "导出 24 fps 无声白模预演视频（无音轨）。mode=shots 时，指定单镜和批量逐镜都从全片第 0 秒锁镜重演所有角色，统一到演绎、启用机位剪辑和手拍中最晚的结束时刻（最长 60 秒）。剪辑区间不裁切素材，手拍按全片时间采样。超时返回 jobId，用 editorWait 等待，不要重复导出。",
     parameters: z.strictObject({
-      mode: z.enum(["program", "cameras"]).optional().describe("program=LIVE 合成单片；cameras=各机位独立视频"),
-      to: z.enum(["canvas", "files"]).optional(),
-      longEdge: z.union([z.literal(1280), z.literal(1920)]).optional(),
+      mode: z.enum(["program", "cameras", "shots"]).optional().describe("program=按 LIVE 自动切镜合成一条；cameras=每台启用机位一条；shots=逐镜全片。省略沿用编辑器当前有效模式"),
+      // JSON Schema 声明下限，运行时在对象层检查，避免宿主把 0 当占位值清掉而误导出全部。
+      shotNumber: z.number().int().optional().meta({ minimum: 1 }).describe("仅 mode=shots：取 editorState.exportShots 的 shotNumber（从 1 开始），不是 film.shots 的 LIVE 镜号。省略导出全部启用机位的原始镜头，含被 LIVE 遮盖的镜头。按开始时间升序，同起点保留机位和镜头原顺序"),
+      to: z.enum(["canvas", "files"]).optional().describe("canvas=在画布右侧建视频节点（默认）；files=逐条存入工作区并返回路径"),
+      longEdge: z.union([z.literal(1280), z.literal(1920)]).optional().describe("按成片画幅设置视频长边像素，默认 1280，可选 1920"),
       items: z.array(z.string()).max(16).optional().describe("兼容旧调用的可选字段，当前仅导出视频"),
-    }),
+    }).refine(args => args.shotNumber === undefined || (args.mode === "shots" && args.shotNumber >= 1), { path: ["shotNumber"], message: "shotNumber 仅用于 mode=shots，镜号从 1 开始" }),
   },
   editorAgentChat: {
     description: "把一句话交给节点里的内置导演Agent去做（和在编辑器对话框里发送一样，结果合并进场景并保存）。适合整段需求：“搭一个夜晚客栈，林冲进门点酒，拍成正反打”。返回它的回复；超过约100秒会先返回jobId，用editorWait取回。model不给时沿用对话框已选的模型，没选过用第一个可用文本模型。",
@@ -251,6 +254,7 @@ const round = (value: number) => Math.round(value * 100) / 100;
 export function summarizeScene(scene: SceneDocument, options: { objects?: boolean; query?: string } = {}) {
   const query = options.query?.trim();
   const listed = options.objects === false ? undefined : scene.objects.filter(object => !query || object.name.includes(query) || object.asset.name.includes(query));
+  const exportShots = getExportShots(scene.cameras ?? []);
   return {
     objectCount: scene.objects.length,
     ...(listed ? {
@@ -259,5 +263,7 @@ export function summarizeScene(scene: SceneDocument, options: { objects?: boolea
     } : {}),
     groups: (scene.objectGroups ?? []).map(group => ({ id: group.id, name: group.name, objects: group.objectIds.length })),
     cameras: (scene.cameras ?? []).map(camera => ({ id: camera.id, name: camera.name, ...(camera.enabled === false ? { enabled: false } : {}), shots: camera.shots?.length ?? 0 })),
+    exportShots: exportShots.slice(0, 200).map(({ shotNumber, camera, shot }) => ({ shotNumber, camera: camera.name, cameraId: camera.id, shotId: shot.id, start: round(shot.start), end: round(shot.end) })),
+    ...(exportShots.length > 200 ? { exportShotsListed: `只列了前200镜（共${exportShots.length}镜）` } : {}),
   };
 }

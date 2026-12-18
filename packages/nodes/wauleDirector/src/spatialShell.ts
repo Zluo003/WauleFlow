@@ -56,7 +56,7 @@ export const buildRoomShellSchema = z.strictObject({
   ceiling: z.boolean().default(false).describe("是否生成封顶天花板（默认false以便俯拍和采光，仰拍室内或需封顶时设true）"),
   walls: z.strictObject({
     north: z.boolean().optional().describe("-Z后墙（默认true）"),
-    south: z.boolean().optional().describe("+Z前墙（默认false，敞开便于主机位拍摄）"),
+    south: z.boolean().optional().describe("+Z前墙（旧版默认false，完整室内应设true，开放布景才设false）"),
     east: z.boolean().optional().describe("+X右墙（默认true）"),
     west: z.boolean().optional().describe("-X左墙（默认true）"),
   }).optional(),
@@ -334,6 +334,16 @@ export function createRoomShellObject(document: SceneDocument, raw: unknown) {
   // 建筑壳体按精确标高落位，关闭重力防止室内家具或门洞标高漂移。
   object.gravityEnabled = false;
 
+  function worldPoint(x: number, z: number) {
+    return { x: round3(args.center.x + x * Math.cos(rad) + z * Math.sin(rad)), z: round3(args.center.z - x * Math.sin(rad) + z * Math.cos(rad)) };
+  }
+  const halfWidth = args.width / 2, halfDepth = args.depth / 2;
+  const interiorCorners = [worldPoint(-halfWidth, -halfDepth), worldPoint(halfWidth, -halfDepth), worldPoint(halfWidth, halfDepth), worldPoint(-halfWidth, halfDepth)];
+  const openingCenters = (args.openings ?? []).map(({ wall, kind, offset }) => {
+    const x = wall === "west" ? -outerHalfX + wallT / 2 : wall === "east" ? outerHalfX - wallT / 2 : offset;
+    const z = wall === "north" ? -outerHalfZ + wallT / 2 : wall === "south" ? outerHalfZ - wallT / 2 : offset;
+    return { wall, kind, ...worldPoint(x, z) };
+  });
   const openSides = (["north", "south", "east", "west"] as const).filter(side => !wallEnabled[side]);
   return {
     object,
@@ -350,11 +360,13 @@ export function createRoomShellObject(document: SceneDocument, raw: unknown) {
       floorTopY: round3(groundY + floorTop),
       ceilingY: round3(groundY + wallTop),
       interiorBounds: {
-        minX: round2(args.center.x - args.width / 2),
-        maxX: round2(args.center.x + args.width / 2),
-        minZ: round2(args.center.z - args.depth / 2),
-        maxZ: round2(args.center.z + args.depth / 2),
+        minX: round2(Math.min(...interiorCorners.map(point => point.x))),
+        maxX: round2(Math.max(...interiorCorners.map(point => point.x))),
+        minZ: round2(Math.min(...interiorCorners.map(point => point.z))),
+        maxZ: round2(Math.max(...interiorCorners.map(point => point.z))),
       },
+      interiorCorners,
+      openingCenters,
       walls: wallEnabled,
       openSides,
       openings: (args.openings ?? []).length,

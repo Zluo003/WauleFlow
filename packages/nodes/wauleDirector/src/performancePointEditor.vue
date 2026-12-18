@@ -1,5 +1,5 @@
 <template>
-  <section class="performancePointEditor" role="dialog" aria-label="锚点编辑" @keydown.stop @pointerdown.stop>
+  <section class="performancePointEditor" role="dialog" aria-label="锚点编辑" @keydown.stop="editKey" @pointerdown.stop>
     <header class="editorHeading">
       <i class="trackDot" :style="{ backgroundColor: color }" aria-hidden="true" />
       <strong :title="name">{{ name }} · 第 {{ index + 1 }} 个点</strong>
@@ -10,18 +10,18 @@
       <div class="editorRow">
         <span class="rowLabel" title="从上一点走到这里的到达时间；首点是播放起点">到达</span>
         <span class="stepper">
-          <button type="button" :disabled="disabled || index === 0 || incomingTeleport" aria-label="提前到达" @click="stepArrival(-0.1)">−</button>
-          <input :value="arrivalText" type="number" min="0" max="86400" step="0.1" :disabled="disabled || index === 0 || incomingTeleport" aria-label="到达时间（秒）" @change="changeArrival" />
-          <button type="button" :disabled="disabled || index === 0 || incomingTeleport" aria-label="推迟到达" @click="stepArrival(0.1)">+</button>
+          <button type="button" :disabled="disabled || index === 0 || incomingTeleport" aria-label="提前到达" @click="setArrival(arrival - 0.1)">−</button>
+          <input :value="arrivalText" type="number" min="0.1" :max="maxFilmSeconds" step="0.1" :disabled="disabled || index === 0 || incomingTeleport" aria-label="到达时间（秒）" @change="changeNumber($event, arrivalText, setArrival)" />
+          <button type="button" :disabled="disabled || index === 0 || incomingTeleport" aria-label="推迟到达" @click="setArrival(arrival + 0.1)">+</button>
         </span>
         <small>{{ formatClock(arrival) }}</small>
       </div>
       <div class="editorRow">
         <span class="rowLabel" title="在这个点停留的秒数">停靠</span>
         <span class="stepper">
-          <button type="button" :disabled="disabled" aria-label="减少停靠时间" @click="stepDwell(-0.5)">−</button>
-          <input :value="dwellText" type="number" min="0" max="300" step="0.5" :disabled="disabled" aria-label="停靠秒数" @change="changeDwell" />
-          <button type="button" :disabled="disabled" aria-label="增加停靠时间" @click="stepDwell(0.5)">+</button>
+          <button type="button" :disabled="disabled" aria-label="减少停靠时间" @click="setDwell(dwell - dwellStep)">−</button>
+          <input :value="dwellText" type="number" min="0" :max="maxFilmSeconds" :step="dwellStep" :disabled="disabled" aria-label="停靠秒数" @change="changeNumber($event, dwellText, setDwell)" />
+          <button type="button" :disabled="disabled" aria-label="增加停靠时间" @click="setDwell(dwell + dwellStep)">+</button>
         </span>
         <small>秒</small>
       </div>
@@ -35,18 +35,18 @@
       <div v-if="!clipRoute" class="editorRow">
         <span class="rowLabel" title="0 急停；越大减速与转向越平滑">惯性</span>
         <span class="stepper">
-          <button type="button" :disabled="disabled" aria-label="减小惯性" @click="stepInertia(-0.1)">−</button>
-          <input :value="inertiaText" type="number" min="0" max="1" step="0.1" :disabled="disabled" aria-label="惯性0到1" @change="changeInertia" />
-          <button type="button" :disabled="disabled" aria-label="增大惯性" @click="stepInertia(0.1)">+</button>
+          <button type="button" :disabled="disabled" aria-label="减小惯性" @click="setInertia(inertia - 0.1)">−</button>
+          <input :value="inertiaText" type="number" min="0" max="1" step="0.1" :disabled="disabled" aria-label="惯性0到1" @change="changeNumber($event, inertiaText, setInertia)" />
+          <button type="button" :disabled="disabled" aria-label="增大惯性" @click="setInertia(inertia + 0.1)">+</button>
         </span>
         <small>{{ inertia <= 0 ? '无惯性' : inertia.toFixed(1) }}</small>
       </div>
       <div class="editorRow">
         <span class="rowLabel">高度</span>
         <span class="stepper">
-          <button type="button" :disabled="disabled" aria-label="降低高度" @click="stepHeight(-0.5)">−</button>
-          <input :value="heightText" type="number" min="-100" max="200" step="0.1" :disabled="disabled" aria-label="高度（米）" @change="changeHeight" />
-          <button type="button" :disabled="disabled" aria-label="升高高度" @click="stepHeight(0.5)">+</button>
+          <button type="button" :disabled="disabled" aria-label="降低高度" @click="setHeight(height - 0.5)">−</button>
+          <input :value="heightText" type="number" min="-100" max="200" step="0.1" :disabled="disabled" aria-label="高度（米）" @change="changeNumber($event, heightText, setHeight)" />
+          <button type="button" :disabled="disabled" aria-label="升高高度" @click="setHeight(height + 0.5)">+</button>
         </span>
         <small>米</small>
       </div>
@@ -81,6 +81,7 @@ import { computed } from "vue";
 import { IconTrash, IconX } from "@tabler/icons-vue";
 import { ElSwitch } from "element-plus";
 import { markMessages, translate } from "@wauleflow/i18n/vue";
+import { maxFilmSeconds } from "./cameraDocument";
 
 const props = defineProps<{ name: string; color: string; index: number; total: number; arrival: number; dwell: number; speed: number; height: number; inertia: number; eventText: string; teleportNext: boolean; incomingTeleport: boolean; followLine?: boolean; parkour?: boolean; disabled?: boolean;
   // 片段式动线（Agent或剪辑生成）：没有逐点惯性和瞬移，这两行不显示。
@@ -89,44 +90,57 @@ const emit = defineEmits<{ updateArrival: [seconds: number]; updateDwell: [secon
 
 const speedPresets = markMessages([{ label: "慢", value: 0.8 }, { label: "中", value: 1.35 }, { label: "快", value: 2.5 }, { label: "飞快", value: 5 }]);
 const arrivalText = computed(() => props.arrival.toFixed(1));
+const dwellStep = computed(() => props.clipRoute ? 0.1 : 0.5);
 const dwellText = computed(() => props.dwell.toFixed(1));
 const heightText = computed(() => props.height.toFixed(1));
 const inertiaText = computed(() => props.inertia.toFixed(1));
 const activeSpeed = computed(() => speedPresets.find(preset => Math.abs(preset.value - props.speed) < 0.01)?.value);
 
 function formatClock(seconds: number) {
-  const total = Math.max(0, seconds);
-  const minutes = Math.floor(total / 60);
-  return `${minutes}:${(total - minutes * 60).toFixed(1).padStart(4, "0")}`;
+  const tenths = Math.round(Math.max(0, seconds) * 10);
+  return `${Math.floor(tenths / 600)}:${((tenths % 600) / 10).toFixed(1).padStart(4, "0")}`;
 }
-function round(value: number, step = 0.1) { return Math.round(value / step) * step; }
-function stepArrival(delta: number) { if (props.index === 0) return; emit("updateArrival", Math.max(0.1, round(props.arrival + delta))); }
-function stepDwell(delta: number) { emit("updateDwell", Math.max(0, round(props.dwell + delta, 0.5))); }
-function stepHeight(delta: number) { emit("updateHeight", round(props.height + delta, 0.1)); }
-function stepInertia(delta: number) { emit("updateInertia", Math.max(0, Math.min(1, round(props.inertia + delta, 0.1)))); }
-function changeArrival(event: Event) {
+let cancelling = false;
+function editKey(event: KeyboardEvent) {
+  if (event.isComposing || event.defaultPrevented) return;
+  const input = event.target instanceof HTMLInputElement ? event.target : null;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    // 移除面板时部分浏览器会触发失焦提交，先取消本次输入。
+    cancelling = true;
+    input?.blur();
+    cancelling = false;
+    emit("close");
+  } else if (event.key === "Enter" && input && input.type !== "checkbox") {
+    event.preventDefault();
+    input.blur();
+  } else if (event.key === "Delete" && !input && !props.disabled && !event.repeat && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    emit("remove");
+  }
+}
+function changeNumber(event: Event, current: string, commit: (value: number) => void) {
   const input = event.target as HTMLInputElement;
-  if (props.index === 0 || !input.checkValidity() || !Number.isFinite(input.valueAsNumber)) { input.value = arrivalText.value; return; }
-  emit("updateArrival", Math.max(0.1, round(input.valueAsNumber)));
+  const value = input.valueAsNumber;
+  // 由宿主回传实际值；即使变更被约束到原值，也不残留未生效的输入。
+  input.value = current;
+  if (!cancelling && Number.isFinite(value) && !props.disabled) commit(value);
 }
-function changeDwell(event: Event) {
-  const input = event.target as HTMLInputElement;
-  if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) { input.value = dwellText.value; return; }
-  emit("updateDwell", Math.max(0, round(Math.min(300, input.valueAsNumber), 0.5)));
+function bounded(value: number, min: number, max: number, step = 0.1) {
+  const scale = 1 / step;
+  return Math.min(max, Math.max(min, Math.round(value * scale) / scale));
 }
-function changeInertia(event: Event) {
-  const input = event.target as HTMLInputElement;
-  if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) { input.value = inertiaText.value; return; }
-  emit("updateInertia", Math.max(0, Math.min(1, round(input.valueAsNumber, 0.1))));
+function setArrival(value: number) {
+  if (props.index > 0 && !props.incomingTeleport) emit("updateArrival", bounded(value, 0.1, maxFilmSeconds));
 }
-function changeHeight(event: Event) {
-  const input = event.target as HTMLInputElement;
-  if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) { input.value = heightText.value; return; }
-  emit("updateHeight", round(Math.max(-100, Math.min(200, input.valueAsNumber))));
-}
+function setDwell(value: number) { emit("updateDwell", bounded(value, 0, maxFilmSeconds, dwellStep.value)); }
+function setHeight(value: number) { emit("updateHeight", bounded(value, -100, 200)); }
+function setInertia(value: number) { emit("updateInertia", bounded(value, 0, 1)); }
 function changeEventText(event: Event) {
   const input = event.target as HTMLInputElement;
-  emit("updateEventText", input.value.trim());
+  const text = input.value.trim();
+  input.value = props.eventText;
+  if (!cancelling && !props.disabled) emit("updateEventText", text);
 }
 function changeTeleport(event: Event) {
   const input = event.target as HTMLInputElement;

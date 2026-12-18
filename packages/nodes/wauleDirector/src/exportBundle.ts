@@ -1,5 +1,5 @@
 import { t, translate } from "@wauleflow/i18n/vue";
-// ACT: 多机位视频导出包：右上角导出面板、外部总Agent的 editorExport 共用一套定义；画布里为每台启用机位建视频节点，独立打开或下载时打包为 ZIP（单机位直下视频）。
+// ACT: 成片、机位与逐镜全片共用视频交付结构。浏览器下载单条直出，多条打包为 ZIP。
 
 /** 导出进度：phase 是正在做的那一步（“机位 1/6 · 机位 1”），done/total 是按耗时估的工作量，startedAt 用来估剩余时间。 */
 export type ExportProgress = { phase: string; done: number; total: number; startedAt: number };
@@ -19,9 +19,15 @@ const crcTable = (() => {
   for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; table[n] = c >>> 0; }
   return table;
 })();
-function crc32(data: Uint8Array) {
+// 全程多机位素材可能很大，分块计算校验值，打包时直接引用原视频，不在 JS 内存里再留整套副本。
+async function crc32(file: Blob, signal?: AbortSignal) {
   let c = 0xffffffff;
-  for (let index = 0; index < data.length; index++) c = crcTable[(c ^ data[index]!) & 255]! ^ (c >>> 8);
+  const chunkSize = 1024 * 1024;
+  for (let offset = 0; offset < file.size; offset += chunkSize) {
+    const data = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
+    signal?.throwIfAborted();
+    for (let index = 0; index < data.length; index++) c = crcTable[(c ^ data[index]!) & 255]! ^ (c >>> 8);
+  }
   return (c ^ 0xffffffff) >>> 0;
 }
 
@@ -48,7 +54,9 @@ export function createYielder(budget = 32) {
 }
 
 /** 最小的 ZIP（只存不压：图片、视频本来就压缩过）。文件名按 UTF-8 标记，Windows 资源管理器、macOS 解出来中文不乱码。每个文件之间让出主线程。 */
-export async function createZip(entries: { path: string; file: Blob }[], date = new Date(), onEntry?: () => void): Promise<Blob> {
+export async function createZip(entries: { path: string; file: Blob }[], date = new Date(), onEntry?: () => void, signal?: AbortSignal): Promise<Blob> {
+  signal?.throwIfAborted();
+  if (entries.length >= 0xffff) throw new Error("导出文件数量超过 ZIP 限制，请分批导出");
   const encoder = new TextEncoder();
   const parts: BlobPart[] = [], central: BlobPart[] = [];
   const time = (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1);
@@ -56,23 +64,27 @@ export async function createZip(entries: { path: string; file: Blob }[], date = 
   let offset = 0, centralSize = 0;
   for (const entry of entries) {
     const name = encoder.encode(entry.path);
-    const data = new Uint8Array(await entry.file.arrayBuffer());
-    const crc = crc32(data);
+    const size = entry.file.size;
+    if (name.length > 0xffff) throw new Error("导出文件名过长");
+    const nextOffset = offset + 30 + name.length + size;
+    centralSize += 46 + name.length;
+    if (nextOffset + centralSize + 22 >= 0xffffffff) throw new Error("视频包超过 ZIP 大小限制，请分批导出");
+    const crc = await crc32(entry.file, signal);
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true); local.setUint16(4, 20, true); local.setUint16(6, 0x0800, true);
     local.setUint16(10, time, true); local.setUint16(12, day, true); local.setUint32(14, crc, true);
-    local.setUint32(18, data.length, true); local.setUint32(22, data.length, true); local.setUint16(26, name.length, true);
-    parts.push(local.buffer, name, data);
+    local.setUint32(18, size, true); local.setUint32(22, size, true); local.setUint16(26, name.length, true);
+    parts.push(local.buffer, name, entry.file);
     const header = new DataView(new ArrayBuffer(46));
     header.setUint32(0, 0x02014b50, true); header.setUint16(4, 20, true); header.setUint16(6, 20, true); header.setUint16(8, 0x0800, true);
     header.setUint16(12, time, true); header.setUint16(14, day, true); header.setUint32(16, crc, true);
-    header.setUint32(20, data.length, true); header.setUint32(24, data.length, true); header.setUint16(28, name.length, true);
+    header.setUint32(20, size, true); header.setUint32(24, size, true); header.setUint16(28, name.length, true);
     header.setUint32(42, offset, true);
     central.push(header.buffer, name);
-    offset += 30 + name.length + data.length;
-    centralSize += 46 + name.length;
+    offset = nextOffset;
     onEntry?.();
     await yieldToBrowser();
+    signal?.throwIfAborted();
   }
   const end = new DataView(new ArrayBuffer(22));
   end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);

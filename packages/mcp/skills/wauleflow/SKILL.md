@@ -76,9 +76,10 @@ description: 通过 WauleFlow MCP 操作工作区、多画布、全部 9 类画�
 
 启用白模预演节点后自动提供 `kilnPrepare`、`kilnTool`、`kilnExport`（需工作区，无需打开画布界面）。同一 MCP 会话内持久化保存已审阅 GLB 缓存，支持完整渲染审查到导出闭环（会话关闭或重启后缓存清空，须重新出图审阅）。
 
-1. **准备环境**：首次或升级后调用 `kilnPrepare`（`{}`）准备固定 `@instruktlabs/kiln` 1.10.1 运行环境（需本机 Node.js 22.2+）。
+1. **准备环境**：首次或升级后调用 `kilnPrepare`（`{}`）准备插件固定的 `@instruktlabs/kiln` 运行环境（需本机 Node.js 22.2+），实际版本以返回的 `version` 为准。
 2. **查阅契约与建模审阅**：调用 `kilnTool`：
-   - `name: "schemas", args: {}` 获取全部官方操作参数结构；`name: "kiln_discover"` 查询真实 API、示例与限制（仅允许纯 Kiln kit 与安全 THREE 能力，禁止主机 I/O、动态代码及反射）。
+   - `name: "schemas", args: {}` 获取开放的操作参数结构；`name: "kiln_discover"` 查询真实 API、示例与限制（仅允许纯 Kiln helper 与安全 THREE 能力，禁止主机 I/O、动态代码及反射）。
+   - `code` 是普通 JavaScript 脚本：顶层声明 `const meta` 和无参 `function build()`，直接调用全局 helper 并返回根对象，不写 `import`、`export` 或 `kit.xxx`。
    - 用 `kiln_validate` / `kiln_render` 提交源码并保留返回的完整 `sha256:...` `programRef`（源码不可变保存于工作区 `assets/wauleDirector/kiln/source/`）。
    - 用 `kiln_source` 读源码、`kiln_edit` 精确修改、`kiln_render` / `kiln_inspect` / `kiln_screenshot_animation` / `kiln_view_interior` 获取真实多视图截图进行几何审查。
 3. **精确导出与入景**：对本会话已出图审阅的 `programRef` 调用 `kilnExport`（`{ programRef, name?, programId? }`；迭代旧模型传原 `programId` 保持谱系），GLB 落盘至 `assets/wauleDirector/kiln/models/`，交付清单落盘至 `assets/wauleDirector/kiln/deliveries/`。随后在白模预演节点中通过 `node:worldImportAsset`（校验源码与 GLB 双哈希及交付清单）或 `node:editorImportModel` 放入 3D 场景。

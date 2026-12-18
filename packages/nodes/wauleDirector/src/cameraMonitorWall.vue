@@ -46,7 +46,7 @@
             <span v-if="index < 9" class="hotkeyBadge" :class="{ live: programCameraId === camera.id }" :title="`按键盘 ${index + 1} 切入 ${camera.name}`">{{ index + 1 }}</span>
             <span class="cellName"><i class="cameraDot" aria-hidden="true" />{{ camera.name }}</span>
             <span v-if="programCameraId === camera.id" class="liveBadge">LIVE</span>
-            <span class="cellFocal">{{ Math.round(camera.frame.focalLength) }}mm</span>
+            <span class="cellFocal">{{ Math.round(sampleContinuousCamera(camera, time).focalLength) }}mm</span>
           </div>
           <div class="cellActions" @click.stop>
             <button type="button" class="cutButton" :disabled="disabled" title="在当前播放头切入此机位至成片" @click="emit('cutToCamera', camera.id)">
@@ -64,13 +64,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { IconBroadcast, IconCameraPlus, IconLayoutGrid, IconSparkles, IconWand, IconX } from "@tabler/icons-vue";
-import type { SceneCamera } from "./cameraDocument";
+import { sampleContinuousCamera, type SceneCamera } from "./cameraDocument";
 import { performanceColor } from "./performanceOverlay";
 
 const props = withDefaults(defineProps<{
   cameras: readonly SceneCamera[];
   selectedCameraId?: string;
   programCameraId?: string;
+  time?: number;
   aspect?: number;
   running?: boolean;
   disabled?: boolean;
@@ -79,6 +80,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   selectedCameraId: "",
   programCameraId: "",
+  time: 0,
   aspect: 16 / 9,
   running: false,
   disabled: false,

@@ -1,8 +1,7 @@
 import { z } from "@wauleflow/nodes-scaffold/runtime";
 import { skeletalMotionSchema } from "./skeletalMotion";
-import { getPerformanceDefaultSpeed, type PerformanceEvent, type PerformanceTrack } from "./performanceDocument";
+import { getPerformanceEventTiming, getPerformanceSegmentDuration, type PerformanceEvent, type PerformanceTrack } from "./performanceDocument";
 import type { SceneObject } from "./sceneDocument";
-import { getCharacterAnimation } from "./characterAnimations";
 
 const coordinate = z.number().finite().min(-10000).max(10000);
 const vector = z.tuple([coordinate, coordinate, coordinate]);
@@ -94,53 +93,44 @@ function distance(left: readonly number[], right: readonly number[]) { return Ma
 function objectPoint(object: SceneObject): [number, number, number] { return [object.position.x, object.position.y, object.position.z]; }
 
 // ACT: 旧存档只在首次编辑时写入clips；读取不迁移、不开门、不修改模型初态。
-export function getPerformanceClips(track: PerformanceTrack, object: SceneObject): PerformanceClip[] {
+export function getPerformanceClips(track: PerformanceTrack, _object: SceneObject): PerformanceClip[] {
   if (track.clips) return track.clips;
   if (track.controller === "object") return [];
   const clips: PerformanceClip[] = [];
   let cursor = 0;
-  let previous = objectPoint(object);
   for (let index = 0; index < track.points.length; index++) {
     const point = track.points[index]!;
-    const length = distance(previous, point);
-    const duration = index > 0 && track.segmentSeconds?.[index - 1] ? track.segmentSeconds[index - 1]! : length / getPerformanceDefaultSpeed(track);
+    const duration = index > 0 ? getPerformanceSegmentDuration(track, index - 1) : 0;
     // ACT: 演绎起点由首点决定，运行时直接瞬移过去；瞬移分段同样不生成移动段。
-    if (index > 0 && !track.teleports?.includes(index - 1) && length > 0.001 && duration > 0.001) {
-      clips.push({ id: "move" + index, name: "移动 " + index, start: cursor, sourceDuration: duration, sourceIn: 0, sourceOut: duration, rate: 1, kind: "move", points: [previous, point], ...(track.mode ? { mode: track.mode } : {}) });
+    if (duration > 0) {
+      clips.push({ id: "move" + index, name: "移动 " + index, start: cursor, sourceDuration: Math.max(0.001, duration), sourceIn: 0, sourceOut: duration, rate: 1, kind: "move", points: [track.points[index - 1]!, point], ...(track.mode ? { mode: track.mode } : {}) });
       cursor += duration;
     }
     const event = track.events?.find(event => event.at === index);
     if (event && event.seconds !== 0) {
-      const library = event.animation ? getCharacterAnimation(event.animation) : undefined;
-      const sourceIn = event.sourceIn ?? 0;
-      const sourceOut = event.sourceOut ?? library?.duration ?? (event.seconds !== undefined ? sourceIn + event.seconds * (event.rate ?? 1) : event.motion?.keyframes.at(-1)?.time ?? 3);
-      const sourceDuration = library?.duration ?? Math.max(sourceOut, event.motion?.keyframes.at(-1)?.time ?? 0);
-      const rate = event.rate ?? (library && event.seconds ? (sourceOut - sourceIn) / event.seconds : 1);
-      if (sourceOut > sourceIn) {
+      const { seconds, sourceDuration, sourceIn, sourceOut, rate } = getPerformanceEventTiming(event);
+      if (seconds > 0 && sourceOut > sourceIn) {
         const clip: PerformanceClip = { id: event.clipId ?? "event" + index, name: event.text, start: cursor, sourceDuration, sourceIn, sourceOut, rate, kind: "pose", ...(event.motion ? { motion: event.motion } : {}), ...(event.animation ? { animation: event.animation } : {}), ...(event.action ? { action: event.action } : {}), ...(event.target ? { target: event.target } : {}) };
         clips.push(clip);
-        cursor += getPerformanceClipDuration(clip);
       }
+      cursor += seconds;
     }
-    previous = point;
   }
   return clips;
 }
 
 // 时间轴用：由已生成的move片段反推每个路径点的到达偏移，锚点与移动条边界严格对齐。
 export function getPerformancePointOffsets(clips: PerformanceClip[], pointCount: number) {
-  const offsets: number[] = [0];
+  const offsets = Array<number>(pointCount).fill(0);
   for (const clip of clips) {
-    if (clip.kind !== "move") continue;
-    const match = /^move(\d+)$/.exec(clip.id);
+    const match = clip.kind === "move" ? /^move(\d+)$/.exec(clip.id) : clip.kind === "pose" ? /^event(\d+)$/.exec(clip.id) : null;
     if (!match) continue;
-    const index = Number(match[1]);
-    while (offsets.length <= index) offsets.push(offsets.at(-1)!);
-    // 锚点取该段移动结束时刻（到达该点），而不是离开上一点的片段起点。
-    offsets[index] = clip.start + getPerformanceClipDuration(clip);
+    // 瞬移没有移动条，下一点也不能早于前一点的动作结束。
+    const index = Number(match[1]) + (clip.kind === "pose" ? 1 : 0);
+    if (index > 0 && index < pointCount) offsets[index] = Math.max(offsets[index]!, clipEnd(clip));
   }
-  while (offsets.length < pointCount) offsets.push(offsets.at(-1) ?? 0);
-  return offsets.slice(0, pointCount);
+  for (let index = 1; index < pointCount; index++) offsets[index] = Math.max(offsets[index]!, offsets[index - 1]!);
+  return offsets;
 }
 
 function slicedPath(clip: Extract<PerformanceClip, { kind: "move" }>, sourceOut: number): [number, number, number][] {
@@ -161,11 +151,35 @@ function slicedPath(clip: Extract<PerformanceClip, { kind: "move" }>, sourceOut:
 
 // ACT: 导航仍由既有Navcat/Yuka执行；片段时间是排期，碰撞或重新定位可延长实际执行。
 export function materializePerformanceTrack(track: PerformanceTrack, object: SceneObject): PerformanceTrack {
-  if (!track.clips || track.controller === "object") return track;
-  const clips = track.clips.filter(clip => clip.enabled !== false && (clip.kind === "move" || clip.kind === "pose")).slice().sort((left, right) => left.start - right.start);
-  const points: PerformanceTrack["points"] = [objectPoint(object)];
+  if (track.controller === "object") return track;
+  if (!track.clips) {
+    if (!track.events?.length) return track;
+    const events = track.events.map(event => {
+      if (event.seconds === 0) return event;
+      const { seconds, sourceOut, rate } = getPerformanceEventTiming(event);
+      return { ...event, seconds, sourceOut, rate, clipId: event.clipId ?? "event" + event.at, clipKind: event.clipKind ?? "pose" };
+    });
+    return { ...track, events };
+  }
+  const clips = track.clips.filter(clip => clip.enabled !== false && (clip.kind === "move" || clip.kind === "pose")).sort((left, right) => left.start - right.start);
+  const firstMove = clips.find((clip, index) => clip.kind === "move" && clips[index + 1]?.start !== clip.start);
+  const origin = firstMove?.kind === "move" && !track.teleports?.includes(0) ? slicedPath(firstMove, firstMove.sourceOut)[0]! : track.points[0] ?? objectPoint(object);
+  const points: PerformanceTrack["points"] = [origin];
   const events: PerformanceEvent[] = [];
   const segmentSeconds: number[] = [];
+  // 旧轨首次剪辑后，等待和动作会插入重复点，不能直接沿用旧分段下标。
+  const teleports: number[] = [];
+  const inertias: number[] = [track.inertias?.[0] ?? 0];
+  const jumps = [...track.teleports ?? []].sort((a, b) => a - b);
+  let jump = 0;
+  function appendJumpsBefore(point: number) {
+    while (jump < jumps.length && jumps[jump]! < point) {
+      const target = jumps[jump++]! + 1;
+      teleports.push(points.length - 1);
+      points.push(track.points[target]!);
+      segmentSeconds.push(0);
+    }
+  }
   let cursor = 0;
   for (let index = 0; index < clips.length; index++) {
     const clip = clips[index]!;
@@ -176,8 +190,10 @@ export function materializePerformanceTrack(track: PerformanceTrack, object: Sce
       segmentSeconds.push(0);
       events.push({ at: points.length - 1, text: "等待片段开始", seconds: clip.start - cursor, action: "wait" });
     }
-    const sourceOut = clip.sourceIn + duration * clip.rate;
+    const sourceOut = getPerformanceClipSourceTime(clip, duration);
     if (clip.kind === "move") {
+      const endPoint = Number(/^move(\d+)$/.exec(clip.id)?.[1]);
+      if (endPoint < track.points.length) appendJumpsBefore(endPoint - 1);
       const path = slicedPath(clip, sourceOut);
       const destination = path.slice(1);
       let previous = path[0]!;
@@ -185,18 +201,21 @@ export function materializePerformanceTrack(track: PerformanceTrack, object: Sce
       const length = lengths.reduce((sum, value) => sum + value, 0);
       for (let pathIndex = 0; pathIndex < destination.length; pathIndex++) {
         points.push(destination[pathIndex]!);
-        segmentSeconds.push(length > 0.001 ? duration * lengths[pathIndex]! / length : 0);
+        segmentSeconds.push(length > 0 ? duration * lengths[pathIndex]! / length : 0);
       }
-      if (!destination.length) { points.push([...points.at(-1)!]); segmentSeconds.push(0); }
-      events.push({ at: points.length - 1, text: clip.name, seconds: 0, action: "wait", clipId: clip.id, clipKind: "move", clipOrigin: path[0]! });
+      if (track.inertias?.[endPoint]) inertias[points.length - 1] = track.inertias[endPoint]!;
+      events.push({ at: points.length - 1, text: clip.name, seconds: length > 0 ? 0 : duration, action: "wait", clipId: clip.id, clipKind: "move", clipOrigin: path[0]! });
     } else if (clip.kind === "pose") {
+      const sourceEvent = track.events?.find(event => (event.clipId ?? "event" + event.at) === clip.id);
+      if (sourceEvent) appendJumpsBefore(sourceEvent.at);
       points.push([...points.at(-1)!]);
       segmentSeconds.push(0);
       events.push({ at: points.length - 1, text: clip.name, seconds: duration, action: clip.action ?? "wait", clipId: clip.id, clipKind: "pose", sourceIn: clip.sourceIn, sourceOut, rate: clip.rate, ...(clip.motion ? { motion: clip.motion } : {}), ...(clip.animation ? { animation: clip.animation } : {}), ...(clip.target ? { target: clip.target } : {}) });
     }
     cursor = clip.start + duration;
   }
-  return { ...track, clips: undefined, points, events, segmentSeconds, ...(clips.length ? {} : { enabled: false }) };
+  if (clips.length) appendJumpsBefore(track.points.length);
+  return { ...track, clips: undefined, points, events, segmentSeconds, teleports: teleports.length ? teleports : undefined, inertias: track.inertias ? Array.from(points, (_, index) => inertias[index] ?? 0) : undefined, ...(clips.length ? {} : { enabled: false }) };
 }
 
 // ACT: 片段式动线（Agent或剪辑生成，路线存在各移动片段里）在场景里按时间首尾接成一条路线显示和拖动。
@@ -320,7 +339,7 @@ export function getClipRouteTiming(clips: readonly PerformanceClip[]): ClipRoute
     const into = refs.find(ref => ref.index > 0);
     const out = refs.find(ref => { const clip = move(ref); return !!clip && ref.index < clip.points.length - 1; });
     const intoClip = move(into), outClip = move(out);
-    const arrival = intoClip ? moveTimeAt(intoClip, into!.index) : outClip ? moveTimeAt(outClip, out!.index) : 0;
+    const arrival = intoClip ? moveTimeAt(intoClip, into!.index) : outClip && arrivals.length ? moveTimeAt(outClip, out!.index) : 0;
     arrivals.push(arrival);
     departures.push(outClip ? moveTimeAt(outClip, out!.index) : arrival);
     incoming.push(intoClip?.id);
@@ -339,11 +358,12 @@ function splitMoveAtRoutePoint(clips: readonly PerformanceClip[], index: number)
   for (const ref of getClipRoute(clips).refs[index] ?? []) {
     const clip = clips.find(item => item.id === ref.clipId);
     if (clip?.kind !== "move" || ref.index <= 0 || ref.index >= clip.points.length - 1) continue;
-    const at = moveTimeAt(clip, ref.index);
-    const head = round3(at - clip.start), tail = round3(clipEnd(clip) - at);
-    if (head < 0.01 || tail < 0.01) return [...clips];
-    const first: MoveClip = { ...clip, points: clip.points.slice(0, ref.index + 1), sourceIn: 0, sourceDuration: head, sourceOut: head, rate: 1 };
-    const second: MoveClip = { ...clip, id: crypto.randomUUID(), name: clip.name + " ·2", start: round3(at), points: clip.points.slice(ref.index), sourceIn: 0, sourceDuration: tail, sourceOut: tail, rate: 1 };
+    // 按原路径弧长切源时间，只平移后段的源坐标，保留两侧裁剪和倍率。
+    const cut = arcFractions(clip.points)[ref.index]! * clip.sourceDuration;
+    if (cut <= clip.sourceIn || cut >= clip.sourceOut || cut < 0.001 || clip.sourceDuration - cut < 0.001) return [...clips];
+    const at = clip.start + (cut - clip.sourceIn) / clip.rate;
+    const first: MoveClip = { ...clip, points: clip.points.slice(0, ref.index + 1), sourceDuration: cut, sourceOut: cut };
+    const second: MoveClip = { ...clip, id: crypto.randomUUID(), name: clip.name.slice(0, 157) + " ·2", start: at, points: clip.points.slice(ref.index), sourceIn: 0, sourceOut: clip.sourceOut - cut, sourceDuration: clip.sourceDuration - cut };
     return clips.flatMap(item => item.id === clip.id ? [first, second] : [item]);
   }
   return [...clips];
@@ -382,7 +402,8 @@ export function setClipRouteSpeed(clips: readonly PerformanceClip[], index: numb
 }
 /** 走进第index个点的速度（米/秒），按走到它的那段移动算。 */
 export function getClipRouteSpeed(clips: readonly PerformanceClip[], index: number) {
-  const clip = clips.find(item => item.id === getClipRouteTiming(clips).incoming[index]);
+  const clipId = getClipRouteTiming(clips).incoming[index];
+  const clip = clips.find(item => item.id === clipId);
   if (clip?.kind !== "move") return undefined;
   const seconds = getPerformanceClipDuration(clip);
   return seconds > 0.001 ? pathLength(clip.points) * (clip.sourceOut - clip.sourceIn) / clip.sourceDuration / seconds : undefined;

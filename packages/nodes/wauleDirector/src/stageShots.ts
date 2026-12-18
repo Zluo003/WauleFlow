@@ -9,9 +9,13 @@ import {
   cameraMovePresets,
   cameraTrackSchema,
   focalLimits,
+  getShotKeyValues,
+  getTakeHeight,
   getTopShotFront,
   maxFilmSeconds,
   minShotSeconds,
+  reframeCameraTake,
+  sampleCameraTake,
   setCameraTakePath,
   shotSizeKinds,
   updateCameraTake,
@@ -20,10 +24,12 @@ import {
   type CameraFraming,
   type CameraMovePreset,
   type CameraShakeStyle,
+  type CameraShot,
   type CameraTake,
   type CameraTracking,
   type FilmFormat,
   type SceneCamera,
+  type ShotKey,
 } from "./cameraDocument";
 import {
   resolveCollisionFreeCameraPath,
@@ -32,10 +38,9 @@ import {
   type CameraSightProbe,
   type CameraVec3,
 } from "./cameraKinematics";
+import { getPerformanceClipDuration, getPerformanceClips, getPerformanceClipSourceTime, type PerformanceClip } from "./performanceClips";
 import { getPerformanceTracks } from "./performanceDocument";
-import { getPerformanceClipDuration, getPerformanceClips } from "./performanceClips";
 import type { SceneDocument, SceneObject } from "./sceneDocument";
-import { estimateLineSeconds } from "./shotCoverage";
 import { isStageActor, resolveStageRef, stageLabels } from "./stageDirector";
 import { footprintOf, sightProbeFor, type StageGeometry } from "./stageSeats";
 
@@ -52,7 +57,7 @@ const norm = (x: number, z: number): P => { const length = Math.hypot(x, z) || 1
 const yawOf = (dir: P) => Math.atan2(dir.x, dir.z) * 180 / Math.PI;
 const dirOf = (yaw: number): P => ({ x: Math.sin(yaw * Math.PI / 180), z: Math.cos(yaw * Math.PI / 180) });
 
-export type ProgramRow = { number: number; start: number; end: number; cameraId: string; shotId?: string; note?: string; lineTooLong?: boolean; crossesAxis?: boolean };
+export type ProgramRow = { number: number; start: number; end: number; cameraId: string; shotId?: string; note?: string; crossesAxis?: boolean };
 type SizeKind = (typeof shotSizeKinds)[number];
 type AngleKind = (typeof cameraAngleKinds)[number];
 type MoveKind = (typeof cameraMoveKinds)[number];
@@ -112,19 +117,32 @@ export function parsePace(value?: number | string) {
   return Number.isFinite(number) ? Math.max(0.4, Math.min(2.5, number)) : 1;
 }
 
+// 稀疏关键帧未写的分量继承上一帧，与直接控制的播放规则一致。
+function transformFrames(clip: Extract<PerformanceClip, { kind: "transform" }>) {
+  let position = [0, 0, 0], rotation = [0, 0, 0], scale = [1, 1, 1];
+  return clip.keyframes.map(frame => {
+    position = frame.position ?? position;
+    rotation = frame.rotation ?? rotation;
+    scale = frame.scale ?? scale;
+    return { time: frame.time, position, rotation, scale };
+  });
+}
+
 /** 某人在成片某一刻大概站在哪、朝哪（按轨道片段估算，不跑导航）。 */
 export function stagePoseAt(document: SceneDocument, objectId: string, time: number): { at: P; y: number; facing: P; moving: boolean } | undefined {
   const object = document.objects.find(item => item.id === objectId);
   if (!object) return undefined;
   const front = footprintOf(object.asset)?.front ?? { x: 0, z: 1 };
   const yaw0 = object.rotation.y + yawOf(front);
-  let at: P = { x: object.position.x, z: object.position.z }, facing = dirOf(yaw0), moving = false;
+  let at: P = { x: object.position.x, z: object.position.z }, y = object.position.y, facing = dirOf(yaw0), moving = false;
   const track = getPerformanceTracks(document.life, document.objects, document.objectGroups).find(item => item.objectId === objectId && item.enabled !== false);
-  if (!track) return { at, y: object.position.y, facing, moving };
+  if (!track) return { at, y, facing, moving };
   for (const clip of getPerformanceClips(track, object).filter(clip => clip.enabled !== false).sort((a, b) => a.start - b.start)) {
     if (clip.start > time) break;
+    const local = getPerformanceClipSourceTime(clip, time - clip.start);
+    const playing = time < clip.start + getPerformanceClipDuration(clip);
     if (clip.kind === "move" && clip.points.length >= 2) {
-      const progress = Math.max(0, Math.min(1, (time - clip.start) / Math.max(0.01, getPerformanceClipDuration(clip))));
+      const progress = local / clip.sourceDuration;
       const points = clip.points.map(point => ({ x: point[0], z: point[2] }));
       const lengths = points.map((point, index) => index ? dist(points[index - 1]!, point) : 0);
       let travel = progress * (lengths.reduce((sum, value) => sum + value, 0) || 1);
@@ -132,28 +150,30 @@ export function stagePoseAt(document: SceneDocument, objectId: string, time: num
         if (travel <= lengths[index]! || index === points.length - 1) {
           const t = lengths[index]! ? Math.min(1, travel / lengths[index]!) : 1;
           at = { x: points[index - 1]!.x + (points[index]!.x - points[index - 1]!.x) * t, z: points[index - 1]!.z + (points[index]!.z - points[index - 1]!.z) * t };
-          facing = norm(points[index]!.x - points[index - 1]!.x, points[index]!.z - points[index - 1]!.z);
+          y = clip.points[index - 1]![1] + (clip.points[index]![1] - clip.points[index - 1]![1]) * t;
+          if (lengths[index]) facing = norm(points[index]!.x - points[index - 1]!.x, points[index]!.z - points[index - 1]!.z);
           break;
         }
         travel -= lengths[index]!;
       }
-      moving = progress < 1;
+      moving = playing;
     } else if (clip.kind === "transform") {
-      const frames = clip.keyframes;
-      const local = Math.min(time - clip.start, frames.at(-1)!.time);
+      const frames = transformFrames(clip);
       let index = 1;
       while (index < frames.length - 1 && frames[index]!.time < local) index++;
       const before = frames[index - 1]!, after = frames[index]!;
       const alpha = Math.max(0, Math.min(1, (local - before.time) / Math.max(0.001, after.time - before.time)));
-      const pick = (a: readonly number[] | undefined, b: readonly number[] | undefined, axis: number) => (a?.[axis] ?? 0) + ((b?.[axis] ?? a?.[axis] ?? 0) - (a?.[axis] ?? 0)) * alpha;
-      const lx = pick(before.position, after.position, 0), lz = pick(before.position, after.position, 2);
+      const pick = (axis: number) => before.position[axis]! + (after.position[axis]! - before.position[axis]!) * alpha;
+      const lx = pick(0) * object.scale.x, lz = pick(2) * object.scale.z;
+      y = object.position.y + pick(1) * object.scale.y;
       const turn = object.rotation.y * Math.PI / 180;
       at = { x: object.position.x + lx * Math.cos(turn) + lz * Math.sin(turn), z: object.position.z - lx * Math.sin(turn) + lz * Math.cos(turn) };
-      facing = dirOf(yaw0 + pick(before.rotation, after.rotation, 1));
-      moving = local < frames.at(-1)!.time && JSON.stringify(before.position) !== JSON.stringify(after.position);
+      const delta = after.rotation[1]! - before.rotation[1]!;
+      facing = dirOf(yaw0 + before.rotation[1]! + (delta - 360 * Math.round(delta / 360)) * alpha);
+      moving = playing && local < after.time && before.position.some((value, axis) => value !== after.position[axis]);
     }
   }
-  return { at, y: object.position.y, facing, moving };
+  return { at, y, facing, moving };
 }
 
 /** 关键帧旋转（XYZ欧拉角，度）让身体竖轴偏离竖直多少度。 */
@@ -172,16 +192,17 @@ export type PerformanceBeats = {
 function isTemplateAmbientTrack(track: { id: string; name?: string }) {
   return track.name === "路人" || track.name === "群演挪步" || /(?:Walk|Mill|Drive)\d+$/.test(track.id);
 }
-/** 演绎里真实发生的说话、走动、动作（按轨道片段的实际时间），一键分镜按它切镜。 */
+/** 演绎里真实发生的走动、动作和旧项目的交谈片段（按轨道片段的实际时间），一键分镜按它切镜。 */
 export function performanceBeats(document: SceneDocument): PerformanceBeats {
   const beats: PerformanceBeats = { talks: [], moves: [], acts: [], end: 0 };
-  const enabledTracks = getPerformanceTracks(document.life, document.objects, document.objectGroups).filter(track => track.enabled !== false);
-  const featured = enabledTracks.filter(track => !isTemplateAmbientTrack(track));
-  const targetTracks = featured.length ? featured : enabledTracks;
-  for (const track of targetTracks) {
-    const object = document.objects.find(item => item.id === track.objectId);
+  const visible = new Map(document.objects.filter(object => object.visible).map(object => [object.id, object]));
+  const enabledTracks = getPerformanceTracks(document.life, document.objects, document.objectGroups).filter(track => track.enabled !== false && visible.has(track.objectId));
+  // 群演不抢主角的切镜节拍，但仍参与整场表演计时。
+  const hasFeatured = enabledTracks.some(track => !isTemplateAmbientTrack(track));
+  for (const track of enabledTracks) {
+    const object = visible.get(track.objectId);
     if (!object) continue;
-    const actor = isStageActor(object);
+    const actor = isStageActor(object) && (!hasFeatured || !isTemplateAmbientTrack(track));
     for (const clip of getPerformanceClips(track, object).filter(item => item.enabled !== false).sort((a, b) => a.start - b.start)) {
       if (clip.start >= maxFilmSeconds) continue;
       const start = clip.start, end = Math.min(maxFilmSeconds, clip.start + getPerformanceClipDuration(clip));
@@ -191,10 +212,11 @@ export function performanceBeats(document: SceneDocument): PerformanceBeats {
       if (clip.kind === "move") beats.moves.push({ objectId: object.id, start, end });
       else if (clip.kind === "transform") {
         // 直接控制的人（坐着、胶囊人）：从关键帧里认出哪几段在走（位置在变）、哪几段在做动作（只转身、倾斜、压扁）。
-        const frames = clip.keyframes;
+        const frames = transformFrames(clip);
         for (let index = 1; index < frames.length; index++) {
           const before = frames[index - 1]!, after = frames[index]!;
-          const from = start + before.time, to = Math.min(maxFilmSeconds, start + after.time);
+          const from = Math.max(start, start + (before.time - clip.sourceIn) / clip.rate);
+          const to = Math.min(end, start + (after.time - clip.sourceIn) / clip.rate);
           if (from >= maxFilmSeconds || to <= from) continue;
           const moved = Math.hypot((after.position?.[0] ?? 0) - (before.position?.[0] ?? 0), (after.position?.[2] ?? 0) - (before.position?.[2] ?? 0)) > 0.05;
           // 只算身体姿态的变化（倾斜、压扁、抬高：坐下、倒地、手势一倾）；只是转身不算动作。
@@ -210,11 +232,10 @@ export function performanceBeats(document: SceneDocument): PerformanceBeats {
       }
       else if (clip.kind === "pose") {
         const name = clip.name ?? "";
-        if (/^说[：:]|^交谈$/.test(name)) {
-          const text = name.replace(/^说[：:]/, "").replace(/^交谈$/, "");
-          // 坐着说长台词会切成几段同名片段，合回一句。
+        if (/^说[：:]|^(?:说话|交谈)$/.test(name)) {
+          const text = name.replace(/^说[：:]/, "").replace(/^(?:说话|交谈)$/, "");
           const last = beats.talks.findLast(item => item.objectId === object.id);
-          if (last && last.text === text && Math.abs(last.end - start) < 0.05) last.end = end;
+          if (last && last.text === text && last.target === clip.target && Math.abs(last.end - start) < 0.05) last.end = end;
           else beats.talks.push({ objectId: object.id, start, end, text, ...(clip.target ? { target: clip.target } : {}) });
         } else if (!/^(站着|坐着|看着|跪着|躺着|蹲着|停住|待机|转向|转身)$/.test(name)) beats.acts.push({ objectId: object.id, start, end, label: name });
       }
@@ -228,7 +249,7 @@ export function performanceBeats(document: SceneDocument): PerformanceBeats {
 }
 
 /**
- * ACT: 跟着表演一键分镜：按演绎里每句台词真实开始、结束的时刻切到说话的人（有对象就过肩），台词之间有人走动就跟拍走动的人，
+ * ACT: 跟着表演一键分镜：按演绎里交谈动作真实开始、结束的时刻切到说话的人（有对象就过肩），交谈动作之间有人走动就跟拍走动的人，
  * 开场大全景交代、结尾大全景升起收尾，从0秒一直排到演绎结束，中间不留黑场。指定 targetSeconds 时严格对齐目标秒数，全局上限 60 秒。
  */
 export function planPerformanceCoverage(document: SceneDocument, options: { who?: readonly string[]; pace?: number; targetSeconds?: number } = {}) {
@@ -236,13 +257,18 @@ export function planPerformanceCoverage(document: SceneDocument, options: { who?
   const beats = performanceBeats(document);
   const pace = options.pace ?? 1;
   const focus = options.who?.length ? new Set(options.who) : undefined;
-  const focusedEnd = focus ? Math.max(0, ...[...beats.talks, ...beats.moves, ...beats.acts].filter(beat => focus.has(beat.objectId)).map(beat => beat.end)) : 0;
-  const rawEnd = focusedEnd > 0 ? focusedEnd : beats.end;
+  if (focus) {
+    const selected = (beat: { objectId: string }) => focus.has(beat.objectId);
+    beats.moves = beats.moves.filter(selected);
+    beats.acts = beats.acts.filter(selected);
+    beats.talks = beats.talks.filter(selected);
+  }
+  // 选拍谁只影响取景，不把全片裁到这个人的最后一个动作。
   const end = options.targetSeconds && options.targetSeconds > 0
     ? Math.min(maxFilmSeconds, Math.max(1, round(options.targetSeconds)))
-    : rawEnd ? Math.min(maxFilmSeconds, Math.max(2, round(rawEnd))) : 0;
+    : beats.end ? Math.max(2, beats.end) : 0;
   const name = (id: string) => labels.get(id) ?? document.objects.find(object => object.id === id)?.name ?? "";
-  const actors = [...new Set([...beats.talks, ...beats.moves, ...beats.acts].map(beat => beat.objectId))];
+  const actors = focus ? document.objects.filter(item => item.visible && focus.has(item.id)).map(item => item.id) : [...new Set([...beats.talks, ...beats.moves, ...beats.acts].map(beat => beat.objectId))];
   const poseOf = (id: string, time: number) => stagePoseAt(document, id, time)?.at;
   // 群像机位拍站在人群中间的那个人（大全景、全景跟着他取景，整群都在画里）。
   const centerActor = (time: number, among: readonly string[] = actors) => {
@@ -265,11 +291,11 @@ export function planPerformanceCoverage(document: SceneDocument, options: { who?
     if (last && input.move === "跟拍" && last.move === "跟拍" && last.who === input.who && last.size === input.size && last.seconds + input.seconds <= 14 * pace && Math.abs(last.start + last.seconds - input.start) < 0.05) { last.seconds = round(last.seconds + input.seconds); return; }
     inputs.push({ ...input, start: round(input.start), seconds: round(input.seconds) });
   };
-  // 没有台词的一段：有人走动就跟拍（一个人中景跟、几个人全景跟），有人做动作就拍他；都没有（站着等、听）就在
+  // 没有交谈动作的一段：有人走动就跟拍（一个人中景跟、几个人全景跟），有人做动作就拍他；都没有（站着等、听）就在
   // 群像全景、人群里的中景、近景之间轮换，每镜不超过7秒。
-  // 没台词时每镜几秒：长戏7秒左右，十几秒的短戏缩到2.5秒，关键动作（坐上凳子、开枪、倒地）各自有一镜。
+  // 没交谈动作时每镜几秒：长戏7秒左右，十几秒的短戏缩到2.5秒，关键动作（坐上凳子、开枪、倒地）各自有一镜。
   const piece = Math.max(2.5, Math.min(7, end / 5)) * pace;
-  // 没有台词的一段：先按动作切——谁在做动作（坐上凳子、举手、开枪、倒地、拾取）就给谁一镜；动作之间有人走就跟拍他，没人动就在全景和人群里的中景、近景之间轮换。
+  // 没有交谈动作的一段：先按动作切——谁在做动作（坐上凳子、举手、开枪、倒地、拾取）就给谁一镜；动作之间有人走就跟拍他，没人动就在全景和人群里的中景、近景之间轮换。
   const quiet = (from: number, to: number) => {
     let time = from, turn = 0;
     while (to - time > 0.05) {
@@ -315,7 +341,7 @@ export function planPerformanceCoverage(document: SceneDocument, options: { who?
     }
     if (to - time > 0.05) quiet(time, to);
   };
-  const talks = beats.talks.filter(talk => !focus || focus.has(talk.objectId));
+  const talks = beats.talks;
   let cursor = 0;
   const first = talks[0]?.start ?? end;
   if (first >= 1.5 || !talks.length) {
@@ -327,7 +353,7 @@ export function planPerformanceCoverage(document: SceneDocument, options: { who?
   for (const [index, talk] of talks.entries()) {
     const next = talks[index + 1];
     const start = Math.max(cursor, talk.start);
-    if (start >= end - minShotSeconds) break;
+    if (start > end - minShotSeconds + 1e-6) break;
     // 两人抢话（with:true同时说）时切到后开口的人。
     const stop = Math.min(end, talk.end, next && next.start > start ? next.start : talk.end);
     if (stop - start < 0.3) continue;
@@ -336,25 +362,25 @@ export function planPerformanceCoverage(document: SceneDocument, options: { who?
     const listenerId = talk.target && talk.target !== talk.objectId && actors.includes(talk.target) ? talk.target : nearest(talk.objectId, start, 5);
     const listener = listenerId ? name(listenerId) : undefined;
     const length = stop - start;
-    if (length <= 9 * pace || !listener) push({ who: speaker, size: length < 2.5 ? "中景" : "近景", ...(listener ? { side: `过肩:${listener}` } : {}), start, seconds: length, ...(talk.text ? { line: `${speaker}：${talk.text}` } : {}) });
+    if (length <= 9 * pace || !listener) push({ who: speaker, size: length < 2.5 ? "中景" : "近景", ...(listener ? { side: `过肩:${listener}` } : {}), start, seconds: length });
     else {
-      // 长台词：说话的人过肩近景 → 听的人反应 → 说话的人中景，不一个机位拍十几秒。
+      // 长交谈动作：说话的人过肩近景 → 听的人反应 → 说话的人中景，不一个机位拍十几秒。
       const a = round(length * 0.55), b = Math.min(2.5, round(length * 0.2));
-      push({ who: speaker, size: "近景", side: `过肩:${listener}`, start, seconds: a, ...(talk.text ? { line: `${speaker}说「${talk.text}」` } : {}) });
+      push({ who: speaker, size: "近景", side: `过肩:${listener}`, start, seconds: a });
       push({ who: listener, size: "近景", side: `过肩:${speaker}`, start: start + a, seconds: b });
       push({ who: speaker, size: "中景", start: start + a + b, seconds: length - a - b });
     }
     cursor = stop;
   }
   if (end - cursor > 0.05) {
-    // 最后6秒里还有动作、台词（开枪、倒地这种高潮）就不加大全景收尾，最后一镜拍到结果。
+    // 最后6秒里还有动作、交谈动作（开枪、倒地这种高潮）就不加大全景收尾，最后一镜拍到结果。
     const climax = [...beats.acts, ...beats.talks].some(beat => beat.end > end - 6);
     const closing = end - cursor >= 6 && !climax ? 2.5 * pace : 0;
     fill(cursor, end - closing);
     if (closing) { const center = centerActor(end - closing); push({ ...(center ? { who: name(center) } : {}), size: "大全景", angle: "俯拍", move: "升", start: end - closing, seconds: closing }); }
   }
   const bounded = inputs.flatMap(input => {
-    if (input.start >= end - minShotSeconds) return [];
+    if (input.start > end - minShotSeconds + 1e-6) return [];
     const seconds = round(Math.min(input.seconds, end - input.start));
     return seconds >= minShotSeconds ? [{ ...input, seconds }] : [];
   });
@@ -363,21 +389,22 @@ export function planPerformanceCoverage(document: SceneDocument, options: { who?
     const gap = round(end - (last.start + last.seconds));
     if (gap > 0 && gap < 0.35) last.seconds = round(end - last.start);
   }
-  return { inputs: bounded, end, lines: talks.length };
+  return { inputs: bounded, end };
 }
 
 /** 不同机位的镜头段首尾只差零点几秒的重叠（取整、手动改时长留下的）：前一段收到后一段开头，成片里不再冒出0.1秒的碎镜头、镜号重复的一行。 */
 export function tidyShotOverlaps(cameras: readonly SceneCamera[]) {
-  const all = cameras.flatMap(camera => (camera.shots ?? []).map(shot => ({ cameraId: camera.id, shot })));
-  const trims = new Map<string, number>();
+  const all = cameras.filter(camera => camera.enabled !== false).flatMap(camera => (camera.shots ?? []).filter(shot => !shot.recording?.length).map(shot => ({ cameraId: camera.id, shot })));
+  // 镜头段 ID 仅在同一台机位内唯一。
+  const trims = new Map<CameraShot, number>();
   for (const a of all) for (const b of all) {
     if (a.cameraId === b.cameraId || a.shot.start >= b.shot.start || a.shot.end <= b.shot.start) continue;
     const overlap = a.shot.end - b.shot.start;
     if (overlap > 0.3 + 1e-6 || b.shot.start - a.shot.start < 0.2 || a.shot.end > b.shot.end) continue;
-    trims.set(a.shot.id, Math.min(trims.get(a.shot.id) ?? Infinity, b.shot.start));
+    trims.set(a.shot, Math.min(trims.get(a.shot) ?? Infinity, b.shot.start));
   }
   if (!trims.size) return [...cameras];
-  return cameras.map(camera => ({ ...camera, shots: camera.shots?.map(shot => trims.has(shot.id) ? { ...shot, end: round(trims.get(shot.id)!) } : shot) }));
+  return cameras.map(camera => camera.enabled === false ? camera : ({ ...camera, shots: camera.shots?.map(shot => trims.has(shot) ? { ...shot, end: round(trims.get(shot)!) } : shot) }));
 }
 
 /** 机位看得见注视点：沿视线打三维射线，中间没有布景、墙、家具挡着（机位钻进墙里也会被挡）。 */
@@ -501,7 +528,7 @@ export type StageShotCinematicOptions = {
   movePreset?: CameraMovePreset;
 };
 
-function applyShotCinematicOverrides(take: CameraTake, options: StageShotCinematicOptions): CameraTake {
+export function applyShotCinematicOverrides(take: CameraTake, options: StageShotCinematicOptions): CameraTake {
   const hasOverride = !!(
     options.composition
     || options.damping !== undefined
@@ -522,7 +549,76 @@ function applyShotCinematicOverrides(take: CameraTake, options: StageShotCinemat
   };
 }
 
-export type StageShotInput = StageShotCinematicOptions & { who?: string; size?: string; angle?: string; side?: string; move?: string; seconds?: number; start?: number; line?: string };
+type ShotControls = Pick<CameraTake, "height" | "heightMode" | "style"> & { heightDelta?: number; heightKeys?: { at: number; height: number }[] };
+export type StageShotInput = StageShotCinematicOptions & ShotControls & { line?: string; who?: string; size?: string; angle?: string; side?: string; move?: string; seconds?: number; start?: number };
+const styleNames = { standard: "标准", handheld: "手持", steadicam: "斯坦尼康" };
+
+/** 只替换机高通道。同一时刻复用原关键点，新时刻按原曲线取焦段和朝向。 */
+function setShotHeight(take: CameraTake, { height, heightKeys }: ShotControls, createId: () => string): CameraTake {
+  const keys: ShotKey[] = (take.keys ?? []).map(({ height: _height, ...key }) => key);
+  for (const point of heightKeys ?? []) {
+    const existing = keys.find(key => key.at === point.at);
+    if (existing) existing.height = point.height;
+    else keys.push({ id: createId(), ...point, ...getShotKeyValues(take, point.at) });
+  }
+  if (keys.length > 64) throw new Error("合并机高与原有镜头关键点后超过64个，请减少机高点");
+  const start = heightKeys?.[0]?.at === 0 ? heightKeys[0].height : height ?? getTakeHeight(take, 0);
+  return { ...take, height: start, keys: keys.length ? keys.sort((a, b) => a.at - b.at) : undefined };
+}
+
+/** 摆镜、按镜号修改和精确机位工具共用。相对升降不是套升降预设，不能重建原轨迹。 */
+export function applyShotControls(take: CameraTake, input: ShotControls, move: StageMoveKind | undefined, createId: () => string, inheritedTrack?: CameraTracking, sideSign?: number): CameraTake {
+  const { heightDelta, heightMode, height, heightKeys } = input;
+  const absolute = height !== undefined || !!heightKeys?.length;
+  const style = input.style ?? (move === "handheld" ? "handheld" : undefined);
+  if ((absolute || heightDelta !== undefined) && (move === "craneUp" || move === "craneDown")) move = undefined;
+  if (take.recording?.length && (absolute || (move && move !== "handheld"))) throw new Error("手拍镜头已有完整轨迹，不能直接定高、添加机高点或套运镜；可用heightDelta整轨升降或style改风格");
+  if (move) {
+    if (heightDelta !== undefined && move !== "follow" && move !== "handheld") throw new Error("整轨升降不能同时替换运镜，请单独传heightDelta");
+    const applied = applyParsedStageMove(take, move, createId, { track: take.track ?? inheritedTrack, sideSign });
+    if (applied.missingFollowSubject && move === "follow") throw new Error("跟拍需要指定拍谁（who）或选择已有跟踪对象的镜头");
+    take = applied.track && !take.recording?.length ? { ...applied.take, track: applied.track } : applied.take;
+  }
+  if (style) take = { ...take, style, ...(style !== "standard" && take.shake === 0 ? { shake: 0.35 } : {}) };
+  if (heightMode) take = { ...take, heightMode };
+  if (absolute) return setShotHeight(take, input, createId);
+  if (heightDelta === undefined || heightDelta === 0) return take;
+  const { frame } = take;
+  const position = { ...frame.position, y: frame.position.y + heightDelta };
+  const target = take.heightMode === "direction" ? { ...frame.target, y: frame.target.y + heightDelta } : frame.target;
+  const shifted = reframeCameraTake(take, frame, { ...frame, position, target });
+  if (shifted === take) throw new Error("升降后机位与注视点重合，请调整升降量或用heightMode:direction保持朝向");
+  return shifted;
+}
+
+function controlChanges({ height, heightDelta, heightKeys, heightMode, style }: ShotControls) {
+  const changes: string[] = [];
+  if (heightKeys?.length) {
+    const points = heightKeys.map(key => `${r2(key.at * 100)}%:${round(key.height)}米`);
+    if (points.length > 6) points.splice(3, points.length - 5, `…共${heightKeys.length}点…`);
+    changes.push(`机高${points.join("→")}`);
+  }
+  else if (height !== undefined) changes.push(`机高${height}米`);
+  if (heightDelta !== undefined) changes.push(`整轨${heightDelta < 0 ? "降低" : "抬高"}${Math.abs(heightDelta)}米`);
+  if (heightMode) changes.push(heightMode === "direction" ? "保持朝向" : "保持注视点");
+  if (style) changes.push(`${styleNames[style]}摄影`);
+  return changes;
+}
+
+/** 从生效的取景参数读回场记，不把动态信息追加到用户备注。 */
+export function describeShotControls(take: CameraTake, inheritedTrack?: CameraTracking) {
+  const recording = take.recording?.length;
+  const track = recording ? undefined : take.track ?? inheritedTrack;
+  const height = getTakeHeight(take, 0);
+  const heightKeys = recording ? [] : take.keys?.flatMap(key => key.height === undefined ? [] : [{ at: key.at, height: key.height }]).sort((a, b) => a.at - b.at);
+  if (heightKeys?.length && heightKeys[0]!.at > 0 && take.height !== undefined) heightKeys.unshift({ at: 0, height: take.height });
+  const style = take.style ?? (take.shake ? "handheld" : undefined);
+  const changes = controlChanges({ height, heightKeys, heightMode: take.heightMode, style });
+  if (recording) changes.unshift(`手拍${recording}帧`);
+  else if (track?.mode === "follow") changes.unshift("跟拍");
+  return changes.join("·");
+}
+
 const sizeDistance: Record<SizeKind, number> = { extremeWide: 18, wide: 7, medium: 3.4, close: 2, closeUp: 1.3 };
 const sizeSeconds: Record<SizeKind, number> = { extremeWide: 4, wide: 4, medium: 3.5, close: 3, closeUp: 2.5 };
 const aimHeight: Record<SizeKind, number> = { extremeWide: 0.5, wide: 0.55, medium: 0.78, close: 0.9, closeUp: 0.93 };
@@ -547,23 +643,26 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
     const along = (p.x - a.x) * ux + (p.z - a.z) * uz, fx = a.x + ux * along, fz = a.z + uz * along;
     return { x: r2(2 * fx - p.x), y: p.y, z: r2(2 * fz - p.z) };
   };
-  const previousShot = (time: number) => cameras.flatMap(camera => (camera.shots ?? []).filter(shot => shot.end <= time + 0.05 && shot.end > time - 1.5)).sort((a, b) => b.end - a.end || (b.front ?? 0) - (a.front ?? 0))[0];
+  const previousShot = (time: number) => cameras.filter(camera => camera.enabled !== false).flatMap(camera => (camera.shots ?? []).filter(shot => shot.end <= time + 0.05 && shot.end > time - 1.5)).sort((a, b) => b.end - a.end || (b.front ?? 0) - (a.front ?? 0))[0];
   for (const [index, input] of shots.entries()) {
     const tag = `第${index + 1}个镜头`;
     const subject = input.who ? resolveStageRef(document, input.who, { kind: "actor", labels }) ?? resolveStageRef(document, input.who, { labels }) : undefined;
-    if (input.who && !subject) notes.push(`${tag}：场景里没有“${input.who}”，改拍全景`);
+    if (input.who && !subject) {
+      notes.push(`${tag}：场景里没有“${input.who}”，已跳过该镜头`);
+      continue;
+    }
     const [, size, sizeName] = parseShotSize(input.size) ?? (subject ? sizeWords[4]! : sizeWords[1]!);
     if (input.size && !parseShotSize(input.size)) notes.push(`${tag}：不认识景别“${input.size}”，用${sizeName}（可用：大全景、全景、中景、近景、特写）`);
     const start = Number.isFinite(input.start) ? Math.max(0, input.start!) : cursor;
-    if (start >= maxFilmSeconds - minShotSeconds) {
+    if (start > maxFilmSeconds - minShotSeconds + 1e-6) {
       notes.push(`白模预演最长 ${maxFilmSeconds} 秒，${tag}起始时刻已达上限，未添加`);
       continue;
     }
-    const seconds = input.seconds && input.seconds >= 0.3 ? input.seconds : input.line ? estimateLineSeconds(input.line) + 0.3 : sizeSeconds[size];
+    const seconds = input.seconds && input.seconds >= minShotSeconds ? input.seconds : sizeSeconds[size];
     const rawEnd = round(start + seconds);
     const end = Math.min(maxFilmSeconds, rawEnd);
     if (rawEnd > maxFilmSeconds + 1e-6) notes.push(`白模预演最长 ${maxFilmSeconds} 秒，${tag}已截断至 ${maxFilmSeconds} 秒`);
-    if (end - start < minShotSeconds) continue;
+    if (end - start < minShotSeconds - 1e-6) continue;
     let take: CameraTake;
     let track: CameraTracking | undefined;
     let key = "establish";
@@ -608,7 +707,7 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
       const before = previousShot(start);
       if (partnerObject && before && !/[左右背后]/.test(side)) {
         const axis = [pose.at, stagePoseAt(document, partnerObject.id, start)!.at] as const;
-        const was = sideOf(axis, before.frame.position), now = sideOf(axis, position);
+        const was = sideOf(axis, sampleCameraTake(before, 1, { time: before.end }).position), now = sideOf(axis, position);
         if (dist(axis[0], axis[1]) > 0.3 && Math.abs(was) >= 0.3 && Math.abs(now) >= 0.3 && Math.sign(was) !== Math.sign(now)) position = mirror(axis, position);
       }
       // 过肩构图三分位符号：计算前景对手在画面左/右侧，让被拍主体自动落在对面三分线。
@@ -639,12 +738,8 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
     const move = explicitPreset ?? parseShotMove(input.move);
     const moveLabel = input.move || explicitPreset;
     if (input.move && !explicitPreset && !move) notes.push(`${tag}：不认识运镜“${input.move}”，用固定机位（可用：推、慢推、拉、拉远揭示、希区柯克变焦、左移、右移、摇臂升、摇臂降、左摇、右摇、甩镜、环绕、弧线环绕、变焦、跟拍、斯坦尼康跟拍、过肩三分、手持）`);
-    if (move) {
-      const applied = applyParsedStageMove(take, move, options.createId, { track, sideSign: otsSideSign });
-      take = applied.take;
-      track = applied.track;
-      if (applied.missingFollowSubject) notes.push(`${tag}：跟拍要指定拍谁（who）`);
-    }
+    if ((move === "follow" || move === "steadicamFollow") && !track) notes.push(`${tag}：跟拍要指定拍谁（who）`);
+    take = applyShotControls({ ...take, track }, input, move === "follow" && !track ? undefined : move, options.createId, undefined, otsSideSign);
     // 角度与运镜生成轨迹后统一执行全路径连续防穿墙自愈，确保整段运镜无穿墙、无前景遮挡。
     const aimAtProgress = (progress: number): CameraVec3 => {
       if (subject) {
@@ -664,9 +759,9 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
     take = guardTakeCollisionFree(take, aimAtProgress, sight, { inside: options.geometry?.inside, candidateAngles });
     take = applyShotCinematicOverrides(take, input);
     key = options.bySubject ? subject?.id ?? "establish" : `${key}|${angle ?? ""}|${move ?? ""}`;
-    // 按人分机位时，紧挨着的两镜拍同一个人就换到他的第二台机位：同一台机位上首尾相接的两段在成片行里会合成一段、共用一个镜号。
+    // 按人分机位时，紧挨着的两镜拍同一个人就换到他的第二台机位。
     if (options.bySubject && byKey.has(key) && (cameras[byKey.get(key)!]!.shots ?? []).some(other => Math.abs(other.end - start) < 0.05)) key += "|b";
-    const shot = { ...take, id: options.createId(), start: round(start), end, front, ...(track ? { track } : {}), ...(input.line ? { note: input.line.slice(0, 500) } : {}) };
+    const shot = { ...take, id: options.createId(), start: round(start), end, front, ...(input.line ? { note: input.line.slice(0, 500) } : {}) };
     const free = (index: number) => !(cameras[index]!.shots ?? []).some(other => other.start < end - 0.001 && other.end > start + 0.001) && (cameras[index]!.shots ?? []).length < 64;
     let cameraIndex = byKey.get(key);
     if (cameraIndex === undefined || !free(cameraIndex)) {
@@ -690,51 +785,73 @@ export function planExplicitShots(document: SceneDocument, shots: readonly Stage
     }
     const camera = cameras[cameraIndex]!;
     cameras[cameraIndex] = { ...camera, shots: [...(camera.shots ?? []), shot].sort((a, b) => a.start - b.start) };
-    done.push(`${r2(start)}–${r2(end)}秒 ${subject ? labels.get(subject.id) : "全景"} ${sizeName}${angle ? "·" + input.angle : ""}${moveLabel ? "·" + moveLabel : ""}${input.line ? `「${input.line.slice(0, 20)}」` : ""}`);
+    done.push([`${r2(start)}–${r2(end)}秒 ${subject ? labels.get(subject.id) : "全景"} ${sizeName}`, angle && input.angle, moveLabel, ...controlChanges(input), input.line && `「${input.line.slice(0, 20)}」`].filter(Boolean).join("·"));
     cursor = Math.max(cursor, end);
   }
   if (cameras.length > 24) throw new Error("机位最多24个：镜头太多了，请分几次摆，或先用clear清掉旧镜头");
   return { cameras: cameras.map(camera => cameraTrackSchema.parse(camera)), notes, done, end: cursor };
 }
 
-export type StageShotEdit = StageShotCinematicOptions & { shot: number; size?: string; angle?: string; move?: string; seconds?: number; remove?: boolean; line?: string };
+export type StageShotEdit = Omit<StageShotInput, "side" | "start"> & { shot: number; remove?: boolean };
 /** 按成片镜号改镜头：景别/角度/运镜套用界面同一套算法；改时长、删镜头后面的镜头整体前后挪（波纹剪辑）。 */
 export function editProgramShots(document: SceneDocument, program: readonly ProgramRow[], edits: readonly StageShotEdit[], createId: () => string, geometry?: StageGeometry) {
   let cameras: SceneCamera[] = [...(document.cameras ?? [])];
   const notes: string[] = [], done: string[] = [];
   const sight = sightProbeFor(document, geometry);
-  const targets = edits.map(edit => ({ edit, row: program.find(row => row.number === edit.shot) }));
+  const rows = new Map(program.map(row => [row.number, { ...row }]));
+  const targets = edits.map(edit => ({ edit, row: rows.get(edit.shot) }));
   for (const { edit, row } of targets) if (!row?.shotId) notes.push(`没有第${edit.shot}镜（现在共${program.at(-1)?.number ?? 0}镜）`);
-  const shift = (from: number, delta: number, skip?: string) => { cameras = cameras.map(camera => ({ ...camera, shots: camera.shots?.map(shot => shot.id !== skip && shot.start >= from - 0.001 ? { ...shot, start: round(Math.max(0, shot.start + delta)), end: round(Math.max(0.2, shot.end + delta)) } : shot) })); };
+  // 以实际取用区间做波纹，跨切点的底层镜头也只移动剪辑边界，不缩放或平移 recording.time。
+  const retime = (row: ProgramRow, seconds: number) => {
+    const length = row.end - row.start;
+    const delta = seconds - length;
+    if (Math.abs(delta) < 1e-6) return 0;
+    const boundary = (time: number) => {
+      if (time <= row.start) return time;
+      if (time >= row.end) return round(time + delta);
+      return round(row.start + (time - row.start) * seconds / length);
+    };
+    cameras = cameras.map(camera => {
+      if (camera.enabled === false || !camera.shots?.length) return camera;
+      const shots = camera.shots.map(shot => ({ ...shot, start: boundary(shot.start), end: boundary(shot.end) }));
+      if (shots.some(shot => shot.recording?.length && shot.end - shot.start < minShotSeconds - 1e-6)) {
+        if (seconds || camera.id !== row.cameraId || shots.length > 1) throw new Error(`调整第${row.number}镜会挤掉“${camera.name}”的手拍轨迹，请先调整切点`);
+        notes.push(`“${camera.name}”已停用，保留完整手拍原片`);
+        return { ...camera, enabled: false };
+      }
+      return { ...camera, shots };
+    });
+    row.end = round(row.start + seconds);
+    return delta;
+  };
   // 从后往前改：前面镜头的时间不受后面改动影响。
   for (const { edit, row } of targets.filter(item => item.row?.shotId).sort((a, b) => b.row!.start - a.row!.start)) {
     const cameraIndex = cameras.findIndex(camera => camera.id === row!.cameraId);
     const camera = cameras[cameraIndex];
     const shot = camera?.shots?.find(item => item.id === row!.shotId);
-    if (!camera || !shot) continue;
+    if (!camera || !shot || !row || row.end <= row.start) continue;
     if (edit.remove) {
-      const length = shot.end - shot.start;
-      cameras[cameraIndex] = { ...camera, shots: camera.shots!.filter(item => item.id !== shot.id) };
-      shift(shot.end, -length);
+      const length = row.end - row.start;
+      retime(row, 0);
       done.push(`删掉第${edit.shot}镜，后面的镜头往前挪${r2(length)}秒`);
       continue;
     }
-    const subject = document.objects.find(object => object.id === (shot.track ?? camera.track)?.objectId);
-    const height = subject ? (footprintOf(subject.asset)?.height ?? 1.75) * subject.scale.y : 1.75;
     const explicitPreset = edit.movePreset && movePresetSet.has(edit.movePreset) ? edit.movePreset : undefined;
     const size = parseShotSize(edit.size), angle = parseShotAngle(edit.angle), move = explicitPreset ?? parseShotMove(edit.move);
+    const track = shot.recording?.length ? undefined : shot.track ?? camera.track;
+    const who = move === "follow" || move === "steadicamFollow" ? edit.who : undefined;
+    const subject = who ? resolveStageRef(document, who, { kind: "actor" }) ?? resolveStageRef(document, who) : document.objects.find(object => object.id === track?.objectId);
+    if (who && !subject) { notes.push(`第${edit.shot}镜：场景里没有“${who}”，已跳过该镜头`); continue; }
+    const height = subject ? (footprintOf(subject.asset)?.height ?? 1.75) * subject.scale.y : 1.75;
     if (edit.size && !size) notes.push(`第${edit.shot}镜：不认识景别“${edit.size}”（大全景、全景、中景、近景、特写）`);
     if (edit.angle && !angle) notes.push(`第${edit.shot}镜：不认识角度“${edit.angle}”（平视、俯拍、仰拍、顶拍、倾斜）`);
     if (edit.move && !explicitPreset && !move) notes.push(`第${edit.shot}镜：不认识运镜“${edit.move}”`);
     let updated = updateCameraTake(camera, shot.id, take => {
       let next = size ? applyTakeSize(take, size[1], height) : take;
       if (angle) next = applyTakeAngle(next, angle);
-      if (move) {
-        const baseTrack = next.track ?? (subject ? { objectId: subject.id, point: { x: 0, y: r2(height * 0.85), z: 0 }, mode: "aim" as const } : undefined);
-        const applied = applyParsedStageMove(next, move, createId, { track: baseTrack });
-        next = applied.track ? { ...applied.take, track: applied.track } : applied.take;
-      }
-      if (size || angle || move) {
+      if (who && subject && subject.id !== track?.objectId) next = { ...next, track: { objectId: subject.id, point: { x: 0, y: r2(height * 0.85), z: 0 }, mode: "follow" } };
+      next = applyShotControls(next, edit, move, createId, camera.track);
+      if (!next.recording?.length && (size || angle || move)) {
         const aimAtProgress = (progress: number): CameraVec3 => {
           if (subject) {
             const sampleTime = shot.start + (shot.end - shot.start) * progress;
@@ -764,21 +881,22 @@ export function editProgramShots(document: SceneDocument, program: readonly Prog
       edit.damping !== undefined ? "阻尼" : "",
       edit.shake !== undefined || edit.shakeStyle ? "手持" : "",
       edit.easing ? `缓动(${edit.easing})` : "",
+      ...controlChanges(edit),
       edit.line ? "改台词" : "",
     ].filter(Boolean) as string[];
-    if (edit.seconds && edit.seconds >= 0.2) {
-      const delta = edit.seconds - (shot.end - shot.start);
-      shift(shot.end, delta, shot.id);
-      cameras = cameras.map(item => item.id === camera.id ? { ...item, shots: item.shots?.map(entry => entry.id === shot.id ? { ...entry, end: round(entry.start + edit.seconds!) } : entry) } : item);
+    if (edit.seconds && edit.seconds >= minShotSeconds) {
+      const delta = retime(row, edit.seconds);
       changes.push(`时长${r2(edit.seconds)}秒（后面的镜头${delta >= 0 ? "往后" : "往前"}挪${r2(Math.abs(delta))}秒）`);
     }
     if (changes.length) done.push(`第${edit.shot}镜：${changes.join("、")}`);
   }
   let truncatedByLimit = false;
   const boundedCameras = cameras.map(camera => {
-    if (!camera.shots?.length) return cameraTrackSchema.parse(camera);
+    if (camera.enabled === false || !camera.shots?.length) return cameraTrackSchema.parse(camera);
     const shots = camera.shots.slice().sort((a, b) => a.start - b.start).flatMap(shot => {
-      if (shot.start >= maxFilmSeconds - minShotSeconds) { truncatedByLimit = true; return []; }
+      if (shot.recording?.length && shot.start > maxFilmSeconds - minShotSeconds + 1e-6) throw new Error(`调整后“${camera.name}”的手拍镜头超出 ${maxFilmSeconds} 秒，已取消剪辑`);
+      if (shot.end - shot.start < minShotSeconds - 1e-6) return [];
+      if (shot.start > maxFilmSeconds - minShotSeconds + 1e-6) { truncatedByLimit = true; return []; }
       const end = Math.min(maxFilmSeconds, shot.end);
       if (shot.end > maxFilmSeconds + 1e-6) truncatedByLimit = true;
       return end - shot.start >= minShotSeconds - 1e-6 ? [{ ...shot, end }] : [];

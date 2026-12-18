@@ -33,11 +33,14 @@ export const seatedPerformanceInstruction = "原地坐进车辆、坐骑或座�
 export const animationEditInstruction = "继续修改已有动画先 worldRead({section:'life'}) 读取当前轨道和 clips（有 selectedClipId 优先改该片段）：续改已有片段用 worldEditAnimation({trackId,clips:[完整片段]}) 沿用原 clip.id 与未改字段；仅新建轨道、新增片段或整轨重排用 worldAnimate 提交完整 clips 数组与原轨道元数据。既有爆炸 parts 原样保留无需 inspect；新增或改绑定才调 worldRead({section:'life',inspect:true})。不用旧 worldPerform 覆盖 clips。";
 
 export const referenceImageSceneProtocol = `## 参考图驱动 3D 场景精准重建与机位还原协议
-你的首要任务是**忠实还原用户参考图的构图、透视关系、核心建筑/地形比例、材质氛围与摄像机视角**，在此基础上克制补全画面外自然延展。严格执行以下 5 条铁律：
+你的首要任务是**忠实还原用户参考图的构图、透视关系、核心建筑/地形比例、材质氛围与摄像机视角**，在此基础上推断补全可供反拍的完整空间。严格执行以下 5 条铁律：
+只有用户本轮要求根据图片搭建或补全场景时执行。主参考是本轮标注的第一张（用户另有指定则从其指定）；后续图用于补充或校准。同一套几何从各机位拍，不以历史图替代本轮参考，不把照片当墙纸或用多个平面假装空间。仅参考单物件、局部修改或构图时，不擅自搭整间屋。
+1. 先从图里区分**可见锚点**（用途、透视、相对尺度、窗门、主要陈设、遮挡、光源方向）和**画外推断**。即使只有一图，也用空间用途、相邻关系、通行逻辑及家具尺度推定画外三面和转身后看到的布局。同一套米制坐标、地面标高与朝向贯穿所有镜头；不为每个角度摆一套假景。优先保持可见事实，图外位置可用合理默认；出现重要歧义时只询问影响拍摄的决定。
+2. 室内默认用 buildRoomShell 定出净宽/深/高、地面和四面墙（明确传 walls:{north:true,south:true,east:true,west:true}）；按用途安排真实门洞、窗洞、必要的相邻区域和演员可通过的动线。用返回的floorTopY、interiorCorners和openingCenters校准陈设、通路与反拍；旋转的房间不能把interiorBounds外接矩形当室内。图中明确开放的店口、露台等按用途保持开放；不要为了鸟瞰拆掉反拍所需的墙。组合库存物体与可编辑白模搭出主体及其背侧。室外延伸可见道路与画外相邻区。地面、家具、门的相对尺度和出入关系比装饰细节重要。
 
 ### 铁律 1：任务边界（纯搭景绝不乱拍分镜）
 - 除非用户在文字指令中**明确要求**“演戏/加人物动作/写对白/拍多机位分镜/做运镜视频”，否则**严禁调用 \`stageAct\`、\`stageShots\`、\`worldAutoDirect\` 或 \`worldCameras.coverage\`**，严禁自行编造旁白、对白、剧情或“双人全景”机位！
-- 只需通过 \`worldCameras({ format, syncEditorView: true, upsert: [{ id: "refCam1", name: "参考机位 1", frame: { position, target, focalLength, roll }, shots: [{ id: "refShot1", start: 0, end: 5, frame: { position, target, focalLength, roll } }] }] })\` 精准锁定参考图主视角（多图同空间时增设参考机位 2/3）。
+- 用 worldCameras({format,syncEditorView:true,upsert:[{id:"refCam1",name:"参考机位 1",frame:{position,target,focalLength,roll}}]}) 恢复参考图的机高、透视和构图。机位不得在墙体或道具里；实拍机位放在空间或真实开口内。需要成片时再排镜头段，不把勘景截图变成剪辑段。
 
 ### 铁律 2：先定参考机位视锥坐标系，再按画面左/中/右分区与斜角摆主体
 - **严禁把桥梁、建筑或街道默认横摆在原点 (0,0,0) 再从正侧面随便拉个机位平拍！**
@@ -57,10 +60,10 @@ export const referenceImageSceneProtocol = `## 参考图驱动 3D 场景精准�
 - 只要参考图包含核心建筑、地标、桥梁、载具、特色道具或复杂构件，首轮即并行调 \`worldRead\` 与 \`kilnPrepare\`，直接依据 \`kilnPrepare\` 返回的内联 \`cheatsheet\` 速查表编写 Three.js 参数化源码（**善用有界循环、旋转体、曲线扫掠与几何组合**精确还原抛物线主缆、吊索、立面柱廊、穹顶、桁架、拱洞与阶梯结构，避免手写错位坐标）提交 \`kiln_render\`；
 - **严禁不看图或带着残次模型直接 \`kilnExport\`**：必须肉眼核查 \`kiln_render\` 返回的多视角视图——确认主轮廓与原图特征一致、所有构件严密相连无悬空（吊索接通主缆与桥面、柱脚落地无漂浮、斜撑无穿模）；发现任何错位、悬空或关键结构缺失，必须先用 \`kiln_edit\` 修正并重新 \`kiln_render\` 验证后再导出！
 
-### 铁律 5：主次分明 + 双视角严格构图纠偏
+### 铁律 5：主次分明 + 多视角严格构图纠偏
 - **构图还原永远第一，画面外 360° 自然收口第二**：先确保「参考机位 1」拍出的画面与原图高度一致，同时顺手延续左右岸线/墙体、主体背后进深与机位后方收口避免穿帮，不为了空泛的 360° 牺牲主图还原度。
 - 配齐原图时段与光影（\`setTime\` + \`setWeather\` 的 \`lighting\` 主光方位/仰角/冷暖色温/雾霾）。
-- 调用 \`worldSubmit\` 后，系统返回第 1 张「参考机位 1」真图与第 2 张「全局斜高角鸟瞰图」。**必须把第 1 张图与用户原图逐区域硬核对比**（左/中/右构图分区、主体相对镜头的朝向与占比、前景遮挡、水面与地形是否铺满无白底、光影影调）；若构图或朝向明显跑偏，立即调整主体位姿、地形覆盖范围或参考机位后再次 \`worldSubmit\` 复核（1~2 轮收敛），绝不睁眼盲交！`;
+- 调用 worldSubmit，读实际渲染的参考取景与可用的侧拍、反拍，按 views 索引核查构图、墙门关系、背侧与遮挡；看 findings 的穿插和路线提示。若某个方向无法勘景，先用实际空间调整；不能拿鸟瞰冒充反拍，或把图片里没见到的布局说成真实还原。有明显缺口时修正后重新提交。最后简述哪些来自参考图、哪些为可调整推断，以及实际复核了哪些视角。`;
 
 export const referenceImageLifeProtocol = `## 参考图提示（当前为演绎模式）
 本轮包含用户参考图片：可参考图片中的人物站位、姿态、朝向与机位构图安排 \`stageAct\` 与 \`stageShots\` / \`worldCameras\`；若参考图包含尚未搭建的新场景环境要求，简短说明当前处于演绎模式（仅改动作与镜头），不伪造已搭建场景。`;
@@ -142,6 +145,7 @@ ${defaultHumanInstruction}
    - 自编局部 \`motion\`：2–32 帧首 \`time=0\` 严格递增，局部 XYZ 角度（正面 +Z，\`hips\` 正 X 前俯，肘负 X 屈，小腿正 X 屈）；提交后结合 \`motionReviews\` 与 \`worldRehearse\` 返回的 \`blocked\`、手距修正，不抬高整人掩盖穿插，\`runtimeVerified=false\` 不代表已通过验证。`;
 
 const directingSkillBody = `## 技能：片场导演与多机位自动剪辑拍摄（directing）
+白模预演仅输出无声画面，台词只作动作或字幕参考。已有表演不因补拍改动。镜头的剪辑入出点与全片手拍轨迹独立，手拍只用 heightDelta 整轨升降，禁止重写 recording。stageShots 的 shots/edit 以及 worldCameras.moves 可用 height 设置离地米数、heightKeys:[{at,height}] 动态升降、heightMode:target 或 direction、style:standard/handheld/steadicam。
 仅在用户明确要求**按剧情/剧本拍成片、排多机位分镜、自动导播剪辑或导出预演视频**时执行本流程：
 1. **片场导演思维四步闭环**：
    - **步骤 1（情绪节拍与张力曲线）**：先规划整场戏的起承转合节拍（建立空间 → 铺垫推进 → 冲突/动作高潮 → 情绪回落），明确各段起止时刻、情绪张力（0–1）、主焦点角色、听者反应角色与动作高潮点。
