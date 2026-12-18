@@ -1,7 +1,7 @@
 import { z } from "@wauleflow/nodes-scaffold/runtime";
 import { Bone, Box3, Euler, Group, MathUtils, Matrix4, Quaternion, SkinnedMesh, Sphere, Vector3 } from "three";
 import type { Object3D } from "three";
-import { findCapsuleRigs, poseCapsuleRig, resetCapsuleRig, type CapsuleRig } from "./capsuleRig";
+import { findCapsuleRigs, poseCapsuleRig, resetCapsuleRig } from "./capsuleRig";
 
 export const personBoneNames = [
   "hips", "spine", "chest", "neck", "head", "headTip",
@@ -95,9 +95,8 @@ function bindPerson(root: Group) {
 
 export function createSkeletalMotionPlayer(group: Group) {
   let bindings: ReturnType<typeof bindPerson>[] | undefined;
-  // 没有骨骼人物时找胶囊人的三段关节（头、身子、腿），按骨名映射摆姿势。
-  let capsules: CapsuleRig[] | undefined;
-  let capsulePosed = false;
+  // 在步态开始前记录关节基态，避免首次摆姿时把摆腿、前倾烘进后续动作。
+  const capsules = findCapsuleRigs(group);
   const baseRotations = new Map<Bone, Quaternion>();
   const basePositions = new Map<Bone, Vector3>();
   const rotation = new Quaternion();
@@ -105,7 +104,7 @@ export function createSkeletalMotionPlayer(group: Group) {
   const offset = new Vector3();
   let disposed = false;
   function restoreBase() {
-    if (capsulePosed) { capsules?.forEach(resetCapsuleRig); capsulePosed = false; }
+    capsules.forEach(resetCapsuleRig);
     baseRotations.forEach((value, bone) => bone.quaternion.copy(value));
     basePositions.forEach((value, bone) => bone.position.copy(value));
     baseRotations.clear();
@@ -126,26 +125,20 @@ export function createSkeletalMotionPlayer(group: Group) {
         });
         bindings = found;
       }
-      if (!bindings.length) capsules ??= findCapsuleRigs(group);
-      if (!bindings.length && !capsules?.length) throw new Error("自定义骨骼动作仅支持内置骨骼人物和胶囊人");
+      if (!bindings.length && !capsules.length) throw new Error("自定义骨骼动作仅支持内置骨骼人物和胶囊人");
       if (!context.duration) return;
       // 编排首尾就是实际姿态；不把趴姿等首帧淡回站立，也不提前稀释最后一帧。
       const lastTime = compiled.times[compiled.times.length - 1]!;
-      const time = compiled.loop ? context.time % lastTime : MathUtils.clamp(context.time, 0, lastTime);
+      const elapsed = Math.max(0, context.time);
+      const time = compiled.loop ? elapsed % lastTime : Math.min(elapsed, lastTime);
       let next = 1;
       while (next < compiled.times.length - 1 && compiled.times[next]! < time) next++;
       const previous = next - 1;
       const alpha = (time - compiled.times[previous]!) / (compiled.times[next]! - compiled.times[previous]!);
       if (!bindings.length) {
-        const lastFrame = compiled.times[compiled.times.length - 1]!;
-        const at = compiled.loop ? context.time % lastFrame : MathUtils.clamp(context.time, 0, lastFrame);
-        let after = 1;
-        while (after < compiled.times.length - 1 && compiled.times[after]! < at) after++;
-        const t = (at - compiled.times[after - 1]!) / (compiled.times[after]! - compiled.times[after - 1]!);
-        const rotations = new Map(compiled.rotations.map(track => [track.name as string, new Quaternion().slerpQuaternions(track.values[after - 1]!, track.values[after]!, t)]));
-        const hips = compiled.hipsOffsets ? new Vector3().lerpVectors(compiled.hipsOffsets[after - 1]!, compiled.hipsOffsets[after]!, t) : undefined;
-        for (const rig of capsules ?? []) poseCapsuleRig(rig, rotations, hips);
-        capsulePosed = true;
+        const rotations = new Map(compiled.rotations.map(track => [track.name as string, new Quaternion().slerpQuaternions(track.values[previous]!, track.values[next]!, alpha)]));
+        const hips = compiled.hipsOffsets ? offset.lerpVectors(compiled.hipsOffsets[previous]!, compiled.hipsOffsets[next]!, alpha) : undefined;
+        for (const rig of capsules) poseCapsuleRig(rig, rotations, hips);
         return;
       }
       // ACT: 局部关键帧只插值骨骼，不做物理或足底IK；极限关节角的穿插由编排者约束。

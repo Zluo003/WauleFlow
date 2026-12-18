@@ -1,5 +1,5 @@
 import { getAssetItemType } from "./assetMetadata";
-import { maxFilmSeconds } from "./cameraDocument";
+import { getCamerasDuration, getContinuousCameraTracking, maxFilmSeconds } from "./cameraDocument";
 import { capsuleGesture, capsuleHold, capsuleTransition, type CapsuleState } from "./capsulePoses";
 import { getCharacterAnimation } from "./characterAnimations";
 import { getSceneLife } from "./lifeDocument";
@@ -8,7 +8,6 @@ import { getPerformanceClipDuration, getPerformanceClips, type PerformanceClip }
 import { getPerformanceTracks, type PerformanceTrack } from "./performanceDocument";
 import { createSceneObject, type SceneAsset, type SceneDocument, type SceneObject } from "./sceneDocument";
 import { faceRotation, rectFor, rectsOverlap, type Rect } from "./setDressing";
-import { estimateLineSeconds } from "./shotCoverage";
 import type { SkeletalMotion } from "./skeletalMotion";
 import { findRaySeats, footprintOf, probeBlocked, surfaceProbeFor, type StageGeometry, type SurfaceProbe } from "./stageSeats";
 import { getTerrainHeight } from "./terrainModel";
@@ -16,9 +15,9 @@ import { getTerrainHeight } from "./terrainModel";
 /*
  * ACT: 导演工具（给弱模型用的“技能”）：模型只说“谁、做什么、去哪/对谁”，坐标、时长、动作库id、片段字段、
  * 寻路和坐姿全部由这里算好，编译成和手工编排同一套的轨道片段。
- *  - 只走路、说话、做手势的人用导航轨道（运行时自动寻路避让）；
+ *  - 只走路、做手势的人用导航轨道（运行时自动寻路避让）；
  *  - 要坐到椅子/条凳上、本来就坐着或跪着的群演用直接控制轨道（姿势会一直保持），走位按占地网格自己绕开家具。
- *  - 胶囊人（头、身子、腿三段关节）自己能坐、蹲、跪、倒地、点头、鞠躬、说话；要用手的动作才就地换成同名同位置的骨骼人物。
+ *  - 胶囊人（头、身子、腿三段关节）自己能坐、蹲、跪、倒地、点头、鞠躬；要用手的动作才就地换成同名同位置的骨骼人物。
  */
 
 type P = { x: number; z: number };
@@ -82,7 +81,7 @@ export function resolveStageRef(document: SceneDocument, text: string, options: 
 
 // ---------- 占地与寻路（数据层，近似） ----------
 
-type Obstacle = { id: string; rect: Rect; height: number };
+type Obstacle = { id: string; rect: Rect; height: number; seat: boolean };
 // 导入的GLB没有素材定义：用视口里真实模型的包围盒当占地（轴对齐）。
 let currentGeometry: StageGeometry | undefined;
 function objectRect(object: SceneObject): { rect: Rect; height: number } | undefined {
@@ -102,7 +101,7 @@ function collectObstacles(document: SceneDocument): Obstacle[] {
     if (!object.visible || isStageActor(object) || object.asset.id.startsWith("brushPaving") || isEnvironment(object)) continue;
     const value = objectRect(object);
     if (!value || value.height < 0.35) continue;
-    result.push({ id: object.id, rect: value.rect, height: value.height });
+    result.push({ id: object.id, rect: value.rect, height: value.height, seat: seatPattern.test(object.name + object.asset.name) });
   }
   return result;
 }
@@ -112,23 +111,24 @@ function blockedAt(obstacles: readonly Obstacle[], p: P, radius = 0.22, ignore?:
   return obstacles.some(item => !ignore?.has(item.id) && rectsOverlap(body, item.rect));
 }
 
-/** 占地网格A*（0.25米一格），起终点附近0.6米内放行（座位在条凳占地里）；找不到就直线。返回拉直后的拐点。 */
-function gridPath(from: P, to: P, obstacles: readonly Obstacle[], half: number, extraBlocked?: (p: P) => boolean): P[] {
+/** 占地网格 A*，按需探测；预算耗尽或无法绕开时不返回穿墙的直线。 */
+function gridPath(from: P, to: P, half: number, blockedPoint: (p: P) => boolean): P[] | undefined {
   const cell = 0.25;
-  const blockedPoint = (p: P) => blockedAt(obstacles, p, 0.2) || !!extraBlocked?.(p);
-  if (!segmentBlocked(from, to, obstacles, extraBlocked)) return [from, to];
+  if (blockedPoint(from) || blockedPoint(to)) return undefined;
+  if (!segmentBlocked(from, to, blockedPoint)) return [from, to];
   const minX = Math.max(-half, Math.min(from.x, to.x) - 6), maxX = Math.min(half, Math.max(from.x, to.x) + 6);
   const minZ = Math.max(-half, Math.min(from.z, to.z) - 6), maxZ = Math.min(half, Math.max(from.z, to.z) + 6);
   const cols = Math.max(2, Math.ceil((maxX - minX) / cell) + 1), rows = Math.max(2, Math.ceil((maxZ - minZ) / cell) + 1);
-  if (cols * rows > 60000) return [from, to];
+  if (cols * rows > 60000) return undefined;
   const center = (index: number): P => ({ x: minX + (index % cols) * cell, z: minZ + Math.floor(index / cols) * cell });
   const indexOf = (p: P) => Math.max(0, Math.min(rows - 1, Math.round((p.z - minZ) / cell))) * cols + Math.max(0, Math.min(cols - 1, Math.round((p.x - minX) / cell)));
-  const blocked = new Uint8Array(cols * rows);
-  for (let index = 0; index < blocked.length; index++) {
-    const p = center(index);
-    blocked[index] = dist(p, from) > 0.6 && dist(p, to) > 0.6 && blockedPoint(p) ? 1 : 0;
-  }
+  const cellsBlocked = new Uint8Array(cols * rows);
   const start = indexOf(from), goal = indexOf(to);
+  const blocked = (index: number) => {
+    if (index === start || index === goal) return false;
+    if (!cellsBlocked[index]) cellsBlocked[index] = blockedPoint(center(index)) ? 1 : 2;
+    return cellsBlocked[index] === 1;
+  };
   const cost = new Float64Array(cols * rows).fill(Infinity);
   const parent = new Int32Array(cols * rows).fill(-1);
   const open: number[] = [start];
@@ -146,12 +146,12 @@ function gridPath(from: P, to: P, obstacles: readonly Obstacle[], half: number, 
       const nx = cx + dx, nz = cz + dz;
       if (nx < 0 || nz < 0 || nx >= cols || nz >= rows) continue;
       const next = nz * cols + nx;
-      if (blocked[next] || dx && dz && (blocked[cz * cols + nx] || blocked[nz * cols + cx])) continue;
+      if (blocked(next) || dx && dz && (blocked(cz * cols + nx) || blocked(nz * cols + cx))) continue;
       const value = cost[current]! + (dx && dz ? Math.SQRT2 : 1) * cell;
       if (value < cost[next]!) { cost[next] = value; parent[next] = current; if (!open.includes(next)) open.push(next); }
     }
   }
-  if (!found) return [from, to];
+  if (!found) return undefined;
   const cells: P[] = [];
   for (let index = goal; index !== -1; index = parent[index]!) cells.unshift(center(index));
   const raw = [from, ...cells.slice(1, -1), to];
@@ -160,19 +160,19 @@ function gridPath(from: P, to: P, obstacles: readonly Obstacle[], half: number, 
   let cursor = 0;
   while (cursor < raw.length - 1) {
     let next = raw.length - 1;
-    while (next > cursor + 1 && segmentBlocked(raw[cursor]!, raw[next]!, obstacles, extraBlocked)) next--;
+    while (next > cursor && segmentBlocked(raw[cursor]!, raw[next]!, blockedPoint)) next--;
+    if (next === cursor || result.length >= 64) return undefined;
     result.push(raw[next]!);
     cursor = next;
   }
   return result;
 }
-function segmentBlocked(a: P, b: P, obstacles: readonly Obstacle[], extraBlocked?: (p: P) => boolean) {
-  const length = dist(a, b);
-  for (let step = 0.15; step < length - 0.4; step += 0.12) {
-    if (step < 0.4) continue;
-    const t = step / length;
+function segmentBlocked(a: P, b: P, blocked: (p: P) => boolean) {
+  const steps = Math.max(2, Math.ceil(dist(a, b) / 0.2) * 2);
+  for (let step = 1; step < steps; step++) {
+    const t = step / steps;
     const p = { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t };
-    if (blockedAt(obstacles, p, 0.2) || extraBlocked?.(p)) return true;
+    if (blocked(p)) return true;
   }
   return false;
 }
@@ -182,7 +182,6 @@ function segmentBlocked(a: P, b: P, obstacles: readonly Obstacle[], extraBlocked
 type Verb =
   | { kind: "walk"; name: string; speed: number; crouch?: boolean; parkour?: boolean; vehicle?: boolean }
   | { kind: "exit"; name: string; speed: number }
-  | { kind: "talk"; name: string }
   | { kind: "wait"; name: string }
   | { kind: "face"; name: string }
   | { kind: "sit"; name: string }
@@ -204,7 +203,6 @@ const verbTable: { words: string[]; verb: Verb }[] = [
   { words: ["走到", "走向", "走去", "走过去", "走近", "来到", "过去", "上前", "迎上", "迎上去", "进门", "进来", "入场", "走进", "回到", "退到", "站到", "挪到", "走"], verb: { kind: "walk", name: "走到", speed: 1.35 } },
   { words: ["跑开", "逃走", "逃跑", "逃离", "夺门而出"], verb: { kind: "exit", name: "跑开", speed: 3.5 } },
   { words: ["离开", "离去", "退场", "走开", "出门", "出去", "转身离开", "退下", "走了"], verb: { kind: "exit", name: "离开", speed: 1.35 } },
-  { words: ["交谈", "说话", "说", "对话", "讲话", "聊天", "喊", "问", "回答", "吵架", "争吵", "劝", "念", "台词"], verb: { kind: "talk", name: "交谈" } },
   { words: ["看向", "转向", "望向", "面向", "回头", "转身", "看着", "注视", "盯着", "看"], verb: { kind: "face", name: "看向" } },
   { words: ["坐下", "坐到", "坐着", "入座", "落座", "坐在地上", "席地而坐", "席地坐", "盘腿坐", "打坐", "坐"], verb: { kind: "sit", name: "坐下" } },
   { words: ["起身", "站起来", "站起", "起立"], verb: { kind: "stand", name: "起身" } },
@@ -227,14 +225,15 @@ const verbTable: { words: string[]; verb: Verb }[] = [
   { words: ["冒烟", "浓烟", "烟"], verb: { kind: "effect", name: "冒烟", effect: "smoke" } },
   { words: ["爆炸", "炸开", "炸"], verb: { kind: "effect", name: "爆炸", effect: "explosion" } },
 ];
-const englishVerbs: Record<string, string> = { walk: "走到", run: "跑到", sprint: "冲到", sneak: "蹲行到", leap: "飞身到", drive: "开到", exit: "离开", leave: "离开", talk: "交谈", say: "交谈", speak: "交谈", look: "看向", face: "看向", sit: "坐下", stand: "起身", wait: "站着", idle: "站着", crouch: "蹲下", pickup: "拾取", interact: "伸手", push: "推", roll: "翻滚", climb: "攀爬", eat: "吃喝", drink: "吃喝", jump: "起跳", fire: "起火", smoke: "冒烟", explode: "爆炸", explosion: "爆炸" };
+const englishVerbs: Record<string, string> = { walk: "走到", run: "跑到", sprint: "冲到", sneak: "蹲行到", leap: "飞身到", drive: "开到", exit: "离开", leave: "离开", look: "看向", face: "看向", sit: "坐下", stand: "起身", wait: "站着", idle: "站着", crouch: "蹲下", pickup: "拾取", interact: "伸手", push: "推", roll: "翻滚", climb: "攀爬", eat: "吃喝", drink: "吃喝", jump: "起跳", fire: "起火", smoke: "冒烟", explode: "爆炸", explosion: "爆炸" };
 export const stageVerbNames = [...new Set(verbTable.map(item => item.verb.name))];
 
 /** 动作词→动作；“走到柜台”这类把去处写进动作词里的，剩下的文字当去处。 */
 export function matchStageVerb(text: string): { verb: Verb; rest: string } | undefined {
   const raw = text.trim();
   const english = englishVerbs[raw.toLowerCase().replace(/[\s_-]/g, "")];
-  const value = english ?? raw;
+  // 兼容旧指令，只复用可见的点头动作；不把附带的台词当成目标或其他动作。
+  const value = /^(?:交谈|说话|对话|讲话|聊天|回答|吵架|争吵|台词|说|喊|问|劝|念|(?:talk|say|speak)\b)/i.test(raw) ? "点头" : english ?? raw;
   for (const { words, verb } of verbTable) if (words.includes(value)) return { verb, rest: "" };
   let best: { verb: Verb; rest: string; at: number; length: number } | undefined;
   for (const { words, verb } of verbTable) for (const word of words) {
@@ -249,8 +248,28 @@ export function matchStageVerb(text: string): { verb: Verb; rest: string } | und
 
 // ---------- 舞台简报 ----------
 
-type ProgramRow = { number: number; start: number; end: number; cameraId: string; shotId?: string; note?: string; lineTooLong?: boolean; crossesAxis?: boolean };
+type ProgramRow = { number: number; start: number; end: number; cameraId: string; shotId?: string; note?: string; crossesAxis?: boolean };
 function clipsEnd(clips: readonly PerformanceClip[]) { return clips.reduce((end, clip) => clip.enabled === false ? end : Math.max(end, clip.start + getPerformanceClipDuration(clip)), 0); }
+
+/** 只计表演时间，兼容旧动线和带绝对起点、裁切及变速的片段。 */
+export function estimatePerformanceSeconds(document: SceneDocument, tracks = getPerformanceTracks(document.life, document.objects, document.objectGroups)) {
+  const visible = new Map(document.objects.filter(object => object.visible).map(object => [object.id, object]));
+  let end = 0;
+  for (const track of tracks) {
+    const object = visible.get(track.objectId);
+    if (object && track.enabled !== false) end = Math.max(end, clipsEnd(getPerformanceClips(track, object)));
+  }
+  return Math.min(maxFilmSeconds, end);
+}
+
+/** 全片监看覆盖表演、手拍原片和成片；剪辑缩短不裁短原片。空场景由调用方决定默认时长。 */
+export function getFullFilmSeconds(document: SceneDocument, performanceSeconds = estimatePerformanceSeconds(document)) {
+  const cameras = (document.cameras ?? []).filter(camera => camera.enabled !== false);
+  let end = Math.max(performanceSeconds, getCamerasDuration(cameras));
+  for (const camera of cameras) for (const shot of camera.shots ?? []) end = Math.max(end, shot.recording?.at(-1)?.time ?? 0);
+  return Math.min(maxFilmSeconds, end);
+}
+
 function describeClips(clips: readonly PerformanceClip[]) {
   const active = clips.filter(clip => clip.enabled !== false).sort((a, b) => a.start - b.start);
   if (!active.length) return "";
@@ -258,7 +277,7 @@ function describeClips(clips: readonly PerformanceClip[]) {
   const names: string[] = [];
   for (const clip of active) {
     if (clip.kind === "transform" && clip.name === "走位" || clip.name === "待机") continue;
-    const name = clip.name.replace(/^(移动|动作) ?\d+$/, clip.kind === "move" ? "走" : "动作");
+    const name = clip.name.replace(/^说[：:].*$/s, "交谈").replace(/^(移动|动作) ?\d+$/, clip.kind === "move" ? "走" : "动作");
     if (names.at(-1) !== name) names.push(name);
   }
   return `${names.slice(0, 8).join("→")}${names.length > 8 ? `…共${names.length}步` : ""}（${r2(active[0]!.start)}–${r2(clipsEnd(active))}秒）`;
@@ -291,15 +310,15 @@ export function describeStage(document: SceneDocument, program: readonly Program
   const cameras = new Map((document.cameras ?? []).map(camera => [camera.id, camera]));
   const shots = program.slice(0, 40).map(row => {
     const camera = cameras.get(row.cameraId);
-    const subject = camera?.shots?.find(shot => shot.id === row.shotId)?.track?.objectId ?? camera?.track?.objectId;
-    return `第${row.number}镜 ${r2(row.start)}–${r2(row.end)}秒 ${camera?.name ?? "机位"}${subject && labels.get(subject) ? ` 拍${labels.get(subject)}` : ""}${row.note ? ` 「${row.note.slice(0, 40)}」` : ""}${row.lineTooLong ? " ⚠台词说不完" : ""}${row.crossesAxis ? " ⚠越轴" : ""}`;
+    const subject = camera && getContinuousCameraTracking(camera, (row.start + row.end) / 2)?.objectId;
+    return `第${row.number}镜 ${r2(row.start)}–${r2(row.end)}秒 ${camera?.name ?? "机位"}${subject && labels.get(subject) ? ` 拍${labels.get(subject)}` : ""}${row.note ? ` 「${row.note.slice(0, 40)}」` : ""}${row.crossesAxis ? " ⚠越轴" : ""}`;
   });
-  const performanceEnd = Math.max(0, ...tracks.map(track => { const object = document.objects.find(item => item.id === track.objectId); return object && track.enabled !== false ? clipsEnd(getPerformanceClips(track, object)) : 0; }));
+  const performanceEnd = estimatePerformanceSeconds(document, tracks);
   return {
     people: listed.map(actorRow), ...(crowd.length ? { morePeople: crowd } : {}),
     places, ...(sets.length ? { sets } : {}),
     shots: shots.length ? shots : ["还没有镜头"],
-    performanceSeconds: r2(performanceEnd), filmSeconds: r2(program.at(-1)?.end ?? 0),
+    performanceSeconds: r2(performanceEnd), filmSeconds: r2(program.at(-1)?.end ?? 0), fullSeconds: r2(getFullFilmSeconds(document, performanceEnd)),
     axes: "坐标单位米：x向东为正，z向南为正（屏幕默认视角里z越大越靠近镜头）。",
     howTo: "用people/places里的name指人和地点；安排表演用stageAct，摆镜头用stageShots。",
   };
@@ -340,16 +359,28 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
   const environments = document.objects.filter(object => object.visible && !isStageActor(object) && isEnvironment(object));
   let environmentProbe: SurfaceProbe | undefined;
   const environmentCache = new Map<string, boolean>();
-  const environmentBlocked = environments.length ? (p: P) => {
-    const key = `${Math.round(p.x * 10)},${Math.round(p.z * 10)}`;
+  const environmentBlocked = environments.length ? (p: P, seat = false) => {
+    const key = `${Math.round(p.x * 10)},${Math.round(p.z * 10)},${seat}`;
     let value = environmentCache.get(key);
     if (value === undefined) {
       environmentProbe ??= surfaceProbeFor(document, { x: 0, z: 0 }, half + 1, options.geometry, options.geometry ? undefined : object => environments.includes(object));
-      value = probeBlocked(environmentProbe, p.x, p.z);
+      value = probeBlocked(environmentProbe, p.x, p.z, seat);
       environmentCache.set(key, value);
     }
     return value;
   } : undefined;
+  function walkRoute(actor: Actor, to: P, sit = false) {
+    const from = actor.at;
+    // 起身后仍在座面上，只在入座、离座的端点附近放行对应座位，不放行墙和其他家具。
+    const last = actor.steps.findLast(step => step.kind === "walk" || step.kind === "pose" && step.label === "坐下");
+    const leaving = actor.state === "sit" || (last ? last.kind === "pose" : actor.startState === "sit");
+    const seats = new Set(obstacles.filter(item => item.seat && item.height < 1.6 &&
+      (leaving && rectsOverlap(bodyRect(from), item.rect) || sit && rectsOverlap(bodyRect(to), item.rect))).map(item => item.id));
+    return gridPath(from, to, half, p => {
+      const nearSeat = leaving && dist(p, from) < 0.65 || sit && dist(p, to) < 0.65;
+      return Math.abs(p.x) > half || Math.abs(p.z) > half || blockedAt(obstacles, p, 0.2, nearSeat ? seats : undefined) || !!environmentBlocked?.(p, nearSeat);
+    });
+  }
   // 直接控制的人走在哪一层地面上：台基、门屋、殿内地板（布景射线量到的可站的顶面），没有布景的地方用地形高度。
   const floorAt = (p: P): number => {
     if (environments.length) {
@@ -411,7 +442,7 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
   const tracks = getPerformanceTracks(document.life, document.objects, document.objectGroups);
   const forcedFresh = new Set<string>();
   // 同时绕同一件东西的人：记下各自起跑的角度，后来的错开站到对面。
-  const circling = new Map<string, { start: number; angle: number; leadIn: number; step: Extract<Step, { kind: "walk" }>; actor: Actor; line: number }[]>();
+  const circling = new Map<string, { start: number; angle: number; leadIn: number; step: Extract<Step, { kind: "walk" }>; actor: Actor; doneIndex: number }[]>();
 
   function actorFor(object: SceneObject): Actor {
     let actor = actors.get(object.id);
@@ -440,7 +471,6 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
       needsObject: keptObject || object.asset.shape === "seatedPerson" || object.asset.shape === "kneelingPerson" || !!(options.forceObject?.has(object.id) || options.forceObject?.has(object.name)) && isPersonShape(object),
       ...(object.asset.shape === "seatedPerson" ? { state: "sit" as const, startState: "sit" as const } : object.asset.shape === "kneelingPerson" ? { state: "kneel" as const, startState: "kneel" as const } : {}),
     };
-    if (keptObject && kept.length) { notes.push(`${actor.label}原来是直接控制的动作，接着加不方便，已重新编排`); actor.kept = []; actor.cursor = 0; }
     actors.set(object.id, actor);
     return actor;
   }
@@ -469,13 +499,13 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
     return animation.duration;
   }
   /** 胶囊人自己能做的动作（不用手的）。 */
-  const capsuleCan = (verb: Verb) => verb.kind === "sit" || verb.kind === "stand" || verb.kind === "face" || verb.kind === "talk" || verb.kind === "wait"
+  const capsuleCan = (verb: Verb) => verb.kind === "sit" || verb.kind === "stand" || verb.kind === "face" || verb.kind === "wait"
     || verb.kind === "preset" && ["fall", "kneel", "nod", "shake", "bow"].includes(verb.preset) && verb.name !== "开枪"
     || verb.kind === "anim" && (verb.hold === "crouch" || verb.animation === "cc0JumpStart");
   const capsuleStateOf = (actor: Actor): CapsuleState => actor.state === "fold" ? undefined : actor.state;
   /**
    * 胶囊人模式下的姿势和手势：不换骨骼人物，用胶囊人自己的头、身子、腿三段关节做（capsulePoses.ts）——
-   * 坐下=走到座位、身子落到座面腿往前伸；跪下、蹲下、倒地、点头、摇头、鞠躬照做；说话=转向对方轻轻点头；
+   * 坐下=走到座位、身子落到座面腿往前伸；跪下、蹲下、倒地、点头、摇头、鞠躬照做；
    * 举手、指向、出拳等手上的动作胶囊人没有手，转向对方身子一倾；开枪往后一震。返回用掉的秒数，-1=没做。
    */
   function capsuleAction(actor: Actor, verb: Verb, action: StageActInput["actions"][number], begin: number, target: SceneObject | undefined, toText: string | undefined, tag: string): number {
@@ -499,12 +529,13 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
     const state = capsuleStateOf(actor);
     if (verb.kind === "sit") {
       if (actor.state === "sit") { notes.push(`${actor.label}已经坐着`); return -1; }
-      if (state) duration += standUp(actor, begin);
       const floor = /地上|地面|地板|席地|盘腿|打坐/.test(`${action.do ?? ""}${toText ?? ""}`);
       const seat = floor ? undefined : findSeat(actor, toText);
       const seconds = Math.max(0.8, action.seconds ?? 1);
       if (seat) {
-        const route = gridPath(actor.at, seat.root, obstacles, half, environmentBlocked);
+        const route = walkRoute(actor, seat.root, true);
+        if (!route) { skipped.push(`${tag}：${actor.label}走不到${seat.label}，未安排坐下`); return -1; }
+        if (state) duration += standUp(actor, begin);
         const length = route.reduce((sum, p, i) => i ? sum + dist(route[i - 1]!, p) : 0, 0);
         if (length > 0.1) { const walk = length / 1.6; actor.steps.push({ kind: "walk", start: round(begin + duration), duration: round(walk), path: route, y: actor.y, speed: 1.6, verb: { kind: "walk", name: "走到", speed: 1.6 }, label: `走到${seat.label}`, ...(seat.lift > 0.03 ? { lift: seat.lift } : {}) }); duration += walk; }
         actor.steps.push({ kind: "turn", start: round(begin + duration), duration: 0.3, yaw: yawOf(seat.face), label: "转身" });
@@ -517,6 +548,7 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
         describe(actor, begin, duration, `坐下（坐在${seat.label}）`);
       } else {
         // 没有空座位：席地跪坐（坐在空中不像样）。
+        if (state) duration += standUp(actor, begin);
         if (toText && !floor) notes.push(`${toText}附近的座位都有人或没有座位，${actor.label}就地坐在地上`);
         pose("坐在地上", seconds, capsuleTransition(undefined, "kneel", seconds));
         actor.state = "kneel";
@@ -536,13 +568,6 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
       const hold = Math.max(0, (action.seconds ?? 1) - duration);
       if (hold > 0.1) pose("看着", hold, capsuleHold(state, hold));
       describe(actor, begin, duration, `看向${labels.get(faceTarget.id) ?? faceTarget.name}`);
-      return duration;
-    }
-    if (verb.kind === "talk") {
-      faceTo();
-      const seconds = action.seconds && action.seconds > 0.3 ? action.seconds : action.line ? estimateLineSeconds(action.line) : 3;
-      pose(action.line ? `说：${action.line}`.slice(0, 160) : "交谈", seconds, capsuleGesture(state, "talk", seconds));
-      describe(actor, begin, duration, `${action.line ? `说“${action.line.slice(0, 30)}”` : "交谈"}${to}`);
       return duration;
     }
     if (verb.kind === "wait") {
@@ -658,8 +683,8 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
 
   // 时间：默认按列表顺序一条接一条；with=和上一条同时开始；at=绝对秒。同一个人永远一条接一条。
   // keep:true 是接着排（剧本分几次调用时的后半段）：整条时间轴从现有演绎的结尾往下排，不从0秒排——否则前半段早早演完的人，
-  // 后半段的戏会插回前半段中间，和别人的台词叠在一起、顺序全乱。要插到某个时刻用at。
-  const existingEnd = input.keep ? Math.max(0, ...tracks.filter(track => track.enabled !== false).map(track => { const object = document.objects.find(item => item.id === track.objectId); return object ? clipsEnd(getPerformanceClips(track, object)) : 0; })) : 0;
+  // 后半段的戏会插回前半段中间，和别人的动作叠在一起、顺序全乱。要插到某个时刻用at。
+  const existingEnd = input.keep ? estimatePerformanceSeconds(document, tracks) : 0;
   let previousStart = existingEnd, previousEnd = existingEnd;
   const describe = (actor: Actor, start: number, duration: number, text: string) => done.push(`${actor.label}：${r2(start)}–${r2(start + duration)}秒 ${text}`);
   for (const [index, action] of input.actions.entries()) {
@@ -678,6 +703,13 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
     const start = Number.isFinite(action.at) ? Math.max(0, action.at!) : action.with ? previousStart : previousEnd;
     let end = start, actualStart = Infinity;
     for (const object of list) {
+      if (input.keep && verb.kind !== "clear" && !actors.has(object.id)) {
+        const original = tracks.find(track => track.objectId === object.id);
+        if (original && (original.controller === "object" || original.enabled === false || capsuleMode && object.asset.shape === "riggedPerson") && getPerformanceClips(original, object).length) {
+          skipped.push(`${tag}：${object.name}的原轨道不能安全追加，已保留原动作`);
+          continue;
+        }
+      }
       const actor = actorFor(object);
       const from = actor.at;
       const begin = Math.max(start, actor.cursor);
@@ -733,10 +765,10 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
         for (const other of together) if (other.leadIn < latest - 0.02) {
           const shift = round(latest - other.leadIn);
           other.step.start = round(other.step.start + shift); other.actor.cursor = round(other.actor.cursor + shift); other.leadIn = latest;
-          done[other.line] = done[other.line]!.replace(/：([\d.]+)–([\d.]+)秒/, (_, a: string, b: string) => `：${r2(Number(a) + shift)}–${r2(Number(b) + shift)}秒`);
+          done[other.doneIndex] = done[other.doneIndex]!.replace(/：([\d.]+)–([\d.]+)秒/, (_, a: string, b: string) => `：${r2(Number(a) + shift)}–${r2(Number(b) + shift)}秒`);
         }
         actor.steps.push(step);
-        group.push({ start: begin, angle, leadIn: latest, step, actor, line: done.length });
+        group.push({ start: begin, angle, leadIn: latest, step, actor, doneIndex: done.length });
         circling.set(key, group);
         duration += delay + seconds;
         actor.at = path.at(-1)!;
@@ -749,7 +781,6 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
         actor.steps.push({ kind: "effect", start: begin, duration, label: verb.name, effect: verb.effect });
         describe(actor, begin, duration, verb.name);
       } else if (verb.kind === "walk" || verb.kind === "exit") {
-        if (actor.state && actor.state !== "fold" && actor.state !== "crouch" && !actor.vehicle && !actor.animal) duration += standUp(actor, begin);
         let goal: P | undefined;
         let endY: number | undefined;
         const point = parsePoint(action.to);
@@ -758,7 +789,7 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
           const others = [...occupiedBy].filter(([id, p]) => id !== object.id && dist(p, from) < 6).map(([, p]) => p);
           const away = others.length ? norm(from.x - others.reduce((s, p) => s + p.x, 0) / others.length, from.z - others.reduce((s, p) => s + p.z, 0) / others.length) : dirOf(actor.yaw);
           goal = freeNear({ x: r2(from.x + away.x * 5), z: r2(from.z + away.z * 5) }, object.id, from);
-        } else if (point) goal = verb.kind === "walk" && verb.parkour ? point : freeNear(point, object.id, from) ?? point;
+        } else if (point) goal = verb.kind === "walk" && verb.parkour ? point : freeNear(point, object.id, from);
         else if (target && verb.kind === "walk" && verb.parkour && !isStageActor(target)) {
           // 飞身上房、上墙头：落点在这件东西的顶上（y取顶面高度），运行时按飞檐走壁找屋脊、瓦面站稳。
           const print = footprintOf(target.asset);
@@ -770,7 +801,9 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
         else { skipped.push(`${tag}：${verb.name}要给去处to（人名、物体名或[x,z]坐标）`); continue; }
         if (!goal) { skipped.push(`${tag}：${targetRef ?? "目标"}附近没有空地，${actor.label}没有动`); continue; }
         const speed = action.speed && action.speed > 0 ? Math.min(12, action.speed) : verb.speed;
-        const path = actor.needsObject && !actor.vehicle ? gridPath(from, goal, obstacles, half) : [from, goal];
+        const path = actor.vehicle || actor.animal || verb.kind === "walk" && verb.parkour ? [from, goal] : walkRoute(actor, goal);
+        if (!path) { skipped.push(`${tag}：${actor.label}走不到${targetRef ?? "目标位置"}，未安排走位`); continue; }
+        if (actor.state && actor.state !== "fold" && actor.state !== "crouch" && !actor.vehicle && !actor.animal) duration += standUp(actor, begin);
         const length = path.reduce((sum, p, i) => i ? sum + dist(path[i - 1]!, p) : 0, 0);
         if (length < 0.15) { notes.push(`${actor.label}已经在${targetRef ?? "那里"}，不用走`); }
         else {
@@ -786,16 +819,16 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
         describe(actor, begin, duration, `${verb.name}${point ? `[${r2(goal.x)},${r2(goal.z)}]` : targetRef ?? ""}`);
       } else {
         if (actor.vehicle || actor.animal) { skipped.push(`${tag}：${actor.label}不是人，不能“${verb.name}”`); continue; }
-        // 胶囊人有头、身子、腿三段关节：坐、蹲、跪、倒地、点头、摇头、鞠躬、说话、看向、起跳自己做，不换成骨骼人物；
+        // 胶囊人有头、身子、腿三段关节：坐、蹲、跪、倒地、点头、摇头、鞠躬、看向、起跳自己做，不换成骨骼人物；
         // 只有挥手、拾取、指向这类要用手的动作才换（用户要胶囊人时连这些也不换，改成朝对方身子一倾）。
         if (!actor.rig && actor.object.asset.shape === "person" && (capsuleMode || capsuleCan(verb))) {
           duration = capsuleAction(actor, verb, action, begin, target, toText, tag);
           if (duration < 0) continue;
         } else {
         if (!upgrade(actor, `胶囊人没有手臂，不能${verb.name}`)) { skipped.push(`${tag}：没有骨骼人物素材，${actor.label}不能${verb.name}`); continue; }
-        // 面对的人：给了to/face用它；说话没给就对着最近的人。
+        // 面对的人：给了to/face用它；互动没给就对着最近的人。
         let faceTarget = target;
-        if (!faceTarget && (verb.kind === "talk" || verb.kind === "preset" && /wave|beckon|bow|salute|nod|shake|point|punch/.test(verb.preset))) {
+        if (!faceTarget && verb.kind === "preset" && /wave|beckon|bow|salute|nod|shake|point|punch/.test(verb.preset)) {
           // 先对着刚才打交道的人，再对着这次一起演的人，最后才是身边最近的人。
           const partner = actor.partner ? document.objects.find(other => other.id === actor.partner) : undefined;
           const near = (list: SceneObject[]) => list.map(other => ({ other, d: dist(positionOf(other), actor.at) })).filter(item => item.d < 5).sort((a, b) => a.d - b.d)[0]?.other;
@@ -825,8 +858,9 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
             actor.cursor = round(begin + duration); end = Math.max(end, begin + duration); actualStart = Math.min(actualStart, begin);
             continue;
           } else {
+            const path = walkRoute(actor, seat.root, true);
+            if (!path) { skipped.push(`${tag}：${actor.label}走不到${seat.label}，未安排坐下`); continue; }
             actor.needsObject = true;
-            const path = gridPath(actor.at, seat.root, obstacles, half, environmentBlocked);
             const length = path.reduce((sum, p, i) => i ? sum + dist(path[i - 1]!, p) : 0, 0);
             if (length > 0.1) {
               const seconds = length / 1.2;
@@ -866,13 +900,6 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
             actor.needsObject ||= true;
           } else { skipped.push(`${tag}：看向要给to（看谁/看哪件东西）`); continue; }
           describe(actor, begin, duration, `看向${targetRef ?? ""}`);
-        } else if (verb.kind === "talk") {
-          duration = action.seconds && action.seconds > 0.3 ? action.seconds : action.line ? estimateLineSeconds(action.line) : 3;
-          const name = action.line ? `说：${action.line}`.slice(0, 160) : "交谈";
-          // 坐着说话：坐姿做底、手和头比划；动作库底子和骨骼覆盖共用源时间，一段最长8秒，长台词切成几段。
-          if (seated) for (let offset = 0; offset < duration - 0.05; offset += 8) { const piece = Math.min(8, duration - offset); actor.steps.push({ kind: "pose", start: round(begin + offset), duration: piece, label: name, base: "cc0SitIdle", motion: seatedTalk(piece), target: faceTarget?.id, state: "sit" }); }
-          else actor.steps.push({ kind: "pose", start: begin, duration, label: name, animation: "cc0Talk", loop: true, target: faceTarget?.id });
-          describe(actor, begin, duration, `${action.line ? `说“${action.line.slice(0, 30)}”` : "交谈"}${faceTarget ? `（对${labels.get(faceTarget.id)}）` : ""}`);
         } else if (verb.kind === "wait") {
           duration = action.seconds ?? 2;
           actor.steps.push({ kind: "pose", start: begin, duration, label: "站着", target: faceTarget?.id, ...(seated ? { animation: "cc0SitIdle", loop: true, state: "sit" as const, label: "坐着" } : actor.state === "kneel" || actor.state === "lie" ? { motion: motionPresets.find(p => p.id === (actor.state === "kneel" ? "kneel" : "fall"))!.build(duration), state: actor.state, label: actor.state === "kneel" ? "跪着" : "躺着" } : {}) });
@@ -928,9 +955,8 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
   const life = getSceneLife(document.life);
   const allTracks = [...(life.tracks ?? [])];
   const changedTrackIds: string[] = [], removed: string[] = [];
-  const otherEnds = getPerformanceTracks(document.life, document.objects, document.objectGroups).filter(track => !actors.has(track.objectId)).map(track => { const object = document.objects.find(item => item.id === track.objectId); return object && track.enabled !== false ? clipsEnd(getPerformanceClips(track, object)) : 0; });
-  const filmEnd = (document.cameras ?? []).reduce((end, camera) => Math.max(end, ...(camera.shots ?? []).map(shot => shot.end)), 0);
-  const stageEnd = Math.min(maxFilmSeconds, Math.max(2, filmEnd, ...otherEnds, ...[...actors.values()].map(actor => actor.cursor)));
+  const otherEnd = estimatePerformanceSeconds(document, tracks.filter(track => !actors.has(track.objectId)));
+  const stageEnd = getFullFilmSeconds(document, Math.max(2, otherEnd, ...[...actors.values()].map(actor => actor.cursor)));
   for (const actor of actors.values()) {
     if (!actor.steps.length) {
       if (actor.cleared && actor.track) { const index = allTracks.findIndex(item => item.id === actor.track!.id); if (index >= 0) { allTracks.splice(index, 1); removed.push(actor.label); } }
@@ -944,12 +970,12 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
       actor.steps = actor.steps.filter(step => step.kind !== "effect");
       notes.push(`${actor.label}在移动，同一个物体不能同时又走又起火冒烟，效果没加；可以给它旁边的东西加`);
     }
-    const clips = objectActor ? compileObjectActor(actor, { route: (a, b) => gridPath(a, b, obstacles, half, environmentBlocked), floorAt, positionOf: id => { const other = document.objects.find(item => item.id === id); return other ? positionOf(other) : undefined; } }, options.createId) : compileNavActor(actor, stageEnd, options.createId);
+    const clips = objectActor ? compileObjectActor(actor, { floorAt, positionOf: id => { const other = document.objects.find(item => item.id === id); return other ? positionOf(other) : undefined; } }, options.createId) : compileNavActor(actor, stageEnd, options.createId);
     const parkour = actor.steps.some(step => step.kind === "walk" && step.verb.kind === "walk" && step.verb.parkour);
     const previous = actor.track;
     const objectTrack = actor.needsObject || actor.vehicle && actor.steps.every(step => step.kind === "effect");
     const track: PerformanceTrack = {
-      id: previous?.id ?? options.createId(), objectId: object.id, name: (previous?.name && !previous.name.startsWith("台词·") ? previous.name : object.name).slice(0, 160),
+      id: previous?.id ?? options.createId(), objectId: object.id, name: (previous?.name || object.name).slice(0, 160),
       points: [[object.position.x, object.position.y, object.position.z]],
       clips: [...actor.kept, ...clips].sort((a, b) => a.start - b.start),
       ...(objectTrack ? { controller: "object" as const } : {}),
@@ -962,11 +988,11 @@ export function planStageActs(source: SceneDocument, input: StageActInput, optio
     changedTrackIds.push(track.id);
   }
   document = { ...document, life: { ...life, enabled: true, running: true, tracks: allTracks } };
-  const seconds = Math.max(0, ...[...actors.values()].map(actor => actor.cursor));
+  const seconds = estimatePerformanceSeconds(document);
+  environmentProbe?.dispose();
   return { document, changedTrackIds, removed, done, created, upgraded, notes, skipped, seconds: r2(seconds) };
 }
 
-/** 坐着说话：坐姿待机做底，右手小幅比划、头轻点。 */
 /** 坐着吃喝：右手从桌面送到嘴边再放下（按坐姿骨点调过：指尖到嘴前约0.1米）。 */
 function seatedEat(seconds: number): SkeletalMotion {
   const table = { rightUpperArm: [-40, 0, 15] as [number, number, number], rightForeArm: [-80, 0, 0] as [number, number, number], head: [8, 0, 0] as [number, number, number] };
@@ -977,17 +1003,6 @@ function seatedEat(seconds: number): SkeletalMotion {
   keyframes.push({ time: round(Math.max(time + 0.3, seconds)), rotations: { rightUpperArm: [0, 0, 0], rightForeArm: [0, 0, 0], head: [0, 0, 0] } });
   return { keyframes };
 }
-function seatedTalk(seconds: number): SkeletalMotion {
-  const keyframes: SkeletalMotion["keyframes"] = [{ time: 0, rotations: { rightUpperArm: [0, 0, 0], rightForeArm: [0, 0, 0], head: [0, 0, 0] } }];
-  let time = 0;
-  for (let index = 0; time + 0.6 < seconds - 0.4 && keyframes.length < 30; index++) {
-    time += 0.6;
-    keyframes.push({ time: round(time), rotations: { rightUpperArm: [-30, 0, 8], rightForeArm: [index % 2 ? -70 : -95, 0, 0], head: [index % 3 === 0 ? 8 : 0, index % 2 ? 6 : -6, 0] } });
-  }
-  keyframes.push({ time: round(Math.max(time + 0.3, seconds)), rotations: { rightUpperArm: [0, 0, 0], rightForeArm: [0, 0, 0], head: [0, 0, 0] } });
-  return { keyframes };
-}
-
 function poseClips(step: Extract<Step, { kind: "pose" }>, createId: () => string, extendTo?: number): PerformanceClip[] {
   const clips: PerformanceClip[] = [];
   const total = extendTo !== undefined ? Math.max(step.duration, extendTo - step.start) : step.duration;
@@ -1016,7 +1031,7 @@ function poseClips(step: Extract<Step, { kind: "pose" }>, createId: () => string
     clips.push({ id: createId(), name: step.label, kind: "pose", start: round(step.start), sourceDuration: animation.duration, sourceIn: 0, sourceOut: animation.duration, rate: 1, animation: animation.id, ...common });
     return clips;
   }
-  // 循环动作（交谈、坐着、蹲着、抱臂）：按真实时长一段段接满；坐姿、抱臂这种待机放慢到0.5倍，段数少一半。
+  // 循环动作（坐着、蹲着、抱臂）：按真实时长一段段接满；坐姿、抱臂这种待机放慢到0.5倍，段数少一半。
   const rate = /SitIdle|CrouchIdle|FoldArms/.test(animation.id) ? 0.5 : 1;
   const piece = animation.duration / rate;
   for (let time = 0; time < total - 0.05 && clips.length < 60; time += piece) {
@@ -1037,7 +1052,7 @@ function compileNavActor(actor: Actor, stageEnd: number, createId: () => string)
     } else if (step.kind === "pose") {
       // 导航轨道的动作结束就回到站姿：最后一个坐、蹲、跪、躺、抱臂一直保持到全片结束。
       const holdToEnd = step === last && !!step.state && step.start + step.duration < stageEnd;
-      // 坐、蹲、抱臂接一段对应的待机循环保持到片尾（坐着说话的手势做完不能把坐姿也一起延长没了）；跪、躺是整身骨骼姿势，直接延长末帧。
+      // 坐、蹲、抱臂接一段对应的待机循环保持到片尾（坐着的手势做完不能把坐姿也一起延长没了）；跪、躺是整身骨骼姿势，直接延长末帧。
       const loop = step.state === "sit" ? "cc0SitIdle" : step.state === "crouch" ? "cc0CrouchIdle" : step.state === "fold" ? "cc0FoldArms" : undefined;
       if (holdToEnd && loop && (step.motion || step.animation !== loop)) {
         clips.push(...poseClips(step, createId));
@@ -1053,7 +1068,7 @@ function compileNavActor(actor: Actor, stageEnd: number, createId: () => string)
 }
 
 /** 直接控制：一段transform管位置和朝向（相对接受态、物体本地坐标），姿态片段管骨骼；姿态片段播完会保持，所以站着的空档补一段待机。 */
-function compileObjectActor(actor: Actor, helpers: { route: (from: P, to: P) => P[]; floorAt?: (p: P) => number; positionOf: (id: string) => P | undefined }, createId: () => string): PerformanceClip[] {
+function compileObjectActor(actor: Actor, helpers: { floorAt?: (p: P) => number; positionOf: (id: string) => P | undefined }, createId: () => string): PerformanceClip[] {
   const object = actor.object;
   const baseYaw = object.rotation.y;
   const base = { x: object.position.x, z: object.position.z };
@@ -1084,15 +1099,14 @@ function compileObjectActor(actor: Actor, helpers: { route: (from: P, to: P) => 
   let lastWalkAnim = "";
   let walkPhase = 0;
   const idleAfter = (time: number, next?: Step) => {
-    // 站着的空档：下一个姿态不是马上接上，就补一段待机，免得停在走路或说话的最后一帧。
+    // 站着的空档：下一个姿态不是马上接上，就补一段待机，免得停在走路或手势的最后一帧。
     if (next && (next.kind === "pose" || next.kind === "walk") && next.start <= time + 0.05) return;
     clips.push({ id: createId(), name: "待机", kind: "pose", start: round(time), sourceDuration: 0.2, sourceIn: 0, sourceOut: 0.2, rate: 1, action: "wait" });
   };
   for (const [index, step] of steps.entries()) {
     const next = steps[index + 1];
     if (step.kind === "walk") {
-      // 导航用的直线两点：直接控制没有寻路，按占地网格绕开家具。
-      const path = step.path.length === 2 ? helpers.route(step.path[0]!, step.path[1]!) : step.path;
+      const path = step.path;
       const total = path.reduce((sum, p, i) => i ? sum + dist(path[i - 1]!, p) : 0, 0) || 1;
       push(step.start, here);
       let travelled = 0;
@@ -1143,7 +1157,7 @@ function compileObjectActor(actor: Actor, helpers: { route: (from: P, to: P) => 
       push(step.start + step.duration, here, step.yaw);
       busyUntil = Math.max(busyUntil, step.start + step.duration);
     } else if (step.kind === "pose") {
-      // 站着说话、做手势时转过去面对对象（直接控制的朝向由走位transform管）；坐着的不转身。
+      // 站着做手势时转过去面对对象（直接控制的朝向由走位transform管）；坐着的不转身。
       const there = step.target && step.state !== "sit" && step.base !== "cc0SitIdle" ? helpers.positionOf(step.target) : undefined;
       if (there && dist(there, here) > 0.3) { push(step.start, here); push(step.start + 0.4, here, yawOf(norm(there.x - here.x, there.z - here.z))); }
       clips.push(...poseClips(step, createId));

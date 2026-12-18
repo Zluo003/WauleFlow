@@ -13,7 +13,7 @@
     <p v-if="errorMessage && !editing" class="nodeError" role="alert">{{ errorMessage }}</p>
   </nodeSkeleton>
   <el-dialog v-if="editing || closing" :modelValue="editing" class="wauleDirectorDialog" fullscreen appendToBody :destroyOnClose="true" :showClose="false" :closeOnClickModal="false" :closeOnPressEscape="false" :beforeClose="closeEditor" @closed="closing = false">
-    <sceneStudio ref="editor" v-model="document" :loadModel="loadModel" :prepareAsset="prepareAsset" :importModel="importModel" :saving="saving" :statusMessage="statusMessage" :error="errorMessage" :aiModels="aiModels" :modelsLoading="modelsLoading" :generateAi="generateAi" :saveAi="saveAi" :generateText="generateText" :listSkills="listSkills" :conversationStore="conversationStore" :canSnapshotRuntime="canSnapshotRuntime" :exportCanvas="project ? undefined : exportCanvas" :exportAssets="project?.saveAssets" :chooseAssetFolder="project?.chooseAssetFolder" :openInCanvas="project ? openProjectInCanvas : undefined" :upstreamText="upstreamText" :upstreamImages="upstreamImages" @loadModels="loadModels(true)" @save="saveScene" @close="project ? closeProject() : closeEditor()" />
+    <sceneStudio ref="editor" v-model="document" :loadModel="loadModel" :prepareAsset="prepareAsset" :importModel="importModel" :saving="saving" :statusMessage="statusMessage" :error="errorMessage" :aiModels="aiModels" :modelsLoading="modelsLoading" :generateAi="generateAi" :saveAi="saveAi" :generateText="generateText" :listSkills="listSkills" :conversationStore="conversationStore" :canSnapshotRuntime="canSnapshotRuntime" :exportCanvas="project ? undefined : exportCanvas" :exportAssets="project?.saveAssets" :chooseAssetFolder="project?.chooseAssetFolder" :openInCanvas="project ? openProjectInCanvas : undefined" :upstreamText="upstreamText" :upstreamImages="upstreamImages" :upstreamImageStatus="upstreamImageStatus" @loadModels="loadModels(true)" @save="saveScene" @close="project ? closeProject() : closeEditor()" />
   </el-dialog>
 </template>
 
@@ -32,7 +32,7 @@ import { resolveAssetModel } from "./assetModelResolver";
 import { createSceneDocument, type SceneDocument, type SceneAsset, type SceneAnchor } from "./sceneDocument";
 import { sceneToolNames, snapshotSceneAnchor } from "./aiScene";
 import { parseSceneDocument } from "./sceneValidation";
-import { createHolodeckDraft, createHolodeckPrompt, holodeckPreprocessors, holodeckSchemas } from "./holodeckAgent";
+import { createHolodeckDraft, createHolodeckPrompt, holodeckPreprocessors, holodeckSchemas, referenceImageSceneProtocol } from "./holodeckAgent";
 import { withSanitizedToolSchema } from "./toolArgs";
 import { isStageOnlyRequest, needsAdvancedStage } from "./stageRouting";
 import { readHostToolNames, runHolodeckAgent, type CreationImage, type ThinkingLevel } from "./singleAgent";
@@ -442,7 +442,10 @@ async function validateWorldAsset(asset: SceneAsset, targetFiles: WorkspaceFiles
     }
   }
 }
-function makeWorldDraft(scene: SceneDocument, assets: SceneAsset[], context: WorldContext, mode: "scene" | "model", selectedId?: string, publishObservation = false, anchor?: SceneAnchor, feedback?: AiCreationInput, toolset: "stage" | "full" = "full", capsule = false) {
+function makeWorldDraft(scene: SceneDocument, assets: SceneAsset[], context: WorldContext, options: {
+  anchor?: SceneAnchor; feedback?: AiCreationInput; publishObservation?: boolean; referenceScene?: boolean; toolset?: "stage" | "full"; capsule?: boolean;
+}) {
+  const { anchor, feedback, publishObservation, referenceScene = false, toolset = "full", capsule = false } = options;
   const observedFiles = new Map<string, string>();
   const observerSignal = feedback?.signal ? AbortSignal.any([feedback.signal, controller.signal]) : controller.signal;
   let observedDocument = scene;
@@ -469,7 +472,7 @@ function makeWorldDraft(scene: SceneDocument, assets: SceneAsset[], context: Wor
     }
     return pending;
   }
-  const observer = createSceneObserver(asset => loadEvidenceModel(asset), observerSignal);
+  const observer = createSceneObserver(asset => loadEvidenceModel(asset), observerSignal, referenceScene);
   async function validateLoadedFiles(value: SceneDocument, signal: AbortSignal) {
     const paths = new Set(value.objects.flatMap(object => object.asset.path ? [object.asset.path] : []));
     for (const [path, hash] of observedFiles) {
@@ -480,9 +483,12 @@ function makeWorldDraft(scene: SceneDocument, assets: SceneAsset[], context: Wor
   }
   let draft: ReturnType<typeof createHolodeckDraft>;
   try { draft = createHolodeckDraft({
-    // 导演工具用视口里已载入的真实模型（含导入的GLB）量占地、找座面、查视线。
-    stageGeometry: () => editor.value?.stageProbe?.(),
-    document: scene, assets, mode, toolset, capsule, performanceOnly: feedback?.performanceOnly, lifeGroupId: feedback?.lifeGroupId, performanceClipId: feedback?.performanceClipId, selectedId, anchor: snapshotSceneAnchor(anchor, scene),
+    // 纯演绎不改布景，可复用已就绪的编辑器。建景中的草稿（包括批量操作）不能用旧场景测量。
+    stageGeometry: (value, signal) => {
+      const probe = feedback?.performanceOnly ? editor.value?.stageProbe?.() : undefined;
+      return probe?.ready() ? probe : observer.stageProbe(value, signal);
+    },
+    document: scene, assets, mode: "scene", toolset, capsule, referenceScene, performanceOnly: feedback?.performanceOnly, lifeGroupId: feedback?.lifeGroupId, performanceClipId: feedback?.performanceClipId, selectedId: feedback?.selectedId, anchor: snapshotSceneAnchor(anchor, scene),
     onPreviewDocument: value => { recoveryDocument = value; feedback?.onPreviewDocument(value); },
     // 预演前后不再各重读重算一遍全部模型文件（一轮要预演好几次）；交付前统一核对一次（validateObservedAssets）。
     rehearse: (value, parameters, signal) => rehearsePerformance(value, loadEvidenceModel, { ...parameters, signal: signal ? AbortSignal.any([signal, observerSignal]) : observerSignal, terrainObstacles: feedback?.terrainObstacles }),
@@ -505,7 +511,7 @@ function makeWorldDraft(scene: SceneDocument, assets: SceneAsset[], context: Wor
         operationSignal.throwIfAborted();
         frames.push({ path, mimeType: part.mimeType });
       }
-      return { ...observation, details: { viewport: observation.details, frames } };
+      return { ...observation, details: { ...observation.details, frames } };
     },
   }); } catch (error) { observer.dispose(); throw error; }
   return Object.assign(draft, {
@@ -570,13 +576,17 @@ async function generateAi(input: AiCreationInput) {
   if (!selectedModel) throw new Error("请先选择可用的 WauleFlow 文本模型");
   const images: NonNullable<AiCreationInput["images"]> = [];
   function imageLabels(attachments?: AiCreationInput["images"]) {
-    return attachments?.length ? `\n附图：${attachments.map(image => { images.push(image); return `图片 ${images.length}（${JSON.stringify(image.name)}）`; }).join("、")}` : "";
+    return attachments?.length ? `\n附图：${attachments.map(image => {
+      const index = images.findIndex(entry => entry.dataUrl === image.dataUrl);
+      const number = index < 0 ? images.push(image) : index + 1;
+      return `图片 ${number}（${JSON.stringify(image.name)}）`;
+    }).join("、")}` : "";
   }
-  // 分流（为了快）：场景对话里只排表演、镜头的请求也走演绎通道；但只要附带参考图片，绝对走完整场景建模通道以支持图生 3D 白模。
+  // 场景对话的本轮附图走完整建模；显式演绎入口始终只允许安排表演和机位。
   const said = (input.userPrompt ?? input.prompt).trim();
   const hasImages = !!input.images?.length;
   const routedStage = !hasImages && !input.performanceOnly && !input.lifeGroupId && input.document.objects.length > 0 && isStageOnlyRequest(said);
-  const lifeOnly = !hasImages && !!(input.performanceOnly || input.lifeGroupId || routedStage);
+  const lifeOnly = !!(input.performanceOnly || input.lifeGroupId || routedStage);
   // 这段对话里最近一次说到人物素材时要的是胶囊人（没改口要骨骼人物），导演工具就不把胶囊人换成骨骼人物。
   const capsuleWish = [said, ...(input.history ?? []).filter(item => item.role === "user").map(item => item.content).reverse()].find(text => /胶囊|骨骼人物/.test(text));
   const capsule = !!capsuleWish && /胶囊/.test(capsuleWish) && !/不(要|用)胶囊|别用胶囊/.test(capsuleWish);
@@ -590,9 +600,10 @@ async function generateAi(input: AiCreationInput) {
     documentBudget -= text.length;
     return `\n\n附件《${document.name}》${text.length < document.text.length ? "（太长，只带了前面一部分）" : ""}：\n<attachment name=${JSON.stringify(document.name)}>\n${text}\n</attachment>`;
   }).join("");
-  const prompt = `${history.length || memory ? `之前的创作对话（仅用于理解指代和修改意图，不重新执行历史要求；场景、轨道和片段以本轮工具读取的最新数据为准；历史附图不代表当前新增要求）：\n${memory ? `更早对话的记忆摘要：\n${memory}\n${history.length ? "最近的对话：\n" : ""}` : ""}${history.map(message => `${message.role === "user" ? "用户" : "助手"}：${message.content}${imageLabels(lifeOnly ? undefined : message.images)}`).join("\n")}\n\n当前要求：` : ""}${input.prompt.trim() || (documents ? "请看附件。" : "请参考附图调整当前场景。")}${imageLabels(input.images)}${documents}${upstreamText.value ? `
+  const currentImageLabels = imageLabels(input.images).replace("附图：", "本轮附图（默认第一张是主参考，用户另有指明时从其指定）：");
+  const prompt = `${history.length || memory ? `之前的创作对话（仅用于理解指代和修改意图，不重新执行历史要求；场景、轨道和片段以本轮工具读取的最新数据为准；历史附图不代表当前新增要求）：\n${memory ? `更早对话的记忆摘要：\n${memory}\n${history.length ? "最近的对话：\n" : ""}` : ""}${history.map(message => `${message.role === "user" ? "用户" : "助手"}：${message.content}${imageLabels(lifeOnly ? undefined : message.images)}`).join("\n")}\n\n当前要求：` : ""}${input.prompt.trim() || (documents ? "请看附件。" : "请参考附图调整当前场景。")}${currentImageLabels}${documents}${upstreamText.value ? `
 
-画布上连进来的上游剧本（场景、人物、对白以它为准，用户本轮要求优先）：
+画布上连进来的上游剧本（场景、人物和可见行动供白模预演用，台词只用于理解人物意图，用户本轮要求优先）：
 ${upstreamText.value}` : ""}`;
   agentRunning = true;
   clearPublicDraft();
@@ -604,9 +615,10 @@ ${upstreamText.value}` : ""}`;
     const context = await getWorldContext(signal);
     // 演绎里只给场景已有素材和人物（新增群演/NPC用），其余素材在场景对话里添加。
     const assets = lifeOnly ? [...new Map([...builtinAssets.filter(asset => asset.shape === "riggedPerson" || asset.shape === "person"), ...input.document.objects.map(object => object.asset)].map(asset => [asset.id, asset])).values()] : [...new Map([...builtinAssets, ...input.assets].map(asset => [asset.id, asset])).values()];
-    draft = makeWorldDraft(input.document, assets, context, "scene", input.selectedId, false, input.anchor, { ...input, performanceOnly: lifeOnly }, fast ? "stage" : "full", capsule);
+    const referenceScene = !!input.images?.length && !lifeOnly && !input.lifeGroupId;
+    draft = makeWorldDraft(input.document, assets, context, { anchor: input.anchor, feedback: { ...input, performanceOnly: lifeOnly }, referenceScene, toolset: fast ? "stage" : "full", capsule });
     // 演绎通道：舞台简报直接附在消息末尾（和stageRead同一份），模型不用先读一轮。
-    const brief = lifeOnly ? `\n\n当前舞台（已经读好，就是stageRead的结果）：\n${JSON.stringify(draft.stageBrief())}` : "";
+    const brief = lifeOnly ? `\n\n当前舞台（已经读好，就是stageRead的结果）：\n${JSON.stringify(await draft.stageBrief(signal))}` : "";
     // 快速通道的活都由导演工具算，不需要长时间思考：用户没手动选思考强度时用“低”（模型支持才用），一次往返快很多；手动选了就照用户的。
     const reasoningLevels = (selectedModel as { reasoningLevels?: ThinkingLevel[] }).reasoningLevels;
     const thinkingLevel = input.thinkingLevel ?? (fast ? (["low", "minimal", "off"] as const).find(level => reasoningLevels?.includes(level)) : undefined);
@@ -617,10 +629,10 @@ ${upstreamText.value}` : ""}`;
     ]);
     const hostTools = fast ? hostToolNames.filter(name => name === "askUser") : hostToolNames;
     const skillNote = input.skill ? await skillInstruction(input.skill, hostTools.includes("skillOperator"), signal) : "";
-    const systemPrompt = [createHolodeckPrompt("scene", input.lifeGroupId, lifeOnly, { fast, briefAttached: lifeOnly }), fast ? "" : hostReplyStyle, hostContext].filter(Boolean).join("\n\n");
+    const systemPrompt = [createHolodeckPrompt("scene", input.lifeGroupId, lifeOnly, { fast, briefAttached: lifeOnly, referenceScene }), fast ? "" : hostReplyStyle, hostContext].filter(Boolean).join("\n\n");
     const result = await runHolodeckAgent({
       directory: context.directory, providerId: selectedModel.providerId, modelId: selectedModel.modelId, thinkingLevel, reasoningLevels,
-      prompt: (skillNote ? `${skillNote}\n\n` : "") + prompt + brief, request: said, images,
+      prompt: (skillNote ? `${skillNote}\n\n` : "") + prompt + brief, request: said + currentImageLabels, images, currentImages: hasImages,
       systemPrompt, tools: draft.agentTools, hostTools, takeSteering: input.takeSteering, lifeGroupId: input.lifeGroupId, performanceOnly: lifeOnly, signal, onStatus: input.onStatus, onProgress: input.onProgress,
     });
     try {
@@ -654,7 +666,7 @@ ${upstreamText.value}` : ""}`;
   } finally { draft?.dispose(); agentRunning = false; }
 }
 
-async function getPublicDraft(signal: AbortSignal, anchor?: SceneAnchor) {
+async function getPublicDraft(signal: AbortSignal, anchor?: SceneAnchor, referenceScene = false) {
   if (publicDraft) {
     if (publicDraft.signature !== sceneSignature(currentScene())) { clearPublicDraft(); throw new Error("接受态已变化，请重新调用worldBegin创建本轮草稿"); }
     return publicDraft;
@@ -665,7 +677,7 @@ async function getPublicDraft(signal: AbortSignal, anchor?: SceneAnchor) {
   signal.throwIfAborted();
   const base = currentScene();
   const assets = [...builtinAssets, ...base.objects.map(object => object.asset)];
-  publicDraft = { draft: makeWorldDraft(base, assets, context, "scene", undefined, true, anchor), context, base, signature: sceneSignature(base) };
+  publicDraft = { draft: makeWorldDraft(base, assets, context, { publishObservation: true, anchor, referenceScene }), context, base, signature: sceneSignature(base) };
   return publicDraft;
 }
 async function runPublic<T>(operation: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal) {
@@ -681,8 +693,8 @@ async function runPublic<T>(operation: (signal: AbortSignal) => Promise<T>, sign
   finally { publicBusy = false; }
 }
 nodeTools.register({
-  name: "worldBegin", description: "从当前已接受场景创建Holodeck私有草稿，返回完整协议、世界工具参数及Kiln服务端工具入口。不会修改场景；重新调用会放弃上个未采用草稿。必须先worldRead读取状态。",
-  parameters: withSanitizedToolSchema(z.strictObject({ anchor: z.discriminatedUnion("kind", [
+  name: "worldBegin", description: "从当前场景创建私有草稿，返回协议和工具清单。按参考图建景时先实际读图，传referenceScene:true以补全画外空间并多角度勘景。重新调用会放弃上个未采用草稿。创建后先worldRead；同一草稿操作串行，完成后worldApply。",
+  parameters: withSanitizedToolSchema(z.strictObject({ referenceScene: z.boolean().optional().describe("仅根据图片搭建或补全场景时启用，不用于仅参考姿态、单物件或构图"), anchor: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("point"), position: z.strictObject({ x: z.number().finite().min(-10000).max(10000), y: z.number().finite().min(-10000).max(10000), z: z.number().finite().min(-10000).max(10000) }) }),
     z.strictObject({ kind: z.literal("object"), objectId: z.string().min(1).max(160), position: z.strictObject({ x: z.number().finite().min(-10000).max(10000), y: z.number().finite().min(-10000).max(10000), z: z.number().finite().min(-10000).max(10000) }) }),
   ]).optional() })),
@@ -690,15 +702,18 @@ nodeTools.register({
     return runPublic(async signal => {
       clearPublicDraft();
       const anchor = snapshotSceneAnchor(args.anchor, currentScene());
-      const current = await getPublicDraft(signal, anchor);
-      return { baseRevision: current.draft.baseRevision, directory: current.context.directory, catalogWarning: current.catalogWarning, protocol: createHolodeckPrompt("scene"),
+      const referenceScene = args.referenceScene === true;
+      const current = await getPublicDraft(signal, anchor, referenceScene);
+      const protocol = createHolodeckPrompt("scene", undefined, false, { external: true, referenceScene });
+      return { baseRevision: current.draft.baseRevision, directory: current.context.directory, catalogWarning: current.catalogWarning, referenceScene,
+        protocol: referenceScene ? `${protocol}\n先实际读取用户本轮参考图，拿不到图时说明原因，不猜测图中事实。\n${referenceImageSceneProtocol}` : protocol,
         serverTools: { plugin: "wauleDirector", names: ["kilnPrepare", "kilnTool", "kilnExport"] },
-        worldTools: current.draft.tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
-        next: "通过nodeTools调用worldRead；局部操作通过worldTool按worldTools中的精确schema执行。最终worldPropose→worldObserve→读取返回观察图片→worldCheck→worldApply。只排表演和镜头时stageRead→stageAct/stageShots→worldApply即可。界面上的操作（截图、播放、导出分镜/预演视频/镜头表、撤销、交给内置Agent）用editor*函数。不要直接写画布JSON。" };
+        worldTools: current.draft.tools.filter(tool => tool.name !== "batch").map(({ name, description, parameters }) => ({ name, description, parameters, via: Object.hasOwn(holodeckSchemas, name) ? name : "worldTool" })),
+        next: "通过nodeTools先调用worldRead，按worldTools的via逐步调用并等待结果。via为worldTool时传{name,args}，其他直接传对应参数。建景后worldSubmit→实际读取frames图片→按需修正并重提→worldApply({baseRevision})。仅排演和分镜可stageRead→stageAct→stageShots→worldApply。采用后才能通过editor*播放或导出。不要直接写画布JSON。" };
     }, signal);
   },
 });
-// batch只给自带Agent用（外部宿主自己就能在一条回复里并行调用多个工具）。
+// batch 只给内置 Agent；外部调用由 runPublic 串行保护。
 for (const [name, schema] of Object.entries(holodeckSchemas)) if (name !== "batch") nodeTools.register({
   name, description: `Holodeck ${name}：对当前节点私有草稿执行世界协议。先worldBegin读取操作规则，worldObserve/worldSubmit返回真实图片的工作区路径，须用工作区读取工具实际查看。操作不会自动应用到接受态。`,
   parameters: withSanitizedToolSchema(schema, holodeckPreprocessors[name as keyof typeof holodeckSchemas]),
@@ -711,7 +726,8 @@ for (const [name, schema] of Object.entries(holodeckSchemas)) if (name !== "batc
       if (name === "worldSubmit") {
         // 外部宿主收不了内联图片：和worldObserve一样只回工作区图片路径；本修订已观察过时没有新截图。
         const submitted = result as { details: { viewport?: { frames?: { path: string; mimeType: string }[] } } };
-        return { ...submitted.details, frames: submitted.details.viewport?.frames ?? [], next: "使用工作区read工具实际读取frames图片后再worldApply。图片证明真实加载，不自动代表视觉质量批准。" };
+        const frames = submitted.details.viewport?.frames ?? [];
+        return { ...submitted.details, frames, next: frames.length ? "使用工作区read工具实际读取frames图片后再worldApply。图片证明真实加载，不自动代表视觉质量批准。" : "本修订沿用上次截图，核对上次返回的图片后再worldApply；若无法访问旧截图，调用worldObserve重新取图，再worldCheck。" };
       }
       if (name !== "worldObserve") return result;
       const observation = result as { details: { viewport: { frames: { path: string; mimeType: string }[] } } };
@@ -1053,6 +1069,7 @@ nodeEvent.on("copy", async () => {
 });
 const upstreamText = ref("");
 const upstreamImages = shallowRef<CreationImage[]>([]);
+const upstreamImageStatus = ref("");
 let upstreamImagesVersion = 0;
 function bufferToDataUrl(buffer: ArrayBuffer, mimeType: string) {
   const bytes = new Uint8Array(buffer);
@@ -1068,23 +1085,30 @@ nodeEvent.on("input:in", (values: { dataType: string | string[]; value: unknown 
   const imageItems = values
     .filter(item => item.dataType === "IMAGE" && !!item.value && typeof (item.value as { url?: unknown }).url === "string")
     .map(item => item.value as { url: string; mimeType?: string })
-    .slice(0, 4);
+    .filter((image, index, all) => all.findIndex(item => item.url === image.url) === index);
   const version = ++upstreamImagesVersion;
-  if (!imageItems.length) { upstreamImages.value = []; return; }
+  upstreamImages.value = [];
+  upstreamImageStatus.value = "";
+  if (!imageItems.length) return;
+  if (imageItems.length > 4) { upstreamImageStatus.value = translate("上游最多连接 4 张参考图，请减少图片后重试。"); return; }
+  upstreamImageStatus.value = translate("正在读取上游参考图，请稍候。");
   void (async () => {
     const targetFiles = getSceneFiles();
-    const loaded: CreationImage[] = [];
-    for (const [index, entry] of imageItems.entries()) {
-      try {
-        const buffer = await targetFiles.read(entry.url);
-        if (disposed || version !== upstreamImagesVersion) return;
-        const mimeType = entry.mimeType && entry.mimeType.startsWith("image/") ? entry.mimeType : "image/jpeg";
-        const name = entry.url.split("/").pop() || `参考图${index + 1}.jpg`;
-        loaded.push({ name, dataUrl: bufferToDataUrl(buffer, mimeType) });
-      } catch { /* 单张读取失败不阻塞其他上游参考图 */ }
-    }
-    if (!disposed && version === upstreamImagesVersion) upstreamImages.value = loaded;
-  })();
+    // 保留主参考顺序；缺图时不能把另一张图悄悄当作主参考。
+    const loaded = await Promise.all(imageItems.map(async (entry, index) => {
+      const buffer = await targetFiles.read(entry.url);
+      const name = entry.url.split("/").pop() || `参考图${index + 1}.jpg`;
+      if (!buffer.byteLength || buffer.byteLength > 10 * 1024 * 1024) throw new Error(`图片“${name}”为空或超过 10 MiB`);
+      const mimeType = entry.mimeType?.startsWith("image/") ? entry.mimeType : imageTypes[name.split(".").pop()?.toLowerCase() ?? ""];
+      if (!Object.values(imageTypes).includes(mimeType)) throw new Error(`图片“${name}”格式不支持，请使用 PNG、JPEG、WebP 或 GIF`);
+      return { name, dataUrl: bufferToDataUrl(buffer, mimeType) };
+    }));
+    if (disposed || version !== upstreamImagesVersion) return;
+    upstreamImages.value = loaded;
+    upstreamImageStatus.value = "";
+  })().catch(error => {
+    if (!disposed && version === upstreamImagesVersion) upstreamImageStatus.value = `上游参考图读取失败，请检查或断开连接：${extractErrorMessage(error)}`;
+  });
 });
 nodeEvent.on("delete", () => { if (saving.value || agentRunning || publicBusy) throw new Error("场景正在保存或执行Agent任务，请稍后删除节点"); });
 onBeforeUnmount(() => {

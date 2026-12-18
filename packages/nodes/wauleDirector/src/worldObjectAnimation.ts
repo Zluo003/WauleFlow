@@ -245,16 +245,16 @@ export function createWorldObjectAnimation(scene: Scene) {
       return record.source.matrixWorld.clone();
     } finally { writeTransform(record.source, current); record.error = error; }
   }
-  /** 直接控制的走位此刻走多快（米/秒）与从片段起点已累计走过的水平路程（米）：纯时间函数，离线导出逐帧定位不丢失步态相位。 */
-  function transformMotion(record: ObjectRecord, time: number): { speed: number; distance: number } {
-    const object = document?.objects.find(item => item.id === record.id);
-    if (!object) return { speed: 0, distance: 0 };
-    const active = getPerformanceClips(record.track, object).filter(clip => clip.enabled !== false && clip.kind === "transform").map(clip => ({ clip, start: startTime(record, clip) })).filter((item): item is { clip: Extract<PerformanceClip, { kind: "transform" }>; start: number } => item.start !== undefined && item.start <= time).sort((left, right) => left.start - right.start).at(-1);
-    if (!active || time > active.start + getPerformanceClipDuration(active.clip) + 0.02) return { speed: 0, distance: 0 };
+  type Placement = { clip: Extract<PerformanceClip, { kind: "transform" | "attach" }>; start: number };
+  /** 速度按播放秒计算，水平路程从源动作起点累计，切分或裁剪不重置步态相位。 */
+  function transformMotion(record: ObjectRecord, time: number, active?: Placement) {
+    if (!record.visual || active?.clip.kind !== "transform" || time > active.start + getPerformanceClipDuration(active.clip) + 0.02) return { speed: 0, distance: 0 };
     const frames = active.clip.keyframes;
-    const scaleXZ = Math.max(object.scale.x, object.scale.z);
     const framePos = (index: number): [number, number] => {
-      for (let cursor = index; cursor >= 0; cursor--) if (frames[cursor]!.position) return [frames[cursor]!.position![0]!, frames[cursor]!.position![2]!];
+      for (let cursor = index; cursor >= 0; cursor--) {
+        const value = frames[cursor]!.position;
+        if (value) return [value[0] * record.base.scale[0]!, value[2] * record.base.scale[2]!];
+      }
       return [0, 0];
     };
     const at = (moment: number) => {
@@ -262,7 +262,7 @@ export function createWorldObjectAnimation(scene: Scene) {
       let next = 1;
       while (next < frames.length - 1 && frames[next]!.time < local) next++;
       const before = frames[next - 1]!, after = frames[next]!;
-      const alpha = MathUtils.clamp((local - before.time) / Math.max(0.0001, after.time - before.time), 0, 1);
+      const alpha = MathUtils.clamp((local - before.time) / (after.time - before.time), 0, 1);
       const a = framePos(next - 1), b = framePos(next);
       return [a[0] + (b[0] - a[0]) * alpha, a[1] + (b[1] - a[1]) * alpha] as const;
     };
@@ -271,12 +271,11 @@ export function createWorldObjectAnimation(scene: Scene) {
     for (let index = 1; index < frames.length; index++) {
       const before = frames[index - 1]!, after = frames[index]!;
       if (local <= before.time) break;
+      if (!after.position) continue;
       const a = framePos(index - 1), b = framePos(index);
       const seg = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      if (local >= after.time) { distance += seg; continue; }
-      const alpha = MathUtils.clamp((local - before.time) / Math.max(0.0001, after.time - before.time), 0, 1);
-      distance += seg * alpha;
-      break;
+      const overlap = Math.min(local, after.time) - before.time;
+      distance += seg * overlap / (after.time - before.time);
     }
     const sampleStep = 0.08;
     const now = at(time), earlier = at(Math.max(active.start, time - sampleStep)), later = at(Math.min(active.start + getPerformanceClipDuration(active.clip), time + sampleStep));
@@ -284,19 +283,24 @@ export function createWorldObjectAnimation(scene: Scene) {
     const fwdDt = Math.max(0, Math.min(active.start + getPerformanceClipDuration(active.clip), time + sampleStep) - time);
     const speedBack = backDt > 0.001 ? Math.hypot(now[0] - earlier[0], now[1] - earlier[1]) / backDt : 0;
     const speedFwd = fwdDt > 0.001 ? Math.hypot(later[0] - now[0], later[1] - now[1]) / fwdDt : 0;
-    const speed = Math.max(speedBack, speedFwd) * scaleXZ;
-    return { speed, distance: distance * scaleXZ };
+    return { speed: Math.max(speedBack, speedFwd), distance };
   }
-  function samplePose(record: ObjectRecord, time: number) {
-    const motionInfo = transformMotion(record, time);
-    // 胶囊人只认带骨骼动作的姿态片段；说话、站着这些只记时间的片段不打断上一个姿势（坐着说话还坐着）。
-    const selected = (record.track.clips ?? []).filter(clip => clip.enabled !== false && clip.kind === "pose" && (!record.capsule || !!clip.motion))
+  function samplePose(record: ObjectRecord, time: number, placement?: Placement) {
+    const motionInfo = transformMotion(record, time, placement);
+    // 胶囊人的纯计时标记不打断已有姿势。
+    const poses = (record.track.clips ?? []).filter(clip => clip.enabled !== false && clip.kind === "pose" && (!record.capsule || !!clip.motion))
       .map(clip => ({ clip, start: startTime(record, clip) }))
       .filter((item): item is { clip: Extract<PerformanceClip, { kind: "pose" }>; start: number } => item.start !== undefined && item.start <= time)
-      .sort((left, right) => left.start - right.start).at(-1);
+      .sort((left, right) => left.start - right.start);
+    const selected = poses.at(-1);
     const poseActive = !!selected && time <= selected.start + getPerformanceClipDuration(selected.clip) + 0.04;
+    // 跳时只绘制当前姿态，但已被后续姿态或步态覆盖的动作仍是其他轨道的触发源。
+    const autoGait = motionInfo.speed > 0.05 && !poseActive;
+    if (record.visual) for (const pose of poses) {
+      if (pose !== selected || autoGait) notify(record.track.id, pose.clip.id, pose.start);
+    }
     // 人物正在通过 transform 移动且此刻没有活跃的姿态片段时，按确定性累计路程自动驱动行走/奔跑/冲刺步态（涵盖胶囊人及未配满 pose 的骨骼人物）。
-    if (motionInfo.speed > 0.05 && !poseActive && record.visual && record.visualBase) {
+    if (autoGait && record.visual && record.visualBase) {
       const root = readTransform(record.source);
       restorePose(record);
       record.visual.animate(time, motionInfo.speed, "walk", undefined, undefined, 1, motionInfo.distance);
@@ -316,7 +320,7 @@ export function createWorldObjectAnimation(scene: Scene) {
       }
       return;
     }
-    // 胶囊人身上只记时间的说话、站着片段：没有可播的动作，跳过、不算错误。
+    // 普通道具也可以有纯计时标记，不需要人物外观。
     if ((!record.visual || !record.visualBase) && !selected.clip.animation && !selected.clip.motion) {
       if (record.poseKey) { restorePose(record); animating = true; }
       record.poseKey = undefined; record.poseTime = undefined; record.poseError = undefined;
@@ -334,8 +338,7 @@ export function createWorldObjectAnimation(scene: Scene) {
       const action: LifeAction = clip.action === "wait" ? "idle" : clip.action === "observe" ? "alert" : clip.action ?? "idle";
       const motion = clip.motion ? { motion: clip.motion, time: sourceTime, duration: clip.motion.keyframes.at(-1)!.time } : undefined;
       const animation = clip.animation ? { name: clip.animation, time: sourceTime } : undefined;
-      if (!motion && !animation) record.visual.animate(0, 0, action);
-      record.visual.animate(sourceTime, 0, action, motion, animation);
+      record.visual.animate(sourceTime, 0, action, motion, animation, 1, 0);
       writeTransform(record.source, root);
       record.poseKey = key; record.poseTime = sourceTime; record.poseError = undefined;
       notify(record.track.id, clip.id, start);
@@ -357,34 +360,43 @@ export function createWorldObjectAnimation(scene: Scene) {
       const count = starts.size;
       for (const record of orderedRecords) {
         if (!record.ready) continue;
-        samplePose(record, time);
-        const object = document.objects.find(object => object.id === record.id)!;
-        const candidates = getPerformanceClips(record.track, object).filter(clip => clip.enabled !== false && (clip.kind === "transform" || clip.kind === "attach")).map(clip => ({ clip, start: startTime(record, clip) })).filter((item): item is { clip: Extract<PerformanceClip, { kind: "transform" | "attach" }>; start: number } => item.start !== undefined && item.start <= time).sort((left, right) => left.start - right.start);
-        const selected = candidates.at(-1);
+        let selected: Placement | undefined;
+        for (const clip of record.track.clips ?? []) {
+          if (clip.enabled === false) continue;
+          const start = startTime(record, clip);
+          if (start === undefined || start > time) continue;
+          // 跳过的走位也要按原时刻触发；骨骼附着必须有截至当前帧的真实接触记录。
+          if (clip.kind === "transform" || clip.kind === "effect" || clip.kind === "pose" && !clip.motion && !clip.animation) notify(record.track.id, clip.id, start);
+          if (clip.kind === "attach" && sources.has(clip.targetId)) {
+            const at = clip.bone ? contacts.get(clipKey(record.track.id, clip.id))?.time : start;
+            if (at !== undefined && at <= time) notify(record.track.id, clip.id, at);
+          }
+          if ((clip.kind === "transform" || clip.kind === "attach") && (!selected || start >= selected.start)) selected = { clip, start };
+        }
+        samplePose(record, time, selected);
         if (!selected) {
+          record.error = undefined;
           if (record.applied) { writeTransform(record.source, record.base); record.applied = false; record.attached = false; record.terminal = ""; navigationChanged.add(record.id); animating = true; }
         } else {
           const { clip, start } = selected;
           const attached = clip.kind === "attach";
-          if (clip.kind === "transform") transform(record, clip, getPerformanceClipSourceTime(clip, time - start));
-          else {
+          if (clip.kind === "transform") {
+            transform(record, clip, getPerformanceClipSourceTime(clip, time - start));
+            record.error = undefined;
+          } else {
             const evidence = contacts.get(clipKey(record.track.id, clip.id));
             if (clip.bone && !(evidence && evidence.time <= time)) {
               if (!allowContact) continue;
               if (time > start + getPerformanceClipDuration(clip) + 0.00001) { record.error ||= "拾取片段已结束，尚未验证手与道具接触；请调整站位、动作和触发延迟。"; continue; }
             }
             if (!attach(record, clip, getPerformanceClipSourceTime(clip, time - start), time)) continue;
+            notify(record.track.id, clip.id, contacts.get(clipKey(record.track.id, clip.id))?.time ?? start);
           }
-          notify(record.track.id, clip.id, attached ? contacts.get(clipKey(record.track.id, clip.id))?.time ?? time : start);
           record.applied = true;
           const terminal = attached || time >= start + getPerformanceClipDuration(clip) ? clip.id + ":" + start : "";
           animating ||= attached || !terminal || record.terminal !== terminal;
           if (terminal && record.terminal !== terminal || record.attached !== attached) navigationChanged.add(record.id);
           record.terminal = terminal; record.attached = attached;
-        }
-        for (const clip of getPerformanceClips(record.track, object)) if (clip.kind === "effect" && clip.enabled !== false) {
-          const start = startTime(record, clip);
-          if (start !== undefined && start <= time) notify(record.track.id, clip.id, start);
         }
       }
       if (starts.size === count) break;

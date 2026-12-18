@@ -4,9 +4,11 @@ import type { SceneAsset, SceneDocument } from "./sceneDocument";
 import { measureAssetSize } from "./setDressing";
 import type { AgentContent, AgentToolResult } from "./singleAgent";
 
-export function createSceneObserver(loadModel: (asset: SceneAsset) => Promise<ArrayBuffer>, signal: AbortSignal) {
+type SceneViewport = ReturnType<typeof createSceneViewport>;
+
+export function createSceneObserver(loadModel: (asset: SceneAsset) => Promise<ArrayBuffer>, signal: AbortSignal, scoutSpace = false) {
   let canvas: HTMLCanvasElement | undefined;
-  let viewport: ReturnType<typeof createSceneViewport> | undefined;
+  let viewport: SceneViewport | undefined;
   let currentSignature = "";
   let viewportError = "";
   let disposed = false;
@@ -28,7 +30,7 @@ export function createSceneObserver(loadModel: (asset: SceneAsset) => Promise<Ar
   }
   signal.addEventListener("abort", dispose, { once: true });
 
-  function read<T>(document: SceneDocument, operationSignal: AbortSignal | undefined, consume: (value: ReturnType<typeof createSceneViewport>, operation: AbortSignal) => T | Promise<T>): Promise<T> {
+  function read<T>(document: SceneDocument, operationSignal: AbortSignal | undefined, consume: (value: SceneViewport, operation: AbortSignal) => T | Promise<T>): Promise<T> {
     const operation = operationSignal ? AbortSignal.any([signal, operationSignal]) : signal;
     const result = pending.then(async () => {
       operation.throwIfAborted();
@@ -66,8 +68,9 @@ export function createSceneObserver(loadModel: (asset: SceneAsset) => Promise<Ar
     return result;
   }
   return {
+    stageProbe: (document: SceneDocument, operationSignal?: AbortSignal) => read(document, operationSignal, value => value.createStageProbe()),
     inspect: (document: SceneDocument, operationSignal?: AbortSignal) => read(document, operationSignal, value => value.getLifePlanningContext()),
-    observe: (document: SceneDocument, operationSignal?: AbortSignal) => read(document, operationSignal, (value, operation) => captureObservation(value, document, operation)),
+    observe: (document: SceneDocument, operationSignal?: AbortSignal) => read(document, operationSignal, (value, operation) => captureObservation(value, document, operation, scoutSpace)),
     dispose,
   };
 }
@@ -82,22 +85,10 @@ export async function observeScene(document: SceneDocument, loadModel: (asset: S
   try { return await observer.observe(document); } finally { observer.dispose(); }
 }
 
-async function encodeObservationImage(captured: Blob, signal: AbortSignal) {
-  const bitmap = await createImageBitmap(captured);
-  try {
-    signal.throwIfAborted();
-    const output = window.document.createElement("canvas");
-    const ratio = Math.min(1, 960 / bitmap.width, 720 / bitmap.height);
-    output.width = Math.max(1, Math.round(bitmap.width * ratio));
-    output.height = Math.max(1, Math.round(bitmap.height * ratio));
-    const context = output.getContext("2d");
-    if (!context) throw new Error("无法创建 Agent 场景观察画布");
-    context.drawImage(bitmap, 0, 0, output.width, output.height);
-    const data = output.toDataURL("image/jpeg", 0.85).split(",")[1];
-    if (!data || data.length > 2 * 1024 * 1024) throw new Error("场景观察图片超过大小限制");
-    signal.throwIfAborted();
-    return { data, width: output.width, height: output.height };
-  } finally { bitmap.close(); }
+function encodeObservationImage(canvas: HTMLCanvasElement) {
+  const data = canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+  if (!data || data.length > 2 * 1024 * 1024) throw new Error("场景观察图片超过大小限制");
+  return { data, width: canvas.width, height: canvas.height };
 }
 
 function round2(value: number) { return Math.round(value * 100) / 100; }
@@ -158,7 +149,32 @@ function shouldAutoOverview(view: SceneDocument["view"], primary: CameraFraming)
   return camDistance < 3.5 || pitchDeg < 22;
 }
 
-async function captureObservation(viewport: ReturnType<typeof createSceneViewport>, document: SceneDocument, signal: AbortSignal): Promise<AgentToolResult> {
+// ACT: 从主机位向画内寻找可见的空点，再从侧方或对面拍向该点。只勘景，不增改用户机位或时间线。
+// 射线只校验视线和机位中心，不能代替对整幅画面和画外推断的视觉复核。
+function scoutFraming(primary: CameraFraming, probe: ReturnType<SceneViewport["createStageProbe"]>, reverse: boolean): CameraFraming | undefined {
+  const { position, target } = primary;
+  const dx = target.x - position.x, dz = target.z - position.z;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 0.1 || probe.inside(position.x, position.y, position.z)) return;
+  const ux = dx / distance, uz = dz / distance;
+  const reach = Math.min(8, Math.max(2, distance));
+  for (const offset of [0.55, 0.35, 0.2]) {
+    const aim = { x: position.x + ux * reach * offset, y: position.y, z: position.z + uz * reach * offset };
+    if (probe.inside(aim.x, aim.y, aim.z) || probe.sight(position, aim) || probe.sight(aim, position)) continue;
+    for (const scale of [0.8, 0.5, 0.3, 0.16]) {
+      for (const side of reverse ? [1] : [1, -1]) {
+        const x = round2(aim.x + (reverse ? ux : -uz * side) * reach * scale);
+        const z = round2(aim.z + (reverse ? uz : ux * side) * reach * scale);
+        const eye = { x, y: position.y, z };
+        if (!probe.inside(x, eye.y, z) && !probe.sight(aim, eye) && !probe.sight(eye, aim)) {
+          return { position: eye, target: aim, focalLength: 22 };
+        }
+      }
+    }
+  }
+}
+
+async function captureObservation(viewport: SceneViewport, document: SceneDocument, signal: AbortSignal, scoutSpace: boolean) {
   const terrainQuality = viewport.getTerrainRenderQuality();
   // 载入并落地后的真实摆放：互相穿插的物体和被托在半空的物体，Agent据此平移修正。
   const placement = viewport.getPlacementReport();
@@ -169,45 +185,41 @@ async function captureObservation(viewport: ReturnType<typeof createSceneViewpor
   const visibleObjects = document.objects.filter(object => object.visible).length;
 
   const enabledCameras = (document.cameras ?? []).filter(camera => camera.enabled !== false);
-  const primaryCamera = enabledCameras.find(camera => /参考机位|主视角/.test(camera.name)) ?? enabledCameras[0];
-
-  if (primaryCamera) {
-    const primaryCaptured = await viewport.capture(primaryCamera.frame, 960, "image/jpeg");
-    const primaryImage = await encodeObservationImage(primaryCaptured, signal);
-    const autoOverview = shouldAutoOverview(document.view, primaryCamera.frame);
-    const overviewFraming = autoOverview ? buildOverviewFraming(document, primaryCamera.frame) : undefined;
-    const overviewCaptured = await viewport.capture(overviewFraming, 960, "image/jpeg");
-    const overviewImage = await encodeObservationImage(overviewCaptured, signal);
-    const views = [
-      {
-        index: 1, kind: "camera" as const, cameraId: primaryCamera.id, cameraName: primaryCamera.name,
-        width: primaryImage.width, height: primaryImage.height, frame: primaryCamera.frame,
-        description: `第1张图：机位「${primaryCamera.name}」成片画幅真实取景画面（焦段 ${primaryCamera.frame.focalLength}mm），请直接与用户参考图逐区域对比透视、主体占比、左右位置与前后遮挡。`,
-      },
-      {
-        index: 2, kind: "overview" as const, autoFramed: autoOverview,
-        width: overviewImage.width, height: overviewImage.height, ...(overviewFraming ? { frame: overviewFraming } : {}),
-        description: "第2张图：全局斜高角鸟瞰视角，用于核查整体空间拓扑、尺度边界、背侧结构与物体穿插。",
-      },
-    ];
-    const details = { loaded: true, source: "browserWebGl", terrainQuality, terrainNotice, width: primaryImage.width, height: primaryImage.height, visibleObjects, views, placement, routes, lifeStatus };
-    const content: AgentContent[] = [
-      { type: "text", text: JSON.stringify(details) },
-      { type: "image", data: primaryImage.data, mimeType: "image/jpeg" },
-      { type: "image", data: overviewImage.data, mimeType: "image/jpeg" },
-    ];
-    return { content, details };
+  const primaryCamera = enabledCameras.find(camera => camera.id === "refCam1") ?? enabledCameras.find(camera => /参考机位|主视角/.test(camera.name)) ?? enabledCameras[0];
+  const views: { index: number; kind: string; width: number; height: number; frame?: CameraFraming; description: string; cameraId?: string; cameraName?: string; autoFramed?: boolean }[] = [];
+  const content: AgentContent[] = [];
+  const warnings: string[] = [];
+  let canvas: HTMLCanvasElement | undefined;
+  async function capture(kind: string, frame: CameraFraming | undefined, description: string, extra: { cameraId?: string; cameraName?: string; autoFramed?: boolean } = {}) {
+    signal.throwIfAborted();
+    canvas = await viewport.captureCanvas(frame, kind === "side" || kind === "reverse" ? 720 : 960, canvas);
+    signal.throwIfAborted();
+    const { data, width, height } = encodeObservationImage(canvas);
+    views.push({ index: views.length + 1, kind, width, height, frame, description, ...extra });
+    content.push({ type: "image", data, mimeType: "image/jpeg" });
   }
-
-  const captured = await viewport.capture(undefined, 960, "image/jpeg");
-  const editorImage = await encodeObservationImage(captured, signal);
-  const views = [{ index: 1, kind: "editorView" as const, width: editorImage.width, height: editorImage.height, description: "当前编辑器观察视角截图" }];
-  const details = { loaded: true, source: "browserWebGl", terrainQuality, terrainNotice, width: editorImage.width, height: editorImage.height, visibleObjects, views, placement, routes, lifeStatus };
-  return {
-    content: [
-      { type: "text", text: JSON.stringify(details) },
-      { type: "image", data: editorImage.data, mimeType: "image/jpeg" },
-    ],
-    details,
-  };
+  viewport.beginCaptureBatch();
+  try {
+    if (!primaryCamera) {
+      await capture("editorView", undefined, "当前编辑视角，不是已匹配的参考机位");
+      if (scoutSpace) warnings.push("没有启用的机位，尚不能核验参考构图与反拍；请先设置参考机位。");
+    } else {
+      await capture("camera", primaryCamera.frame, `机位「${primaryCamera.name}」成片画幅取景；核对透视、主体占比、左右位置与前后遮挡。`, { cameraId: primaryCamera.id, cameraName: primaryCamera.name });
+      if (scoutSpace) {
+        const probe = viewport.createStageProbe();
+        for (const reverse of [false, true]) {
+          const frame = scoutFraming(primaryCamera.frame, probe, reverse);
+          const label = reverse ? "反拍" : "侧拍";
+          if (frame) await capture(reverse ? "reverse" : "side", frame, `${label}勘景，检查主视角外的空间、陈设背侧和通道，不进入成片。`);
+          else warnings.push(`${label}未找到可用的水平视线，未核验此方向；请检查主机位及周围遮挡。`);
+        }
+      } else {
+        const autoFramed = shouldAutoOverview(document.view, primaryCamera.frame);
+        await capture("overview", autoFramed ? buildOverviewFraming(document, primaryCamera.frame) : undefined, "斜高角观察，检查整体布局与空间尺度。", { autoFramed });
+      }
+    }
+  } finally { viewport.endCaptureBatch(); }
+  const { width, height } = views[0]!;
+  const details = { loaded: true, source: "browserWebGl", terrainQuality, terrainNotice, width, height, visibleObjects, views, ...(warnings.length ? { warnings } : {}), placement, routes, lifeStatus };
+  return { content: [{ type: "text", text: JSON.stringify(details) }, ...content], details } satisfies AgentToolResult;
 }

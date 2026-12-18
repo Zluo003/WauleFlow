@@ -252,17 +252,18 @@ export function createSceneCameras() {
     writeFrustumGeometry(entry.frustum.geometry, fov, depth);
   }
   function updatePath(entry: CameraEntry | undefined, edited: EditedCameraPath | undefined, viewer: Vector3) {
-    // 正在划线时画划出来的线；否则画选中镜头段的运镜轨迹（有轨迹或推拉才有）。
+    // 手拍轨迹遍历完整录制，不按剪辑入出点截取。
     const draft = edited?.draft && edited.draft.length > 1 ? edited.draft : undefined;
     const take = draft ? undefined : edited?.take;
-    if (!entry || !draft && !take?.path) { path.visible = arrow.visible = false; pathSource = undefined; pathId = ""; return; }
+    if (!entry || !draft && !take?.path && !take?.recording?.length) { path.visible = arrow.visible = false; pathSource = undefined; pathId = ""; return; }
     const source = draft ?? take!;
     if (pathSource !== source || pathId !== entry.value.id) {
       pathSource = source; pathId = entry.value.id;
       const count = draft ? Math.min(draft.length, pathPoints.count) - 1 : pathSegments;
+      const sampled = take && { ...take, easing: "linear" as const };
       let distance = 0;
       for (let index = 0; index <= count; index++) {
-        const point = draft ? draft[index]! : sampleCameraTake({ ...take!, easing: "linear" }, index / count).position;
+        const point = draft ? draft[index]! : sampleCameraTake(sampled!, index / count).position;
         eye.set(point.x, point.y, point.z);
         if (index) distance += eye.distanceTo(focus.fromBufferAttribute(pathPoints, index - 1));
         pathPoints.setXYZ(index, eye.x, eye.y, eye.z);

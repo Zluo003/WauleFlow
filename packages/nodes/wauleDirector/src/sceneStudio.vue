@@ -1,5 +1,5 @@
 <template>
-  <div ref="studioRoot" class="sceneStudio" :class="{ splitLayout: timelineVisible, filmPreview, inspectorBeside: !!editorPanel && editorPanel !== 'life' }" :style="{ '--performanceBottom': timelineVisible ? (timelineCollapsed ? '68px' : `${timelineHeight + 24}px`) : '0px', '--chatHeight': `${chatHeight}px` }" tabindex="-1" @keydown.stop="handleKeyDown">
+  <div ref="studioRoot" class="sceneStudio" :class="{ splitLayout: timelineVisible, filmPreview, manualRecording, inspectorBeside: !!editorPanel && editorPanel !== 'life' }" :style="{ '--performanceBottom': timelineVisible ? (timelineCollapsed ? '68px' : `${timelineHeight + 24}px`) : '0px', '--chatHeight': `${chatHeight}px` }" tabindex="-1" @keydown.stop="handleKeyDown">
     <main class="worldCanvas" :class="{ dragOver, trackPicking }" @dragover.prevent.stop @drop.prevent.stop @pointerdown.capture="cancelTrackPick">
       <canvas ref="canvas" tabindex="0" aria-label="3D 场景，按住左键转动角度，按住右键上下左右平移，滚轮放大缩小，WASD 移动，Shift 上升，空格下降，Ctrl 或 Cmd 加左键选中 3D 模型" @contextmenu.prevent />
       <div v-if="filmPreview && filmAspectValue < 1" class="filmSafeFrame" aria-hidden="true"><i /></div>
@@ -51,24 +51,32 @@
         </button>
         <button type="button" :disabled="locked || (performanceDraft ? performanceDraft.points.length < 2 : !history.length)" aria-label="撤销" title="撤销 Ctrl+Z" @click="undo"><icon-arrow-back-up :size="18" /></button>
         <button type="button" class="redoAction" :disabled="locked || !!performanceDraft || !redoHistory.length" aria-label="重做" title="重做 Ctrl+Shift+Z" @click="redo"><icon-arrow-forward-up :size="18" /></button>
-        <el-popover v-model:visible="exportMenuOpen" trigger="click" placement="bottom-end" :width="252" popperClass="exportMenuPopover" :disabled="locked || !activeCameras.length">
-          <template #reference><button type="button" :class="{ exportHint: exportHint && activeCameras.length }" :disabled="locked || !activeCameras.length" aria-label="导出" :title="activeCameras.length ? '导出视频：LIVE 合成单片 / 各机位视频（720p / 1080p）（保存用 Ctrl+S，关闭时自动保存）' : '请先添加或启用机位再导出视频（保存用 Ctrl+S，关闭时自动保存）'"><icon-table-export :size="19" /></button></template>
+        <el-popover v-model:visible="exportMenuOpen" trigger="click" placement="bottom-end" :width="316" popperClass="exportMenuPopover" :disabled="locked || !activeCameras.length">
+          <template #reference><button type="button" :class="{ exportHint: exportHint && activeCameras.length }" :disabled="locked || !activeCameras.length" aria-label="导出" :title="activeCameras.length ? '导出视频：LIVE 合成单片 / 各机位视频 / 逐镜全片（720p / 1080p）（保存用 Ctrl+S，关闭时自动保存）' : '请先添加或启用机位再导出视频（保存用 Ctrl+S，关闭时自动保存）'"><icon-table-export :size="19" /></button></template>
           <div class="exportPanel">
             <div class="exportHeader">
-              <strong>{{ effectiveExportMode === "program" ? translate("导出合成单片") : translate("导出机位视频") }}</strong>
-              <small>{{ effectiveExportMode === "program" ? (exportShotCount ? t`${exportShotCount} 镜 · ${exportDurationSeconds} 秒` : t`单机位 · ${exportDurationSeconds} 秒`) : t`${activeCameras.length} 个机位 · ${exportDurationSeconds} 秒` }}</small>
+              <strong>{{ { program: translate("导出合成单片"), cameras: translate("导出机位视频"), shots: translate("逐镜导出全片") }[effectiveExportMode] }}</strong>
+              <small v-if="effectiveExportMode === 'shots'">{{ t`${exportVideoCount} 条 · 每条 ${exportDurationSeconds} 秒` }}</small>
+              <small v-else-if="effectiveExportMode === 'program'">{{ exportShotCount ? t`${exportShotCount} 镜 · ${exportDurationSeconds} 秒` : t`单机位 · ${exportDurationSeconds} 秒` }}</small>
+              <small v-else>{{ t`${activeCameras.length} 个机位 · ${exportDurationSeconds} 秒` }}</small>
             </div>
-            <div class="modeSwitch" role="radiogroup" :aria-label="translate('导出模式')">
+            <div class="modeSwitch" style="grid-template-columns: 1.2fr 1fr 1fr" role="radiogroup" :aria-label="translate('导出模式')">
               <button type="button" :class="{ active: effectiveExportMode === 'program' }" :aria-checked="effectiveExportMode === 'program'" :disabled="!canExportLiveProgram" role="radio" :title="canExportLiveProgram ? '按 LIVE 自动切镜合成导出 1 个干净完整视频' : '请先一键分镜或在监看墙导播切镜排好镜头，再导出 LIVE 合成单片'" @click="setExportVideoMode('program')">{{ translate("LIVE 合成单片") }}</button>
               <button type="button" :class="{ active: effectiveExportMode === 'cameras' }" :aria-checked="effectiveExportMode === 'cameras'" role="radio" title="每台启用机位各导出 1 个完整同步视频，供自行剪辑" @click="setExportVideoMode('cameras')">{{ translate("各机位视频") }}</button>
+              <button type="button" :class="{ active: effectiveExportMode === 'shots' }" :aria-checked="effectiveExportMode === 'shots'" :disabled="!exportShots.length" role="radio" :title="exportShots.length ? '锁定每个镜头，从头重演所有角色，剪辑区间不裁切视频' : '请先在启用的机位上添加镜头'" @click="setExportVideoMode('shots')">{{ translate("逐镜全片") }}</button>
             </div>
+            <select v-if="effectiveExportMode === 'shots'" v-model="exportShotSelection" :aria-label="translate('选择导出镜头')" style="width: 100%; height: 30px; border: 1px solid var(--el-border-color); border-radius: 6px; color: var(--el-text-color-regular); background: var(--el-bg-color); font-size: 12px">
+              <option :value="null">{{ translate("全部镜头（每镜一条全片）") }}</option>
+              <option v-if="exportShotSelection && !exportShotNumber" :value="exportShotSelection" disabled>{{ translate("镜头已不可用，请重新选择") }}</option>
+              <option v-for="{ camera, shot, shotNumber } in exportShots" :key="shotNumber" :value="{ cameraId: camera.id, shotId: shot.id }">{{ t`第 ${shotNumber} 镜 · ${camera.name} · 剪辑 ${shot.start.toFixed(2)}–${shot.end.toFixed(2)} 秒` }}</option>
+            </select>
             <div class="qualitySwitch" role="radiogroup" :aria-label="translate('视频清晰度')">
               <button type="button" :class="{ active: videoEdge === 1280 }" :aria-checked="videoEdge === 1280" role="radio" title="720p（长边1280）：够看、导出快" @click="setVideoEdge(1280)">720p</button>
               <button type="button" :class="{ active: videoEdge === 1920 }" :aria-checked="videoEdge === 1920" role="radio" title="1080p（长边1920）：画质高、文件大、导出慢一些" @click="setVideoEdge(1920)">1080p</button>
             </div>
             <footer>
-              <el-button v-if="exportTarget !== 'files'" size="small" text :title="effectiveExportMode === 'program' || activeCameras.length === 1 ? '直接下载视频文件' : '将全部机位视频打包为 ZIP 下载'" @click="startExport('files')">下载</el-button>
-              <el-button type="primary" size="small" @click="startExport(exportTarget)">{{ { canvas: '导出到画布', assets: '导出到素材库', files: '下载' }[exportTarget] }}</el-button>
+              <el-button v-if="exportTarget !== 'files'" size="small" text :disabled="!exportVideoCount" :title="exportVideoCount === 1 ? '直接下载视频文件' : '将多个视频打包为 ZIP 下载'" @click="startExport('files')">下载</el-button>
+              <el-button type="primary" size="small" :disabled="!exportVideoCount" @click="startExport(exportTarget)">{{ { canvas: '导出到画布', assets: '导出到素材库', files: '下载' }[exportTarget] }}</el-button>
             </footer>
           </div>
         </el-popover>
@@ -76,9 +84,8 @@
       </div>
     </header>
 
-    <p v-if="filmPreview && programCaption" class="filmCaption" :class="{ portrait: filmAspectValue < 1 }">{{ programCaption }}</p>
     <transition v-bind="panelTransition">
-      <div v-if="filmPreview" class="filmPreviewBar floatingPanel" aria-label="全屏预演"><i class="cameraDot" :style="{ backgroundColor: monitorCamera ? cameraColor(monitorCamera.id) : undefined }" /><span>{{ monitorCamera && monitorCamera.id === programCamera?.id ? programLabel : monitorCamera?.name }}</span><button type="button" title="退出预演（Esc）" @click="setFilmPreview(false)"><icon-minimize :size="15" /><kbd>Esc</kbd></button></div>
+      <div v-if="filmPreview" class="filmPreviewBar floatingPanel" aria-label="全屏预演"><i class="cameraDot" :style="{ backgroundColor: monitorCamera ? cameraColor(monitorCamera.id) : undefined }" /><span>{{ !singleMonitor && monitorCamera && monitorCamera.id === programCamera?.id ? programLabel : monitorCamera?.name }}</span><button type="button" title="退出预演（Esc）" @click="setFilmPreview(false)"><icon-minimize :size="15" /><kbd>Esc</kbd></button></div>
     </transition>
 
     <transition v-bind="panelTransition">
@@ -106,20 +113,24 @@
       <cameraMonitorWall v-if="monitorWallOpen && !filmPreview" :cameras="studioCameras" :selectedCameraId="selectedCameraId" :programCameraId="programCamera?.id ?? ''" :aspect="filmAspectValue" :running="timelineRunning" :disabled="cameraLocked" @bindCanvas="bindWallCanvas" @selectCamera="id => selectCameraFromViewport(id)" @cutToCamera="cutPlayheadToCamera" @addCamera="addCamera" @close="monitorWallOpen = false" />
     </transition>
     <transition v-bind="panelTransition">
-      <cameraViewfinder v-if="viewfinderVisible && monitorCamera" class="cameraViewfinder" :aspect="filmAspectValue" :name="separateProgramMonitor ? monitorCamera.name : programLabel" :color="cameraColor(monitorCamera.id)" :focalLength="viewfinderFocalLength" :rangeLabel="separateProgramMonitor ? (monitorRangeLabel || filmClockLabel) : filmClockLabel" :format="filmFormat" :formats="filmFormatItems" @format="setFilmFormatChoice" :caption="separateProgramMonitor ? '' : programCaption" :recording="timelineRunning" :disabled="cameraLocked"
-        @cameraMove="applyCameraMove" @shotSize="applyShotSize" @cameraAngle="applyCameraAngle" :hasPath="!!editTake?.path" :roll="monitorFraming?.roll ?? 0" :tracking="activeTrack?.mode ?? ''" :trackName="trackName" :trackPicking="trackPicking" :drawingPath="cameraPathDrawing" :trackSmooth="activeTrack?.smooth ?? trackingDefaults.smooth" :trackDeadzone="activeTrack?.deadzone ?? trackingDefaults.deadzone" :trackLimit="activeTrack?.limit ?? trackingDefaults.limit" :trackStabilize="activeTrack?.stabilize ?? trackingDefaults.stabilize" @trackSettings="setTrackingSettings" :shake="editTake?.shake ?? 0" :shakeRate="editTake?.shakeRate ?? 1" :hasShot="!!editTake" :keyActive="!!selectedShotKey && selectedShotKey.cameraId === monitorCamera.id" :easeInOut="editTake?.easing !== 'linear'" @shotFeel="setShotFeel"
+      <cameraViewfinder v-if="viewfinderVisible && monitorCamera" class="cameraViewfinder" :aspect="filmAspectValue" :name="manualRecording || singleMonitor || separateProgramMonitor ? monitorCamera.name : programLabel" :color="cameraColor(monitorCamera.id)" :focalLength="viewfinderFocalLength" :rangeLabel="separateProgramMonitor ? (monitorRangeLabel || filmClockLabel) : filmClockLabel" :format="filmFormat" :formats="filmFormatItems" @format="setFilmFormatChoice" :recording="timelineRunning" :disabled="cameraLocked"
+          :manualRecording="manualRecording" :recordingTime="recordingTime" :duration="recordingTarget?.duration ?? filmDuration" :singleMonitor="singleMonitor" :recorded="!!editTake?.recording?.length"
+          :height="viewfinderHeight" :heightMode="viewfinderHeightMode" :cameraStyle="viewfinderStyle"
+          @startRecording="startRecording" @cancelRecording="cancelRecording" @singleMonitor="setSingleMonitor"
+          @height="setCameraHeight" @heightMode="setCameraHeightMode" @cameraStyle="setCameraStyle"
+        @cameraMove="applyCameraMove" @shotSize="applyShotSize" @cameraAngle="applyCameraAngle" :hasPath="!!editTake?.path" :roll="monitorFraming?.roll ?? 0" :tracking="activeTrack?.mode ?? ''" :trackName="trackName" :trackPicking="trackPicking" :drawingPath="cameraPathDrawing" :trackSmooth="activeTrack?.smooth ?? trackingDefaults.smooth" :trackDeadzone="activeTrack?.deadzone ?? trackingDefaults.deadzone" :trackLimit="activeTrack?.limit ?? trackingDefaults.limit" :trackStabilize="activeTrack?.stabilize ?? trackingDefaults.stabilize" @trackSettings="setTrackingSettings" :shake="viewfinderSettings.shake" :shakeRate="viewfinderSettings.shakeRate" :hasShot="!!editTake" :keyActive="!!selectedShotKey && selectedShotKey.cameraId === monitorCamera.id" :easeInOut="editTake?.easing !== 'linear'" @shotFeel="setShotFeel"
         @canvas="setViewfinderCanvas" @gestureStart="beginCameraGesture" @gesture="moveCameraGesture" @gestureEnd="finishCameraGesture" @gestureCancel="cancelCameraGesture" @expand="setFilmPreview(true)"
         @track="toggleCameraTracking" @trackMode="setTrackingMode" @drawPath="toggleCameraPathDrawing" @addKey="addShotKeyAtPlayhead" @clearPath="clearCameraPath" />
     </transition>
     <transition v-bind="panelTransition">
-      <cameraViewfinder v-if="viewfinderVisible && separateProgramMonitor" monitor storageKey="wauleDirector.monitor" :defaultRight="16" :defaultTop="376" :name="programLabel" :aspect="filmAspectValue" :format="filmFormat" :formats="filmFormatItems" @format="setFilmFormatChoice" :color="programCamera ? cameraColor(programCamera.id) : '#8d9399'" :focalLength="programFraming?.focalLength ?? 35" :rangeLabel="filmClockLabel" :recording="timelineRunning" :caption="programCaption" @canvas="setMonitorCanvas" @expand="setFilmPreview(true)" />
+      <cameraViewfinder v-if="viewfinderVisible && separateProgramMonitor" monitor storageKey="wauleDirector.monitor" :defaultRight="16" :defaultTop="376" :name="programLabel" :aspect="filmAspectValue" :format="filmFormat" :formats="filmFormatItems" @format="setFilmFormatChoice" :color="programCamera ? cameraColor(programCamera.id) : '#8d9399'" :focalLength="programFraming?.focalLength ?? 35" :rangeLabel="filmClockLabel" :recording="timelineRunning" @canvas="setMonitorCanvas" @expand="setFilmPreview(true)" />
     </transition>
     <transition v-bind="panelTransition">
       <cameraAnchorEditor v-if="anchorEditor" :key="anchorEditor.key" :style="anchorEditorStyle" :name="anchorEditor.name" :color="anchorEditor.color" :index="anchorEditor.index" :total="anchorEditor.total" :height="anchorEditor.height" :disabled="cameraLocked"
         @update="updateCameraAnchor" @remove="removeCameraAnchor" @close="closeCameraAnchor" />
     </transition>
     <transition v-bind="panelTransition">
-      <cameraKeyEditor v-if="keyEditor" :key="keyEditor.key" :style="keyEditorStyle" :name="keyEditor.name" :color="keyEditor.color" :time="keyEditor.time" :values="keyEditor.values" :disabled="cameraLocked"
+      <cameraKeyEditor v-if="keyEditor" :key="keyEditor.key" :style="keyEditorStyle" :name="keyEditor.name" :color="keyEditor.color" :time="keyEditor.time" :values="keyEditor.values" :height="viewfinderHeight" :disabled="cameraLocked || manualRecording"
         @update="updateShotKey" @remove="removeShotKey" @close="closeShotKey" />
     </transition>
     <transition v-bind="panelTransition">
@@ -306,6 +317,9 @@
                 <button type="button" :class="{ active: monitorWallOpen }" :disabled="locked || !studioCameras.length" title="展开多机位同屏监看墙，实时导播切镜" @click="toggleMonitorWall"><icon-layout-grid :size="15" /><span>多机位监看墙</span></button>
                 <button type="button" :disabled="locked" title="打开时间轴查看成片切镜轨并播放预演" @click="openInspector('life')"><icon-movie :size="15" /><span>打开切镜时间轴</span></button>
               </div>
+              <p class="cameraGuideHint">
+                <strong>怎么录视频？</strong>{{ monitorWallOpen ? '先关闭监看墙，选中机位，' : '新建或选中机位，' }}再点取景窗的「手动拍摄全片」。操作按键和导出步骤见「拍摄指引」。
+              </p>
               <div class="coveragePresets">
                 <div class="sectionHeading"><h3>一键多机位分镜</h3></div>
                 <div class="coverageButtons">
@@ -420,14 +434,15 @@
           </section>
         </transition>
         <div v-if="!modelValue.objects.length && !isPerformanceConversation && !aiController" class="setTemplates" role="group" aria-label="一键布景">
-          <button v-if="allReferenceImages.length" type="button" class="imagePrevisBtn" :disabled="locked || !selectedAiModel || !generateAi" title="根据已连入或已添加的参考图，自动反推空间结构并生成 3D 白模与对齐构图的参考机位" @click="generateFromReferenceImages"><icon-photo :size="13" /><span>按参考图生成 3D 白模（{{ allReferenceImages.length }}张）</span></button>
-          <el-popover v-if="!upstreamPrevis" trigger="click" placement="top-start" :width="320" popperClass="pasteScriptPopover"><template #reference><button type="button" class="scriptPaste" :disabled="locked" title="粘贴一场戏的剧本（“角色：台词”），按地点搭景、按角色站位、按对白分镜"><icon-movie :size="13" /><span>粘贴剧本</span></button></template><div class="pasteScript" @keydown.stop><textarea v-model="pastedScript" rows="7" maxlength="6000" aria-label="剧本" placeholder="第7场 客栈大堂 夜 内&#10;店小二：客官，小店打烊了。&#10;林冲（冷笑）：给我一壶酒。&#10;（店小二转身离去）" /><button type="button" :disabled="locked || !pastedScript.trim()" @click="previsFromScript(pastedScript)">一键预演</button></div></el-popover><button v-if="upstreamPrevis" type="button" class="scriptPrevis" :disabled="locked" :title="upstreamPrevis" @click="previsFromUpstream"><icon-movie :size="13" /><span>按剧本一键预演</span></button><span class="setGenres"><button v-for="genre in setTemplateGenres" :key="genre" type="button" :class="{ active: setGenre === genre }" :aria-pressed="setGenre === genre" :title="setGenre === genre ? '显示全部布景' : `只看${translate(genre)}布景`" @click="setGenre = setGenre === genre ? '' : genre"><component :is="setTemplateIcons[genre]" :size="12" /><span>{{ translate(genre) }}</span></button></span><button v-for="template in visibleSetTemplates" :key="template.id" type="button" :disabled="locked" :title="`一键搭好${translate(template.name)}（${translate(template.genre)}），每件都可再改`" @click="applySetTemplate(template)"><component :is="setTemplateIcons[template.genre]" :size="13" /><span>{{ translate(template.name) }}</span></button></div>
+          <button v-if="allReferenceImages.length" type="button" class="imagePrevisBtn" :disabled="sendDisabled" title="根据已连入或已添加的参考图，自动反推空间结构并生成 3D 白模与对齐构图的参考机位" @click="generateFromReferenceImages"><icon-photo :size="13" /><span>按参考图生成 3D 白模（{{ allReferenceImages.length }}张）</span></button>
+          <el-popover v-if="!upstreamPrevis" trigger="click" placement="top-start" :width="320" popperClass="pasteScriptPopover"><template #reference><button type="button" class="scriptPaste" :disabled="locked" title="按地点匹配布景、按人物站位和动作分镜，生成无声预演"><icon-movie :size="13" /><span>粘贴剧本</span></button></template><div class="pasteScript" @keydown.stop><textarea v-model="pastedScript" rows="7" maxlength="6000" aria-label="剧本" placeholder="第7场 客栈大堂 夜 内&#10;人物：林冲、店小二&#10;店小二走向林冲。&#10;林冲转身离开。" /><button type="button" :disabled="locked || !pastedScript.trim()" @click="previsFromScript(pastedScript)">一键预演</button></div></el-popover><button v-if="upstreamPrevis" type="button" class="scriptPrevis" :disabled="locked" :title="upstreamPrevis" @click="previsFromUpstream"><icon-movie :size="13" /><span>按剧本一键预演</span></button><span class="setGenres"><button v-for="genre in setTemplateGenres" :key="genre" type="button" :class="{ active: setGenre === genre }" :aria-pressed="setGenre === genre" :title="setGenre === genre ? '显示全部布景' : `只看${translate(genre)}布景`" @click="setGenre = setGenre === genre ? '' : genre"><component :is="setTemplateIcons[genre]" :size="12" /><span>{{ translate(genre) }}</span></button></span><button v-for="template in visibleSetTemplates" :key="template.id" type="button" :disabled="locked" :title="`一键搭好${translate(template.name)}（${translate(template.genre)}），每件都可再改`" @click="applySetTemplate(template)"><component :is="setTemplateIcons[template.genre]" :size="13" /><span>{{ translate(template.name) }}</span></button></div>
+        <div v-if="upstreamImageStatus" class="upstreamImageRow" role="status">{{ upstreamImageStatus }}</div>
         <div v-if="upstreamImages?.length" class="upstreamImageRow" role="list" aria-label="上游连入参考图">
           <div v-for="(image, index) in upstreamImages" :key="image.name + index" class="upstreamImagePill" role="listitem">
             <img :src="image.dataUrl" :alt="image.name" />
             <span>上游图 {{ index + 1 }}</span>
           </div>
-          <button v-if="!aiController" type="button" class="upstreamGenAction" :disabled="locked || !selectedAiModel || !generateAi" title="直接使用上游参考图生成或重建 3D 白模场景" @click="generateFromReferenceImages"><icon-sparkles :size="13" />按参考图生成 3D 白模</button>
+          <button v-if="!aiController" type="button" class="upstreamGenAction" :disabled="sendDisabled" title="直接使用上游参考图生成或重建 3D 白模场景" @click="generateFromReferenceImages"><icon-sparkles :size="13" />按参考图生成 3D 白模</button>
         </div>
         <div v-if="isPerformanceConversation" class="promptAnchorRow"><span class="promptAnchorChip"><icon-heartbeat :size="14" /><span>演绎 · {{ performanceContextLabel }}</span><button type="button" :disabled="locked" aria-label="退出演绎对话" title="返回场景对话" @click="clearPerformanceConversation"><icon-x :size="13" /></button></span></div>
         <div v-if="sceneAnchor" class="promptAnchorRow"><span class="promptAnchorChip" :title="sceneAnchorTitle"><component :is="sceneAnchor.kind === 'object' ? IconPackage : IconFocusCentered" :size="14" /><span>{{ sceneAnchorName }}</span><small v-if="sceneAnchor.kind === 'point'">{{ sceneAnchorCoordinates }}</small><button type="button" aria-label="移除选中锚点" title="移除锚点" @click="clearSceneAnchor"><icon-x :size="13" /></button></span></div>
@@ -444,7 +459,7 @@
           </div>
         </section>
         <div v-if="editingMessageId" class="editingBanner"><span>编辑消息，发送后从这里重新生成</span><el-button text size="small" :disabled="!!aiController" @click="cancelEditMessage">取消</el-button></div>
-        <div v-if="promptImages.length" class="promptImages" role="list" aria-label="本轮参考图片"><div v-for="(image, index) in promptImages" :key="image.id" class="promptImage" role="listitem"><img :src="image.dataUrl" :alt="image.name" :title="image.name" /><span>{{ index + 1 }}</span><button type="button" :disabled="locked || imagesReading" :aria-label="`移除图片 ${image.name}`" title="移除图片" @click="promptImages = promptImages.filter(item => item.id !== image.id)"><icon-x :size="12" /></button></div><button v-if="!aiController && !upstreamImages?.length" type="button" class="upstreamGenAction" :disabled="locked || !selectedAiModel || !generateAi" title="直接使用已附参考图生成 3D 白模场景与对齐参考机位" @click="generateFromReferenceImages"><icon-sparkles :size="13" />按参考图生成 3D 白模</button></div>
+        <div v-if="promptImages.length" class="promptImages" role="list" aria-label="本轮参考图片"><div v-for="(image, index) in promptImages" :key="image.id" class="promptImage" role="listitem"><img :src="image.dataUrl" :alt="image.name" :title="image.name" /><span>{{ index + 1 }}</span><button type="button" :disabled="locked || imagesReading" :aria-label="`移除图片 ${image.name}`" title="移除图片" @click="promptImages = promptImages.filter(item => item.id !== image.id)"><icon-x :size="12" /></button></div><button v-if="!aiController && !upstreamImages?.length" type="button" class="upstreamGenAction" :disabled="sendDisabled" title="直接使用已附参考图生成 3D 白模场景与对齐参考机位" @click="generateFromReferenceImages"><icon-sparkles :size="13" />按参考图生成 3D 白模</button></div>
         <div v-if="promptDocuments.length" class="promptFiles" role="list" aria-label="本轮附件"><span v-for="file in promptDocuments" :key="file.id" class="promptFile" role="listitem" :title="`${file.name}（${formatFileSize(file.size)}）`"><icon-file-text :size="13" /><span>{{ file.name }}</span><button type="button" :disabled="locked" :aria-label="`移除附件 ${file.name}`" title="移除附件" @click="promptDocuments = promptDocuments.filter(item => item.id !== file.id)"><icon-x :size="11" /></button></span></div>
         <input ref="imagePicker" class="imagePicker" type="file" :accept="promptFileAccept" multiple tabindex="-1" aria-label="选择附件" @change="selectPromptImages" />
         <div class="quickCreationInput">
@@ -471,7 +486,7 @@
     </transition>
 
     <transition v-bind="panelTransition">
-      <performanceTimeline v-if="timelineVisible" :folders="modelValue.timeline?.folders ?? []" :snapping="timelineSnapping" @update:folders="updateTimelineFolders" @update:snapping="setTimelineSnapping" :cameras="studioCameras" :selectedCameraId="selectedCameraId" :selectedShotId="selectedShotId" :clock="timelineClock" @addCamera="addCamera" @autoCoverage="(script, pace) => coverScript(script, pace)" @fixLineTiming="fixLineTiming" :canExportFrames="!!exportCanvas" :exportHint="exportHint" :upstreamScript="upstreamText ?? ''" @selectCamera="selectCamera" @createShot="createCameraShot" @changeShot="changeCameraShot" @removeShot="removeCameraShot" @removeCamera="removeCamera" @pickProgram="pickProgramCamera" @switchSegmentCamera="switchProgramSegment" @splitShot="splitCameraShotAt" @splitClip="splitPerformanceClipAt" @moveItems="moveTimelineItems" :selectedShotKey="selectedShotKey?.keyId ?? ''" @addShotKey="addShotKey" @selectShotKey="selectShotKey" @moveShotKey="moveShotKey" @removeShotKey="removeShotKey" @removeItems="removeTimelineItems" @renameCamera="renameCamera" @toggleCamera="toggleCameraEnabled" @duplicateItems="duplicateTimelineItems" :height="timelineHeight" @update:height="setTimelineHeight" v-model:collapsed="timelineCollapsed" class="timelinePanel floatingPanel" :tracks="timelineTracks" :objects="aiPreviewDocument?.objects ?? modelValue.objects" :groups="aiPreviewDocument?.objectGroups ?? modelValue.objectGroups" :worldSeconds="timelineWorldSeconds" :starts="timelineStarts" :range="lifeStatus.playbackRange" :selectedTrackId="selectedTrackId" :selectedPoint="selectedPerformancePoint" :selectedClipId="selectedPerformanceClipId" :disabled="locked || !!performanceDraft" :running="timelineRunning" :completed="timelineCompleted" @change="changeTimelineTrack" @selectClip="selectPerformanceClip" @removeClip="removePerformanceClip" @remove="removePerformanceTrack" @select="selectPerformance" @togglePlayback="toggleTimelinePlayback" @seek="seekTimeline" />
+      <performanceTimeline v-if="timelineVisible" :folders="modelValue.timeline?.folders ?? []" :snapping="timelineSnapping" @update:folders="updateTimelineFolders" @update:snapping="setTimelineSnapping" :cameras="studioCameras" :selectedCameraId="selectedCameraId" :selectedShotId="selectedShotId" :clock="timelineClock" @addCamera="addCamera" @autoCoverage="(script, pace) => coverScript(script, pace)" :canExportFrames="!!exportCanvas" :exportHint="exportHint" :upstreamScript="upstreamText ?? ''" @selectCamera="selectCamera" @createShot="createCameraShot" @changeShot="changeCameraShot" @removeShot="removeCameraShot" @removeCamera="removeCamera" @pickProgram="pickProgramCamera" @switchSegmentCamera="switchProgramSegment" @splitShot="splitCameraShotAt" @splitClip="splitPerformanceClipAt" @moveItems="moveTimelineItems" :selectedShotKey="selectedShotKey?.keyId ?? ''" @addShotKey="addShotKey" @selectShotKey="selectShotKey" @moveShotKey="moveShotKey" @removeShotKey="removeShotKey" @removeItems="removeTimelineItems" @renameCamera="renameCamera" @toggleCamera="toggleCameraEnabled" @duplicateItems="duplicateTimelineItems" :height="timelineHeight" @update:height="setTimelineHeight" v-model:collapsed="timelineCollapsed" class="timelinePanel floatingPanel" :tracks="timelineTracks" :objects="aiPreviewDocument?.objects ?? modelValue.objects" :groups="aiPreviewDocument?.objectGroups ?? modelValue.objectGroups" :worldSeconds="timelineWorldSeconds" :starts="timelineStarts" :range="lifeStatus.playbackRange" :selectedTrackId="selectedTrackId" :selectedPoint="selectedPerformancePoint" :selectedClipId="selectedPerformanceClipId" :disabled="locked || !!performanceDraft" :running="timelineRunning" :completed="timelineCompleted" @change="changeTimelineTrack" @selectClip="selectPerformanceClip" @removeClip="removePerformanceClip" @remove="removePerformanceTrack" @select="selectPerformance" @togglePlayback="toggleTimelinePlayback" @seek="seekTimeline" />
     </transition>
     <transition v-bind="panelTransition">
       <div v-if="stageError" class="stageProblem floatingPanel" role="alert">{{ stageError }}</div>
@@ -490,12 +505,12 @@ import { IconTableExport, IconX, IconSparkles, IconPackage, IconArrowUp, IconArr
 import { IconMountain, IconRipple, IconSun, IconDiamond, IconSnowflake, IconBrush, IconCloud, IconCloudRain, IconMist, IconWind, IconWorld, IconClock, IconBolt, IconRainbow, IconMeteor } from "@tabler/icons-vue";
 import { IconPaperclip, IconPencil, IconCornerDownRight, IconListDetails, IconPlayerStopFilled } from "@tabler/icons-vue";
 import { IconMicrophone, IconPlayerStop, IconCheck, IconHeartbeat, IconRoute, IconMinimize, IconTarget, IconBuildingPavilion, IconBuildingSkyscraper, IconBuildingArch, IconWand, IconUserStar, IconReplace, IconMovie } from "@tabler/icons-vue";
-import { applySceneCoverage, extractSpeakers, findAxisCrossings, getRouteAxes, routeAxis, splitScenes, withStageMoves, withTalkClips } from "./shotCoverage";
+import { applySceneCoverage, extractSpeakers, findAxisCrossings, getRouteAxes, getScriptCast, routeAxis, splitScenes } from "./shotCoverage";
 import { stagePoseAt } from "./stageShots";
 import { IconPhoto, IconLayoutGrid, IconFileText } from "@tabler/icons-vue";
 import { createYielder, createZip, exportEta, yieldToBrowser, type CanvasExportBundle, type ExportProgress } from "./exportBundle";
-import { previsFps, renderCameraVideos, renderLiveProgramVideo } from "./exportRender";
-import { castInFrame, describeShotSize, lineOverrun, type ShotListRow } from "./shotList";
+import { getExportShots, getFullFilmFrameCount, getShotVideoName, previsFps, renderCameraVideos, renderLiveProgramVideo, renderShotVideos, type ExportShot } from "./exportRender";
+import { castInFrame, describeShotSize, type ShotListRow } from "./shotList";
 import { builtinAssets } from "./assetLibrary";
 import { getAssetSearchText, isCatalogDerivative, matchesSearchToken } from "./assetCatalog";
 import { summarizeScene, type StudioEventFile, type StudioEventInput, type StudioEventName } from "./editorEvents";
@@ -521,7 +536,8 @@ import cameraMonitorWall from "./cameraMonitorWall.vue";
 import cameraAnchorEditor from "./cameraAnchorEditor.vue";
 import cameraKeyEditor from "./cameraKeyEditor.vue";
 import type { CameraLabelItem } from "./sceneCameras";
-import { cameraTrackSchema, cutProgramToCamera, splitCameraShot, switchProgramSegmentCamera, type CameraShot, getShotKeyValues, toFraming, type ShotKeyValues, type CameraTake, type CameraTracking, getTopShotFront, toPathAnchors, trackingDefaults, type PathPoint, createSceneCamera, flyCamera, getCameraBasis, getCameraFocalLength, getCameraFov, getCameraGap, getCameraShot, getCameraShotAt, getCamerasDuration, getPathLength, getProgramCamera, getProgramSegments, numberProgramSegments, filmAspect, getFilmFrameHeight, getFilmSize, setFilmFormat, filmFormats, filmFormatNames, type FilmFormat, insertCameraShot, applyTakeMove, applyTakeSize, applyTakeAngle, cameraAngleKinds, describeCameraAngle, cameraMoveKinds, shotSizeKinds, lookCamera, maxFilmSeconds, minFilmSeconds, minShotSeconds, moveCamera, reframeCameraTake, removeCameraShot as withoutCameraShot, rollCamera, sampleSceneCamera, setCameraTakePath, updateCameraTake, zoomCamera, type CameraFraming, type SceneCamera } from "./cameraDocument";
+import { curveSteps, dragCameraHandle, getContinuousCameraShot, getPathCurve, getTakeHeight, sampleCameraTake } from "./cameraDocument";
+import { cameraTrackSchema, focalLimits, cutProgramToCamera, splitCameraShot, switchProgramSegmentCamera, type CameraShot, getShotKeyValues, toFraming, type ShotKeyValues, type CameraTake, type CameraTracking, getTopShotFront, toPathAnchors, trackingDefaults, type PathPoint, createSceneCamera, flyCamera, getCameraBasis, getCameraFocalLength, getCameraFov, getCameraGap, getCameraShot, getCameraShotAt, getCamerasDuration, getPathLength, getProgramCamera, getProgramSegments, numberProgramSegments, filmAspect, getFilmFrameHeight, getFilmSize, setFilmFormat, filmFormats, filmFormatNames, type FilmFormat, insertCameraShot, applyTakeMove, applyTakeSize, applyTakeAngle, cameraAngleKinds, describeCameraAngle, cameraMoveKinds, shotSizeKinds, lookCamera, maxFilmSeconds, minFilmSeconds, minShotSeconds, moveCamera, reframeCameraTake, removeCameraShot as withoutCameraShot, rollCamera, sampleSceneCamera, setCameraTakePath, updateCameraTake, zoomCamera, type CameraFraming, type SceneCamera } from "./cameraDocument";
 import type { TimelineFolder } from "./sceneDocument";
 import { agentTouchedObjectIds, mergeSceneEdits } from "./sceneMerge";
 import performanceTimeline, { type TimelineItem } from "./performanceTimeline.vue";
@@ -571,6 +587,7 @@ const props = defineProps<{
   upstreamText?: string;
   /** 画布上连进来的上游参考图片。 */
   upstreamImages?: CreationImage[];
+  upstreamImageStatus?: string;
   generateAi?: (input: AiCreationInput) => Promise<{ document: SceneDocument; summary: string; changed?: boolean }>;
   saveAi?: () => Promise<boolean>;
   /** 不带工具的纯文本生成，压缩对话上下文时用。 */
@@ -741,11 +758,18 @@ const programCuts = computed(() => {
 const programCut = computed(() => programCuts.value.find(cut => filmTime.value >= cut.start && filmTime.value < cut.end));
 const axisCrossingNumbers = computed(() => [...new Set(programCuts.value.filter(cut => cut.crossesAxis).map(cut => cut.number))]);
 const programLabel = computed(() => programCamera.value ? `${programCut.value ? `第${programCut.value.number}镜 · ` : ""}${programCamera.value.name.replace(/^分镜·/, "")}${programCut.value?.crossesAxis ? " ⚠越轴" : ""}` : "黑场");
-const monitorCamera = computed(() => selectedCamera.value ?? programCamera.value);
+const singleMonitor = ref(false);
+const recordingTarget = shallowRef<{ cameraId: string; shotId: string; duration: number }>();
+const manualRecording = computed(() => !!recordingTarget.value);
+const manualFraming = shallowRef<CameraFraming>();
+const recordingTime = ref(0);
+let recordingFrame = 0;
+const monitorCamera = computed(() => recordingTarget.value ? studioCameras.value.find(camera => camera.id === recordingTarget.value?.cameraId) : selectedCamera.value ?? programCamera.value);
 // 仅在选中了与当前成片不同的副机位，或当前时刻黑场无取景窗时，才单独挂第二块只读总监看窗，避免平时双窗重叠且双倍渲染同一画面。
-const separateProgramMonitor = computed(() => !monitorCamera.value || (!!selectedCamera.value && selectedCamera.value.id !== programCamera.value?.id));
+const separateProgramMonitor = computed(() => !manualRecording.value && !singleMonitor.value && (!monitorCamera.value || (!!selectedCamera.value && selectedCamera.value.id !== programCamera.value?.id)));
 // 取景窗正在调的那段镜头：选中的镜头段，否则播放头所在的镜头段；都没有就是机位自身的画面（shotId为空）。
 const editShotId = computed(() => {
+  if (recordingTarget.value) return recordingTarget.value.shotId;
   const camera = monitorCamera.value;
   if (!camera) return "";
   if (camera.id === selectedCameraId.value && getCameraShot(camera, selectedShotId.value)) return selectedShotId.value;
@@ -755,31 +779,57 @@ const editTake = computed(() => { const camera = monitorCamera.value; return cam
 const monitorFraming = computed(() => {
   const camera = monitorCamera.value;
   if (!camera) return undefined;
+  if (recordingTarget.value?.cameraId === camera.id) return manualFraming.value;
   if (cameraGesture.value?.id === camera.id) return cameraGesture.value.framing;
-  return sampleSceneCamera(camera, filmTime.value);
+  return sampleSceneCamera(singleMonitor.value && editTake.value ? { ...camera, shots: [editTake.value] } : camera, filmTime.value);
 });
-// 成片这一刻镜头段的备注（台词、画面说明），监看和全屏预演显示成字幕。
-const programCaption = computed(() => programCamera.value ? getCameraShotAt(programCamera.value, filmTime.value)?.note ?? "" : "");
-// ACT: 朗读台词（监看窗标题栏的喇叭，默认关）：播放到带台词的镜头时用浏览器语音合成念出来（去掉“角色：”），听对白节奏；括号动作说明不念。停下或关掉就停。
 // 右上角导出面板（替换原来的保存按钮；保存用 Ctrl+S，关闭时自动保存）。
-type ExportVideoMode = "program" | "cameras";
+type ExportVideoMode = NonNullable<StudioEventInput<"editorExport">["mode"]>;
 const exportMenuOpen = ref(false);
-const exportVideoMode = ref<ExportVideoMode>((() => { try { return (localStorage.getItem("wauleDirector.exportVideoMode") ?? localStorage.getItem("yingMap.exportVideoMode") ?? localStorage.getItem("trumanMap.exportVideoMode")) === "cameras" ? "cameras" : "program"; } catch { return "program"; } })());
+const exportVideoMode = ref<ExportVideoMode>((() => {
+  try {
+    const mode = localStorage.getItem("wauleDirector.exportVideoMode") ?? localStorage.getItem("yingMap.exportVideoMode") ?? localStorage.getItem("trumanMap.exportVideoMode");
+    return mode === "cameras" || mode === "shots" ? mode : "program";
+  } catch { return "program"; }
+})());
 function setExportVideoMode(value: ExportVideoMode) { exportVideoMode.value = value; try { localStorage.setItem("wauleDirector.exportVideoMode", value); } catch { /* 存不下就只在本次生效 */ } }
 const videoEdge = ref((() => { try { return (localStorage.getItem("wauleDirector.videoEdge") ?? localStorage.getItem("yingMap.videoEdge") ?? localStorage.getItem("trumanMap.videoEdge")) === "1920" ? 1920 : 1280; } catch { return 1280; } })());
 function setVideoEdge(value: number) { videoEdge.value = value; try { localStorage.setItem("wauleDirector.videoEdge", String(value)); } catch { /* 存不下就只在本次生效 */ } }
 const activeCameras = computed(() => studioCameras.value.filter(camera => camera.enabled !== false));
 const hasLiveProgram = computed(() => activeCameras.value.some(camera => (camera.shots ?? []).length > 0));
 const canExportLiveProgram = computed(() => hasLiveProgram.value || activeCameras.value.length === 1);
-const effectiveExportMode = computed<ExportVideoMode>(() => exportVideoMode.value === "program" && canExportLiveProgram.value ? "program" : "cameras");
+const exportShots = computed(() => getExportShots(props.modelValue.cameras ?? []));
+const effectiveExportMode = computed<ExportVideoMode>(() => {
+  if (exportVideoMode.value === "shots" && exportShots.value.length) return "shots";
+  return exportVideoMode.value === "program" && canExportLiveProgram.value ? "program" : "cameras";
+});
+// 镜号会随剪辑重排，菜单按机位和镜头 ID 记住选择，导出时再取当前的独立镜号。
+const exportShotSelection = ref<{ cameraId: string; shotId: string } | null>(null);
+const exportShotNumber = computed(() => {
+  const selection = exportShotSelection.value;
+  if (!selection || effectiveExportMode.value !== "shots") return undefined;
+  return exportShots.value.find(({ camera, shot }) => camera.id === selection.cameraId && shot.id === selection.shotId)?.shotNumber;
+});
+const exportVideoCount = computed(() => {
+  if (effectiveExportMode.value === "program") return 1;
+  if (effectiveExportMode.value === "cameras") return activeCameras.value.length;
+  if (!exportShotSelection.value) return exportShots.value.length;
+  return exportShotNumber.value ? 1 : 0;
+});
 const exportShotCount = computed(() => Math.min(120, new Set(programCuts.value.map(cut => cut.number)).size));
 const exportDurationSeconds = computed(() => {
-  const range = viewport?.getFilmRange() ?? filmRange.value;
+  const range = exportMenuOpen.value && viewport
+    ? (effectiveExportMode.value === "program" ? viewport.getFilmRange() : viewport.getFullFilmRange())
+    : filmRange.value;
   return range ? Math.max(0.2, Math.min(previsMaxSeconds, Math.round((range.end - range.start) * 10) / 10)) : minFilmSeconds;
 });
 // 导出面板的主按钮：画布里建节点，白模预演里存素材库，独立预览只能下载。
 const exportTarget = computed(() => props.exportCanvas ? "canvas" : props.exportAssets ? "assets" : "files");
-function startExport(destination: ExportDestination) { exportMenuOpen.value = false; void runExport(destination, videoEdge.value, effectiveExportMode.value); }
+function startExport(destination: ExportDestination) {
+  if (!exportVideoCount.value) return;
+  exportMenuOpen.value = false;
+  void runExport(destination, videoEdge.value, effectiveExportMode.value, exportShotNumber.value);
+}
 const programFraming = computed(() => programCamera.value && sampleSceneCamera(programCamera.value, filmTime.value));
 const viewfinderFocalLength = computed(() => monitorFraming.value?.focalLength ?? 35);
 const monitorRangeLabel = computed(() => { const shot = editTake.value; return shot ? `${shot.start.toFixed(1)}–${shot.end.toFixed(1)}s` : ""; });
@@ -1087,7 +1137,10 @@ let chatObserver: ResizeObserver | undefined;
 const promptInput = ref<HTMLTextAreaElement>();
 const imagePicker = ref<HTMLInputElement>();
 const promptImages = shallowRef<PromptImage[]>([]);
-const allReferenceImages = computed<CreationImage[]>(() => [...(props.upstreamImages ?? []), ...promptImages.value.map(({ name, dataUrl }) => ({ name, dataUrl }))].slice(0, 4));
+const allReferenceImages = computed<CreationImage[]>(() => {
+  const images = [...(props.upstreamImages ?? []), ...promptImages.value.map(({ name, dataUrl }) => ({ name, dataUrl }))];
+  return images.filter((image, index) => images.findIndex(item => item.dataUrl === image.dataUrl) === index);
+});
 const imagesReading = ref(false);
 const modelPicker = ref<InstanceType<typeof agentModelPicker>>();
 // ACT: 和宿主画布 Agent 的输入框对齐：多行输入（Enter 发送、Shift+Enter 换行）、附件（图片 + 文本文档，可粘贴、拖进来）、
@@ -1321,8 +1374,8 @@ const sceneAnchorName = computed(() => {
 const sceneAnchorCoordinates = computed(() => sceneAnchor.value ? [sceneAnchor.value.position.x, sceneAnchor.value.position.y, sceneAnchor.value.position.z].map(round).join(", ") : "");
 const sceneAnchorTitle = computed(() => `${sceneAnchorName.value} · XYZ（m）：${sceneAnchorCoordinates.value}`);
 const terrainMinRadius = computed(() => Math.max(1, Math.ceil((props.modelValue.terrain?.size ?? 80) / (props.modelValue.terrain?.segments ?? 64) * 2) / 2));
-const locked = computed(() => !!busy.value || !!props.saving);
-const navigationEnabled = computed(() => !props.saving);
+const locked = computed(() => manualRecording.value || !!busy.value || !!props.saving);
+const navigationEnabled = computed(() => !manualRecording.value && !props.saving);
 function round(value: number) { return Math.round(value * 1000) / 1000; }
 function viewportDocument(value = props.modelValue) {
   value = aiPreviewDocument.value && aiController.value ? { ...mergedAiPreview(value).merged, view: value.view, time: value.time } : value;
@@ -1413,7 +1466,11 @@ function toggleVoiceInput() {
     asr.start();
   } catch (error) { finishVoiceInput(); fail(error); }
 }
-function handleVoiceVisibility() { if (window.document.hidden) finishVoiceInput(); }
+function handleVisibilityChange() {
+  if (!window.document.hidden) return;
+  cancelRecording();
+  finishVoiceInput();
+}
 function toggleBrushPanel() {
   if (locked.value) return;
   if (brushPanelOpen.value) { closeInspector(); return; }
@@ -1554,6 +1611,7 @@ function updateTimelineFolders(folders: TimelineFolder[]) {
   commit(folders.length ? { ...rest, timeline: { ...timeline, folders } } : rest);
 }
 function clearCameraSelection() {
+  singleMonitor.value = false;
   trackPicking.value = false;
   selectedCameraId.value = ""; selectedShotId.value = "";
 }
@@ -1727,11 +1785,34 @@ function subjectSamples(objectId: string, shots: readonly { start: number; end: 
   viewport.seekPerformance(original, "start"); viewport.seekPerformance(original, "end");
   return samples;
 }
-function clearCoverageCamera(camera: SceneCamera, ignore: string[], partners: readonly string[] = []): SceneCamera {
+function clearCoverageCamera(camera: SceneCamera, ignore: string[], partners: readonly string[], stage: SceneDocument = props.modelValue): SceneCamera {
+  // 走位前后共享一个机位编号，不共享构图。跟拍仍按整条轨迹统一避障。
+  const shots = camera.shots;
+  if (!shots?.length || !/^分镜·(?:双人全景|过肩拍)/.test(camera.name) || !shots.some(shot => !sameFraming(shot.frame, camera.frame))) {
+    return clearCoverageFrame(camera, ignore, partners, stage);
+  }
+  const adjusted = shots.map(shot => {
+    const { frame } = clearCoverageFrame({ ...camera, frame: shot.frame, shots: [shot] }, ignore, partners, stage);
+    return frame === shot.frame ? shot : { ...shot, frame };
+  });
+  return adjusted.every((shot, index) => shot === shots[index]) ? camera : { ...camera, frame: adjusted[0]!.frame, shots: adjusted };
+}
+function clearCoverageFrame(camera: SceneCamera, ignore: string[], partners: readonly string[], stage: SceneDocument): SceneCamera {
   // 单人分镜的全景沿用当前视角（fitCoverageWide单独处理）；双人、群戏全景是按人算出来的，窄走廊、小房间里会顶到墙，也要避让（转±80°以内仍在轴线同侧，不越轴）。
   if (!viewport || camera.name === "分镜·全景") return camera;
   const frame = camera.frame, target = frame.target;
   const dx = frame.position.x - target.x, dz = frame.position.z - target.z;
+  const framingAt = (at: Vector3Value) => {
+    const position = { x: Math.round(at.x * 100) / 100, y: Math.round(at.y * 100) / 100, z: Math.round(at.z * 100) / 100 };
+    const scale = Math.hypot(position.x - target.x, position.z - target.z) / (Math.hypot(dx, dz) || 1);
+    const focalLength = camera.name === "分镜·双人全景" && scale < 1 ? Math.max(focalLimits.min, Math.round(frame.focalLength * scale * 100) / 100) : frame.focalLength;
+    return { ...frame, position, focalLength };
+  };
+  const reposition = (at: Vector3Value) => {
+    const moved = framingAt(at);
+    if (sameFraming(frame, moved)) return camera;
+    return { ...camera, frame: moved, shots: camera.shots?.map(shot => sameFraming(shot.frame, frame) ? { ...shot, frame: moved } : shot) };
+  };
   // 候选机位：原位，再绕主体水平转±40°、±80°（过肩机位只能原方向往前推，转了就不是过肩、还可能越轴）。
   const angles = camera.name.includes("过肩") ? [0] : [0, -40, 40, -80, 80];
   // 跟拍机位和人保持同样的相对位置一起走：在每段镜头开头、中间、结尾人的真实位置上检查（人走到墙边时机位别钻进墙里），挑所有时刻都看得见的方向。
@@ -1753,18 +1834,19 @@ function clearCoverageCamera(camera: SceneCamera, ignore: string[], partners: re
       if (clear === samples.length) break search;
     }
     if (!pick || pick.position.x === frame.position.x && pick.position.z === frame.position.z) return camera;
-    const moved = { ...frame, position: { x: Math.round(pick.position.x * 100) / 100, y: Math.round(pick.position.y * 100) / 100, z: Math.round(pick.position.z * 100) / 100 } };
-    return { ...camera, frame: moved, shots: camera.shots?.map(shot => ({ ...shot, frame: moved })) };
+    return reposition(pick.position);
   }
   // 看得见主体的方向里再挑画面干净的：镜头前近处没有别人糊住半个画面，主体身后是景（墙、楼、人）而不是三壁布景敞开那面的空地和天。
   // 转方向时不越轴：双人戏不换到两人连线另一侧，单人走动戏不换到行进线另一侧（和一键分镜的越轴检查同一条线）。
   const route = partners.length === 1 ? getRouteAxes(props.modelValue).get(partners[0]!) : undefined;
-  const pair = partners.length === 2 ? partners.map(id => viewport!.getSubjectPosition({ objectId: id, mode: "aim" })) : route ? routeAxis(route) ?? [] : [];
+  const pair = partners.length === 2 ? partners.map(id => stagePoseAt(stage, id, camera.shots?.[0]?.start ?? 0)?.at) : route ? routeAxis(route) ?? [] : [];
   const pairSide = (x: number, z: number) => pair[0] && pair[1] ? Math.sign((pair[1].x - pair[0].x) * (z - pair[0].z) - (pair[1].z - pair[0].z) * (x - pair[0].x)) : 0;
   const originalPairSide = pairSide(frame.position.x, frame.position.z);
   const people = props.modelValue.objects.filter(object => object.visible && /person/i.test(object.asset.shape ?? "") && !ignore.includes(object.id) && object.id !== camera.track?.objectId)
     .map(object => viewport!.getSubjectPosition({ objectId: object.id, mode: "aim" })).filter((point): point is Vector3Value => !!point);
-  const halfWidth = Math.atan(getFilmFrameHeight() * filmAspect / 2 / frame.focalLength);
+  const aspect = filmFormats[stage.film?.format ?? "16:9"];
+  const sensor = getFilmFrameHeight(aspect);
+  const halfWidth = Math.atan(sensor * aspect / 2 / frame.focalLength);
   const insideSet = setFootprintTest(props.modelValue.objects);
   const penalty = (position: Vector3Value) => {
     const fx = target.x - position.x, fz = target.z - position.z, distance = Math.hypot(fx, fz);
@@ -1781,24 +1863,60 @@ function clearCoverageCamera(camera: SceneCamera, ignore: string[], partners: re
     return clutter * 2 + (empty ? 1 : 0);
   };
   // 跟踪着人的机位实际对准的是他的瞄准点（坐在案后的人比取景目标点低），两个点都要看得见。
-  const aim = camera.track?.objectId ? viewport.getSubjectPosition({ objectId: camera.track.objectId, mode: "aim" }) : undefined;
+  const aim = camera.name.startsWith("分镜·过肩拍") ? target : camera.track?.objectId ? viewport.getSubjectPosition({ objectId: camera.track.objectId, mode: "aim" }) : undefined;
   const blockedAt = (position: Vector3Value) => viewport!.sightBlocked(target, position, ignore) ?? (aim ? viewport!.sightBlocked(aim, position, ignore) : undefined);
   // 脸看得见、胸口被桌案挡住（近景只露个头）也算没拍好，同样升机位往下拍。
   const chest = aim ? { ...aim, y: aim.y - 0.3 } : undefined;
   const chestHidden = (position: Vector3Value) => !!chest && viewport!.sightBlocked(chest, position, ignore) !== undefined;
+  // 双人全景的中心可能完全无遮挡，而两人正被沙发挡住。只采样本段起落点，同一站位不重复打射线。
+  const bodies: (Vector3Value & { height: number })[] = [];
+  if (camera.name === "分镜·双人全景" && partners.length === 2) {
+    const shot = camera.shots?.[0];
+    for (const id of partners) {
+      const object = stage.objects.find(item => item.id === id);
+      if (!object) continue;
+      const height = (measureAssetFootprint(object.asset)?.height ?? 1.75) * object.scale.y;
+      for (const time of [shot?.start ?? 0, shot?.end ?? 0]) {
+        const pose = stagePoseAt(stage, id, time);
+        if (pose && !bodies.some(p => p.x === pose.at.x && p.z === pose.at.z && p.y === pose.y && p.height === height)) bodies.push({ ...pose.at, y: pose.y, height });
+      }
+    }
+  }
+  function bodyPenalty(at: Vector3Value) {
+    const candidate = framingAt(at);
+    const { forward, right, up } = getCameraBasis(candidate);
+    const { position, focalLength } = candidate;
+    let score = 0;
+    for (const body of bodies) {
+      const x = body.x - position.x, z = body.z - position.z;
+      // 按实际焦距和画幅检查头脚，不能靠裁掉身体来解遮挡。
+      for (const y of [body.y - position.y, body.y + body.height - position.y]) {
+        const dot = (axis: Vector3Value) => axis.x * x + axis.y * y + axis.z * z;
+        const half = dot(forward) * sensor * 0.47 / focalLength;
+        if (Math.abs(dot(up)) > half || Math.abs(dot(right)) + 0.22 > half * aspect) return Infinity;
+      }
+      for (const [level, weight] of [[0.9, 8], [0.65, 4], [0.28, 2], [0.015, 1]] as const) {
+        if (viewport!.sightBlocked({ x: body.x, y: body.y + body.height * level, z: body.z }, position, ignore) !== undefined) score += weight;
+      }
+    }
+    return score;
+  }
   let best: { position: Vector3Value; hit?: number; penalty?: number; chest?: boolean } | undefined;
   // 平着每个方向都被挡（坐在公案、柜台、讲台后面的人）：像现场一样把机位升高0.45米、0.9米从上面越过去。
   // 先原方向往人跟前推（0.75倍、0.55倍距离，构图不变、景别略紧），再绕主体转方向：被前排的人、桌案挡住时推近比转成侧面好。
   const candidates = [[0, 1], [0, 0.75], [0, 0.55], ...angles.filter(degrees => degrees).map(degrees => [degrees, 1])] as [number, number][];
   search: for (const lift of [0, 0.45, 0.9]) {
-    if (best && best.hit === undefined && !best.chest) break;
+    if (!bodies.length && best && best.hit === undefined && !best.chest) break;
     for (const [degrees, scale] of candidates) {
       const a = degrees * Math.PI / 180;
       const position = { x: target.x + (dx * Math.cos(a) + dz * Math.sin(a)) * scale, y: frame.position.y + lift, z: target.z + (-dx * Math.sin(a) + dz * Math.cos(a)) * scale };
       if (degrees && originalPairSide && pairSide(position.x, position.z) !== originalPairSide) continue;
       const hit = blockedAt(position);
       if (hit === undefined) {
-        const hidden = chestHidden(position), score = penalty(position) + (hidden ? 1 : 0);
+        // 少量脚部遮挡不值得换成大侧面或大俯角。
+        const body = bodies.length ? bodyPenalty(position) + Math.abs(degrees) / 30 + lift * (2 - scale) : 0;
+        if (!Number.isFinite(body)) continue;
+        const hidden = chestHidden(position), score = body + penalty(position) + (hidden ? 1 : 0);
         if (!best || best.hit !== undefined || score < (best.penalty ?? 0)) best = { position, penalty: score, chest: hidden };
         if (score === 0) break search;
         continue;
@@ -1816,10 +1934,9 @@ function clearCoverageCamera(camera: SceneCamera, ignore: string[], partners: re
     if (keep < 0.8) return camera;
     const ratio = keep / length;
     position = { x: target.x + (position.x - target.x) * ratio, y: target.y + (position.y - target.y) * ratio, z: target.z + (position.z - target.z) * ratio };
+    if (bodies.length && !Number.isFinite(bodyPenalty(position))) return camera;
   }
-  if (position === frame.position) return camera;
-  const moved = { ...frame, position: { x: Math.round(position.x * 100) / 100, y: Math.round(position.y * 100) / 100, z: Math.round(position.z * 100) / 100 } };
-  return { ...camera, frame: moved, shots: camera.shots?.map(shot => ({ ...shot, frame: moved })) };
+  return reposition(position);
 }
 // ACT: 单人分镜的全景沿用当前视角，但当前视角看不到这个人（被楼挡住、人不在画面里）时，在他周围找一个看得见的全景机位：
 // 从当前视角的方向开始每30°试一圈，14米、9米、6米由远到近，略高于头顶俯拍24mm；都被挡就保留原样（总比乱放好）。
@@ -1867,13 +1984,13 @@ function fitCoverageWide(camera: SceneCamera, subjectId: string, keepSide?: Vect
   return { ...camera, frame: moved, shots: camera.shots?.map(shot => ({ ...shot, frame: moved, ...(shot.path ? { path: [moved.position, pushed] } : {}) })) };
 }
 /**
- * ACT: 剧本选角站位：台词里的角色（最多6个）先按名字找场景里的人；没有的新建骨骼人物（主角能做动作），
+ * ACT: 剧本选角站位：剧本里的角色（最多6个）先按名字找场景里的人；没有的新建骨骼人物（主角能做动作），
  * 两人面对面相隔1.6米横在画面中间（侧面对着当前视角，正好是双人镜头），三人以上围成半圆面向圆心；整组找一块不压陈设的空地。
  */
 const castColors = ["#b8433b", "#3f6fb5", "#d29a2e", "#4f8a4a", "#7d54a6", "#2f9aa0"];
 function castFromScript(script: string): { document: SceneDocument; ids: string[]; note: string } | undefined {
-  const speakers = extractSpeakers(script);
-  if (speakers.length < 2) return;
+  const { speakers, spread, radii } = getScriptCast(script);
+  if (!speakers.length) return;
   const people = props.modelValue.objects.filter(object => object.visible && /person/i.test(object.asset.shape ?? ""));
   const found = speakers.map(name => people.find(object => object.name === name) ?? people.find(object => object.name.includes(name) || name.includes(object.name)));
   const missing = speakers.filter((_, index) => !found[index]);
@@ -1925,16 +2042,16 @@ function castFromScript(script: string): { document: SceneDocument; ids: string[
     const back = { x: x + (x - partner.x) / away * 1.5, z: z + (z - partner.z) / away * 1.5 };
     return Math.abs(back.x) < half && Math.abs(back.z) < half && viewport.sightBlocked({ x, y: ground + 1.5, z }, { x: back.x, y: ground + 1.5, z: back.z }) === undefined;
   };
-  // 站位：两人沿画面左右排开；多人在视角背面一侧围半圆（脸朝镜头这边）。已有对手时新角色站在他身边1.6米、从画面右侧开始每30°找。
+  // 双人沿画面左右排开，走近戏预留起步距离；已有对手时从画面右侧开始每30°找。
   const count = missing.length + known.length;
-  const offsets = count === 2 ? [-0.8, 0.8].map(u => ({ x: right.x * u, z: right.z * u }))
+  const offsets = count === 1 ? [{ x: 0, z: 0 }] : count === 2 ? [-spread, spread].map(u => ({ x: right.x * u, z: right.z * u }))
     : Array.from({ length: count }, (_, index) => { const angle = Math.PI * (0.15 + 0.7 * index / (count - 1)); const radius = 1.3; return { x: right.x * Math.cos(angle) * -radius + forward.x / length * Math.sin(angle) * radius, z: right.z * Math.cos(angle) * -radius + forward.z / length * Math.sin(angle) * radius }; });
   const spots: { x: number; z: number }[] = [];
   if (known.length) {
     const base = Math.atan2(right.z, right.x);
     for (const _ of missing) {
       let spot: { x: number; z: number } | undefined;
-      for (const radius of [1.6, 2.2, 1.2, 3]) for (let step = 0; step < 12 && !spot; step++) {
+      for (const radius of radii) for (let step = 0; step < 12 && !spot; step++) {
         const angle = base + Math.ceil(step / 2) * (step % 2 ? 1 : -1) * Math.PI / 6;
         const x = anchor.x + Math.cos(angle) * radius, z = anchor.z + Math.sin(angle) * radius;
         if (standable(x, z, anchor)) spot = { x, z };
@@ -1966,7 +2083,7 @@ function castFromScript(script: string): { document: SceneDocument; ids: string[
     if (!center) return;
     for (const offset of offsets) spots.push({ x: center.x + offset.x, z: center.z + offset.z });
   }
-  const focus = known.length ? anchor : { x: spots.reduce((sum, spot) => sum + spot.x, 0) / spots.length, z: spots.reduce((sum, spot) => sum + spot.z, 0) / spots.length };
+  const focus = count === 1 ? view.position : known.length ? anchor : { x: spots.reduce((sum, spot) => sum + spot.x, 0) / spots.length, z: spots.reduce((sum, spot) => sum + spot.z, 0) / spots.length };
   const objects = [...props.modelValue.objects];
   const ids: string[] = [];
   let slot = 0;
@@ -1998,8 +2115,8 @@ const upstreamPrevis = computed(() => {
   if (!full || props.modelValue.objects.length) return "";
   const { scene: script, count } = firstScene(full);
   const speakers = extractSpeakers(script), template = matchSetTemplate(script);
-  if (speakers.length < 2 && !template) return "";
-  return `按上游剧本${count > 1 ? `第一场（共${count}场）` : ""}${template ? "搭" + template.name + "、" : ""}${speakers.length >= 2 ? "让" + speakers.join("、") + "站好位、按对白分镜" : "一键分镜"}`;
+  if (!speakers.length && !template) return "";
+  return `按上游剧本${count > 1 ? `第一场（共${count}场）` : ""}${template ? "搭" + template.name + "、" : ""}${speakers.length ? "让" + speakers.join("、") + "站好位、按动作分镜" : "一键分镜"}`;
 });
 // 粘贴剧本（没连上游时的同一条路）：搭景、选角、定日夜、分镜并打开时间轴。
 const pastedScript = ref("");
@@ -2010,20 +2127,9 @@ async function previsFromScript(text: string) {
   if (!disposed && editorPanel.value !== "life" && props.modelValue.cameras?.length) openInspector("life");
 }
 async function previsFromUpstream() {
-  const full = props.upstreamText?.trim();
-  if (!full || locked.value) return;
-  const script = firstScene(full).scene;
-  if (extractSpeakers(script).length >= 2) await coverScript(full, 1);
-  else {
-    const template = matchSetTemplate(script);
-    if (template) await applySetTemplate(template);
-    if (disposed || !props.modelValue.objects.length) return;
-    await nextTick();
-    addShotCoverage(undefined, 1);
-  }
-  if (!disposed && editorPanel.value !== "life" && props.modelValue.cameras?.length) openInspector("life");
+  await previsFromScript(props.upstreamText ?? "");
 }
-/** 多场剧本只做第一场有对白或地点的那一段；返回这一段和总场数。 */
+/** 多场剧本优先取能识别人物或地点的第一场。 */
 function firstScene(script: string) {
   const scenes = splitScenes(script);
   const real = scenes.filter(block => extractSpeakers(block).length >= 1 || matchSetTemplate(block));
@@ -2035,18 +2141,20 @@ async function coverScript(script?: string, pace?: number) {
   notice.value = "";
   if (script) {
     const { scene, count } = firstScene(script);
-    if (count > 1) { script = scene; sceneNote = t`剧本有${count}场，先做了第一场；要做别的场，把那一段粘进对白框再按对白剪辑`; }
+    script = scene;
+    if (count > 1) sceneNote = t`剧本有${count}场，先做了第一场；可在分镜面板带入其他场次`;
   }
-  const template = script && !props.modelValue.objects.length ? matchSetTemplate(script) : undefined;
+  const initialScript = !!script && !props.modelValue.objects.length;
+  const template = initialScript && script ? matchSetTemplate(script) : undefined;
   if (template) {
     await applySetTemplate(template);
     if (disposed || !props.modelValue.objects.length) return;
     await nextTick();
   }
-  addShotCoverage(script, pace);
+  addShotCoverage(template && script && !extractSpeakers(script).length ? undefined : script, pace, initialScript);
   if (template || sceneNote) notice.value = [template ? t`按剧本搭了${translate(template.name)}` : "", notice.value, sceneNote].filter(Boolean).join(translate("；"));
 }
-function addShotCoverage(script?: string, pace?: number) {
+function addShotCoverage(script?: string, pace?: number, initialScript = false) {
   if (cameraLocked.value) return;
   try {
     // 演绎还没跑过一帧时先排好期，分镜按整段走位取样才准。
@@ -2054,7 +2162,7 @@ function addShotCoverage(script?: string, pace?: number) {
     // 没选人时沿用上一次分镜的主体（“分镜·”机位跟踪的人）：换节奏、换剧本重剪时不用再选一遍。
     const previous = [...new Set((props.modelValue.cameras ?? []).filter(camera => camera.name.startsWith("分镜·")).map(camera => camera.track?.objectId).filter((id): id is string => !!id && props.modelValue.objects.some(object => object.id === id)))];
     let subjectIds = selectedObjectIds.value.length >= 2 ? [...selectedObjectIds.value] : subjectId.value ? [subjectId.value] : previous;
-    // 按剧本分镜但没选够人：按台词里的角色名找场景里同名的人，找不到的就新建骨骼人物、在画面中间面对面站好。
+    // 按剧本角色找同名人物，缺少时创建并校验落点。
     let base = props.modelValue, castNote = "";
     if (script && subjectIds.length < 2) {
       const cast = castFromScript(script);
@@ -2062,22 +2170,20 @@ function addShotCoverage(script?: string, pace?: number) {
     }
     const mood = script ? moodFromHeading(script) : undefined;
     if (mood) { base = { ...base, ...moodPatch(base, mood, true) }; castNote = [castNote, `按场次标题换成${mood.name}`].filter(Boolean).join("；"); viewport?.markWorldTimeJump(); }
-    const { cameras: all, created: raw } = applySceneCoverage(base, { view: editorFraming(), subjectIds, duration: filmDuration.value, script, pace, createId: () => crypto.randomUUID() });
+    // 首次起稿由视觉节拍定长，不让模板群演的动线锁死全片时长。
+    const { cameras: all, created: raw, staged, newIds } = applySceneCoverage(base, { view: editorFraming(), subjectIds, duration: initialScript ? undefined : filmDuration.value, script, pace, createId: () => crypto.randomUUID(), resolveMoves: clearExitPaths });
+    if (staged) base = { ...base, ...staged };
     // 中景、近景、过肩被墙、柱子、别的人挡住时，沿视线把机位推到遮挡物前面（全景沿用当前视角，不动）。
     const subjects = [...new Set([...subjectIds, ...raw.flatMap(camera => camera.track?.objectId ? [camera.track.objectId] : [])])];
     // 过肩机位排除两个人（前景肩膀本来就要入画）；其他机位只排除自己拍的那个人，别的主体挡脸也算遮挡。
     const single = subjectIds.length === 1 ? subjectIds[0] : subjectIds.length ? undefined : raw.find(camera => camera.track?.objectId)?.track?.objectId;
     const mediumAt = raw.find(camera => camera.name.includes("中景"))?.frame.position;
-    const created = raw.map(camera => single ? fitCoverageWide(camera, single, mediumAt) : camera).map(camera => clearCoverageCamera(camera, /过肩|全景|双人/.test(camera.name) ? subjects : camera.track?.objectId ? [camera.track.objectId] : [], subjects));
+    const created = raw.map(camera => single ? fitCoverageWide(camera, single, mediumAt) : camera).map(camera => clearCoverageCamera(camera, /过肩|全景|双人/.test(camera.name) ? subjects : camera.track?.objectId ? [camera.track.objectId] : [], subjects, base));
     const cameras = [...all.filter(camera => !raw.includes(camera)), ...created];
     const walls = addWildWalls(base, created);
     if (walls.count) castNote = [castNote, `反打对着三壁景敞开的一面，在主体身后推了${walls.count}块活动墙`].filter(Boolean).join("；");
     base = walls.document;
-    const spoken = script ? withTalkClips(base, created) : undefined;
-    // 剧本动作行里的走位（走到某人面前、离开）并进台词轨道。
-    const staged = script ? withStageMoves({ ...base, ...(spoken ?? {}) }, created, script) : undefined;
-    const talking = staged ? clearExitPaths(staged) : spoken;
-    commit({ ...base, ...(talking ?? {}), cameras, time: mood && base.time ? { ...base.time, paused: true } : { ...(viewport?.getWorldTime() ?? worldTime.value), paused: true } });
+    commit({ ...base, cameras, time: mood && base.time ? { ...base.time, paused: true } : { ...(viewport?.getWorldTime() ?? worldTime.value), paused: true } });
     cancelCameraGesture(); cancelPerformanceRoute();
     focusCamera(created[0]!.id, created[0]!.shots?.[0]?.id);
     if (castNote) notice.value = castNote;
@@ -2087,7 +2193,7 @@ function addShotCoverage(script?: string, pace?: number) {
       await viewport?.whenReady();
       if (disposed) return;
       viewport?.settleClock();
-      const dropped = staged ? dropBlockedStageMoves() : "";
+      const dropped = newIds.size ? dropBlockedStageMoves(newIds) : "";
       seekFilm(0);
       if (dropped) notice.value = [notice.value, dropped].filter(Boolean).join(translate("；"));
     });
@@ -2097,9 +2203,9 @@ function addShotCoverage(script?: string, pace?: number) {
  * 剧本走位落地前按射线校正（纯数据算不出整块布景里的家具）：
  * 走近——以对方为中心、在原方向±30°、±60°、±90°和1.6/1.3/2米里挑一个脚下是地面、一路腰部（0.5米）胸口（1.2米）都不碰东西的落点；
  * 离开——先背对对手，不通再转±45°、±90°、±135°、180°，4米不通缩到2.5米，落点同样要是地面。
- * 都找不到就不走这一段（留着走不到的动线会让整条台词轨道卡住，连说话动作都不播）。前一段改了终点，后一段从新位置起步。
+ * 都找不到就不走这一段（留着走不到的动线会让整条走位轨道卡住）。前一段改了终点，后一段从新位置起步。
  */
-function clearExitPaths<T extends Pick<SceneDocument, "life">>(patch: T): T {
+function clearExitPaths<T extends Pick<SceneDocument, "life">>(patch: T, newIds: ReadonlySet<string>): T {
   const tracks = patch.life?.tracks;
   if (!viewport || !tracks?.length) return patch;
   const people = props.modelValue.objects.filter(object => /person/i.test(object.asset.shape ?? "")).map(object => object.id);
@@ -2110,7 +2216,7 @@ function clearExitPaths<T extends Pick<SceneDocument, "life">>(patch: T): T {
   const floorAt = (point: Point) => { const hit = viewport!.sightBlocked({ x: point[0], y: point[1] + 1.8, z: point[2] }, { x: point[0], y: point[1] - 0.3, z: point[2] }, people); return hit === undefined || point[1] + 1.8 - hit <= point[1] + 0.15; };
   let changed = false;
   const next = tracks.map(track => {
-    if (!track.name?.startsWith("台词·") || !track.clips?.some(clip => clip.kind === "move")) return track;
+    if (!newIds.has(track.id) || !track.clips?.some(clip => clip.kind === "move")) return track;
     let at: Point | undefined;
     const clips = [...track.clips].sort((a, b) => a.start - b.start).flatMap(clip => {
       if (clip.kind !== "move" || (clip.name !== "离开" && clip.name !== "走近")) return [clip];
@@ -2133,7 +2239,7 @@ function clearExitPaths<T extends Pick<SceneDocument, "life">>(patch: T): T {
       at = pick;
       if (pick === candidates[0] && from === clip.points[0]) return [clip];
       changed = true;
-      const seconds = round(Math.max(0.5, Math.hypot(pick[0] - from[0], pick[2] - from[2]) / speed));
+      const seconds = Math.min(clip.sourceDuration, round(Math.max(0.5, Math.hypot(pick[0] - from[0], pick[2] - from[2]) / speed)));
       return [{ ...clip, sourceDuration: seconds, sourceOut: seconds, points: [from, pick] as typeof clip.points }];
     });
     return { ...track, clips };
@@ -2141,15 +2247,15 @@ function clearExitPaths<T extends Pick<SceneDocument, "life">>(patch: T): T {
   return changed ? { ...patch, life: { ...patch.life!, tracks: next } } : patch;
 }
 /**
- * 剧本走位落地后试播到结尾：哪条台词轨道报“走不通”（人站在导航网格收缩掉的桌边、柜前，起步就接不上），
- * 就去掉它的剧本走位、保住说话动作，返回提示让用户在演绎里拖动路线；走得通的照常留着。并进上一步撤销。
+ * 剧本走位落地后试播到结尾：本轮哪条走位轨道报“走不通”（人站在导航网格收缩掉的桌边、柜前，起步就接不上），
+ * 就去掉它的剧本走位、保留其他动作，返回提示让用户在演绎里拖动路线；走得通的照常留着。并进上一步撤销。
  */
-function dropBlockedStageMoves() {
+function dropBlockedStageMoves(newIds: ReadonlySet<string>) {
   const range = viewport?.getFilmRange();
   const life = props.modelValue.life;
   if (!viewport || !range || !life?.tracks?.length) return "";
   const isStage = (clip: NonNullable<PerformanceTrack["clips"]>[number]) => clip.kind === "move" && (clip.name === "走近" || clip.name === "离开");
-  const staged = life.tracks.filter(track => track.name?.startsWith("台词·") && track.clips?.some(isStage));
+  const staged = life.tracks.filter(track => newIds.has(track.id) && track.clips?.some(isStage));
   if (!staged.length) return "";
   const original = viewport.getWorldSeconds();
   viewport.seekPerformance(range.end - 0.05, "start"); viewport.seekPerformance(range.end - 0.05, "end");
@@ -2158,7 +2264,7 @@ function dropBlockedStageMoves() {
   const stuck = staged.filter(track => blocked.has(track.id));
   if (!stuck.length) return "";
   commit({ ...props.modelValue, life: { ...life, tracks: life.tracks.map(track => stuck.includes(track) ? { ...track, clips: track.clips!.filter(clip => !isStage(clip)) } : track) } }, false);
-  return t`${stuck.map(track => track.name!.replace(/^台词·/, "")).join(translate("、"))}的剧本走位在这里接不上导航（站在桌边柜前，或这件整块布景的地面没有导航网格），已去掉，可在演绎里拖动路线`;
+  return t`${stuck.map(track => track.name?.replace(/^走位·/, "") ?? track.objectId).join(translate("、"))}的剧本走位在这里接不上导航（站在桌边柜前，或这件整块布景的地面没有导航网格），已去掉，可在演绎里拖动路线`;
 }
 /** 已落地的“分镜·”机位（Agent 生成的）补遮挡避让和活动墙，并进上一步撤销。 */
 function refineCoverageCameras(ids: readonly string[]) {
@@ -2304,7 +2410,7 @@ async function captureProgramShot(index: number, segment: { start: number; end: 
 }
 // ACT: 勾选式导出（右上角导出面板、外部总Agent的editorExport共用）：每镜的分镜图、场景四视图、白模视频，整场的场景微缩图、分镜脚本、预演小样、镜头表、剪辑表，一次导出。
 // 画布里图片、视频、脚本按镜分行建成节点（镜头表、剪辑表照常下载）；独立打开或点“下载”时打成一个ZIP（只有一个文件就直接下载）。
-// 视频每帧只渲染一次：白模片段拿干净画面，预演小样叠字幕（exportRender.ts）。
+// 白模片段与预演小样共用干净画面，不叠加字幕。
 // 不卡：整次导出用视口的批量截图（每张截完不重画编辑器视口），每约30毫秒让出一次主线程；视口上盖一张进度卡（正在导出的画面、进度条、剩余时间、停止）。
 const previsMaxSeconds = maxFilmSeconds;
 // 分好镜还没导出过时，导出按钮呼吸提示；导出任何一种后停止。
@@ -2349,7 +2455,7 @@ function sanitizeCameraFilename(name: string, index: number) {
   return name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "-").trim().slice(0, 60) || `机位${index + 1}`;
 }
 type ExportDestination = "canvas" | "assets" | "files";
-async function runExport(destination: ExportDestination, longEdge = 1280, mode: ExportVideoMode = effectiveExportMode.value): Promise<{ nodes?: number; fileCount: number } | undefined> {
+async function runExport(destination: ExportDestination, longEdge = 1280, mode: ExportVideoMode = effectiveExportMode.value, shotNumber?: number): Promise<{ nodes?: number; fileCount: number } | undefined> {
   if (locked.value || !viewport) return;
   exportHint.value = false;
   const target = destination === "canvas" ? props.exportCanvas : undefined;
@@ -2359,12 +2465,21 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
     fail(new Error("当前多机位尚未排好 LIVE 切镜镜头段，请先一键分镜/导播切镜，或切换为“各机位视频”导出"));
     return;
   }
-  const range = viewport.getFilmRange();
+  let shots: ExportShot[] = [];
+  if (mode === "shots") {
+    try {
+      shots = getExportShots(cameras, shotNumber);
+      if (!shots.length) throw new Error("请先在启用的机位上添加镜头");
+      viewport.settleClock();
+    } catch (error) { fail(error); return; }
+  }
+  const range = mode === "program" ? viewport.getFilmRange() : viewport.getFullFilmRange();
   if (!range) { fail(new Error("无法确定预演时长，请先添加机位")); return; }
   const duration = Math.max(0.2, range.end - range.start);
   if (duration > previsMaxSeconds) { fail(new Error(`预演时长 ${Math.round(duration)} 秒，白模预演最长支持 ${previsMaxSeconds} 秒，请先缩短演绎或镜头时长`)); return; }
   // 存素材库：渲染前先选好位置和名称，取消就不导出，免得渲染完才问。
-  let assetFolder = `${mode === "program" ? "白模成片" : "机位视频"}${fileSceneName()}-${exportStamp()}`;
+  const videoName = { program: "白模成片", cameras: "机位视频", shots: "逐镜全片" }[mode];
+  let assetFolder = `${videoName}${fileSceneName()}-${exportStamp()}`;
   if (destination === "assets" && props.chooseAssetFolder) {
     const chosen = await props.chooseAssetFolder(assetFolder);
     if (!chosen || disposed || locked.value || !viewport) return;
@@ -2375,9 +2490,9 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
   const original = view.getWorldSeconds();
   const controller = exportController = new AbortController();
   const signal = AbortSignal.any([operationController.signal, controller.signal]);
-  const framesPerStream = Math.max(1, Math.round(duration * previsFps));
-  const totalFrames = mode === "program" ? framesPerStream : framesPerStream * cameras.length;
-  const total = totalFrames + (mode === "program" ? 1 : cameras.length * 0.5);
+  const framesPerStream = mode === "program" ? Math.max(1, Math.round(duration * previsFps)) : getFullFilmFrameCount(duration);
+  const streamCount = mode === "program" ? 1 : mode === "shots" ? shots.length : cameras.length;
+  const total = framesPerStream * streamCount + (mode === "program" ? 1 : streamCount * 0.5);
   exportState = { phase: "准备", done: 0, total, startedAt: performance.now() };
   exportProgress.value = { ...exportState };
   const fit = Math.min(288 / filmAspect, 162);
@@ -2409,6 +2524,24 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
       const filename = `白模成片${sceneName}-${stamp}.${video.extension}`;
       const file = new File([video.blob], filename, { type: video.mimeType });
       items = [{ path: filename, file, label: `白模成片 · ${durationText}秒` }];
+    } else if (mode === "shots") {
+      const rendered = await renderShotVideos(view, shots, range, {
+        longEdge: width,
+        signal,
+        step: async (frame, index, count) => {
+          showExportPreview(frame);
+          advanceExport(t`第 ${shots[index]!.shotNumber} 镜 · ${index + 1}/${count}`);
+          await slice();
+        },
+      });
+      if (!rendered.length) throw new Error("没有可导出的镜头");
+      items = rendered.map(entry => {
+        const { video } = entry;
+        const name = getShotVideoName(entry);
+        const filename = rendered.length === 1 ? `${name}${sceneName}-${stamp}.${video.extension}` : `${name}.${video.extension}`;
+        const file = new File([video.blob], filename, { type: video.mimeType });
+        return { path: filename, file, label: `${name} · ${durationText}秒` };
+      });
     } else {
       const rendered = await renderCameraVideos(view, cameras, range, {
         longEdge: width,
@@ -2432,6 +2565,7 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
     view.endCaptureBatch();
     view.seekPerformance(original, "start"); view.seekPerformance(original, "end");
     const single = items.length === 1;
+    const videoSummary = mode === "shots" ? t`${items.length} 条逐镜全片` : t`${items.length} 个机位视频`;
     if (target) {
       advanceExport("在画布上建节点", 0);
       const nodes = await target.deliver(
@@ -2441,7 +2575,7 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
       );
       notice.value = mode === "program"
         ? translate("已导出白模成片到画布")
-        : t`已导出 ${items.length} 个机位视频到画布（${nodes} 个节点）`;
+        : t`已导出 ${videoSummary}到画布（${nodes} 个节点）`;
       return { nodes, fileCount: 0 };
     }
     const megabytes = (items.reduce((sum, entry) => sum + entry.file.size, 0) / 1048576).toFixed(1);
@@ -2450,21 +2584,21 @@ async function runExport(destination: ExportDestination, longEdge = 1280, mode: 
       const folder = await props.exportAssets(assetFolder, items.map(({ path, file }) => ({ path, file })), signal);
       notice.value = mode === "program"
         ? t`已存进素材库“${folder}”：白模成片 · ${megabytes} MB`
-        : t`已存进素材库“${folder}”：${items.length} 个机位视频 · ${megabytes} MB`;
+        : t`已存进素材库“${folder}”：${videoSummary} · ${megabytes} MB`;
       return { fileCount: items.length };
     }
-    // 外部总 Agent：每个视频单独存进工作区；浏览器下载单条直接下视频，多机位平铺打包为 ZIP。
+    // 外部总 Agent：每个视频单独存进工作区；浏览器下载单条直接下视频，多条平铺打包为 ZIP。
     if (fileSink) for (const entry of items) deliverFile(entry.file);
     else if (single) deliverFile(items[0]!.file);
     else {
       advanceExport("打包", 0);
-      deliverFile(new File([await createZip(items.map(({ path, file }) => ({ path, file })), date, () => advanceExport("打包", 0.5))], `机位视频${sceneName}-${stamp}.zip`, { type: "application/zip" }));
+      deliverFile(new File([await createZip(items.map(({ path, file }) => ({ path, file })), date, () => advanceExport("打包", 0.5))], `${videoName}${sceneName}-${stamp}.zip`, { type: "application/zip" }));
     }
     notice.value = single
       ? t`已导出 ${items[0]!.file.name} · ${megabytes} MB`
       : fileSink
-        ? t`已导出 ${items.length} 个机位视频 · ${megabytes} MB`
-        : t`已导出 ${items.length} 个机位视频（ZIP） · ${megabytes} MB`;
+        ? t`已导出 ${videoSummary} · ${megabytes} MB`
+        : t`已导出 ${videoSummary}（ZIP） · ${megabytes} MB`;
     return { fileCount: items.length };
   } catch (error) { if (!disposed) fail(error); return undefined; }
   finally {
@@ -2547,63 +2681,13 @@ async function createCameraShot(id: string, start: number, end: number) {
   await nextTick();
   if (!disposed && selectedShotId.value === shot.id) seekFilm(shot.start);
 }
-// ACT: 一键拉长台词说不完的镜头：每个太短的镜头拉到台词需要的时长（多留0.2秒），它后面所有机位的镜头整体往后推同样的时长（波纹剪辑），台词动作跟着重排；一次提交。
-function fixLineTiming() {
-  if (cameraLocked.value) return;
-  try {
-    const scene = latestScene();
-    const cameras = scene.cameras ?? [];
-    const all = cameras.flatMap(camera => camera.shots ?? []);
-    // 每个太短的镜头：拉到台词需要的时长；只有拉长后压到下一个镜头时才把后面整体推后（推压到的那部分），原来就有空档的不推。
-    const longer = new Map<string, number>();
-    const pushes = all.flatMap(shot => {
-      const seconds = lineOverrun({ start: shot.start, end: shot.end, shot });
-      if (!seconds) return [];
-      const end = shot.start + seconds + 0.2;
-      longer.set(shot.id, end);
-      const nextStart = Math.min(Infinity, ...all.filter(other => other !== shot && other.start >= shot.end - 0.001).map(other => other.start));
-      return [{ at: shot.end, delta: Number.isFinite(nextStart) ? Math.max(0, roundTime(end - nextStart)) : 0 }];
-    }).sort((a, b) => a.at - b.at);
-    if (!longer.size) return;
-    const shiftAt = (time: number) => pushes.reduce((sum, push) => push.at <= time + 0.001 ? sum + push.delta : sum, 0);
-    let truncated = false;
-    const next = cameras.map(camera => {
-      if (!camera.shots?.length) return camera;
-      const shots = camera.shots.flatMap(shot => {
-        const start = roundTime(shot.start + shiftAt(shot.start));
-        const stretched = longer.get(shot.id);
-        const rawEnd = stretched ? roundTime(stretched + shiftAt(shot.start)) : roundTime(shot.end + shiftAt(shot.end));
-        if (start >= maxFilmSeconds - minShotSeconds) { truncated = true; return []; }
-        const end = Math.min(maxFilmSeconds, rawEnd);
-        if (rawEnd > maxFilmSeconds + 1e-6) truncated = true;
-        return end - start >= minShotSeconds - 1e-6 ? [{ ...shot, start, end }] : [];
-      });
-      return cameraTrackSchema.parse({ ...camera, shots });
-    });
-    const talking = withTalkClips({ ...scene, cameras: next }, next.filter(camera => camera.name.startsWith("分镜·")));
-    commit({ ...scene, cameras: next, ...(talking ?? {}) });
-    const pushed = pushes.reduce((sum, push) => sum + push.delta, 0);
-    notice.value = truncated
-      ? t`已按白模预演 ${maxFilmSeconds} 秒上限拉长台词镜头，超出部分已截断`
-      : pushed > 0.05 ? t`拉长了 ${longer.size} 个镜头，后面的镜头整体往后推了 ${pushed.toFixed(1)} 秒` : t`拉长了 ${longer.size} 个镜头（后面原本有空档，不用推）`;
-  } catch (error) { fail(error); }
-}
 function changeCameraShot(id: string, shotId: string, start: number, end: number) {
   const camera = getStoredCamera(id);
   if (!camera?.shots) return;
   const clampedStart = roundTime(Math.max(0, Math.min(maxFilmSeconds - minShotSeconds, start)));
   const clampedEnd = roundTime(Math.min(maxFilmSeconds, Math.max(clampedStart + minShotSeconds, end)));
   const next = { ...camera, shots: camera.shots.map(shot => shot.id === shotId ? { ...shot, start: clampedStart, end: clampedEnd } : shot).sort((a, b) => a.start - b.start) };
-  const scene = latestScene();
-  // ACT: 拖动“分镜·”镜头段改了台词的起止时，台词动作（交谈、晃动）按新切点一起重排，说话的动作不和画面错开；同一次提交。
-  if (!camera.name.startsWith("分镜·") || !(scene.life?.tracks ?? []).some(track => track.name?.startsWith("台词·"))) { changeCamera(next); return; }
-  if (cameraLocked.value) return;
-  try {
-    const parsed = cameraTrackSchema.parse(next);
-    const cameras = (scene.cameras ?? []).map(entry => entry.id === parsed.id ? parsed : entry);
-    const talking = withTalkClips({ ...scene, cameras }, cameras.filter(entry => entry.name.startsWith("分镜·")));
-    commit({ ...scene, cameras, ...(talking ?? {}) });
-  } catch (error) { fail(error); }
+  changeCamera(next);
 }
 function removeCameraShot(id: string, shotId: string) {
   const camera = getStoredCamera(id);
@@ -2624,6 +2708,92 @@ function ensureCameraSelection() {
 function pausePlayback() {
   if (timelineRunning.value) commitPlayback({ ...(viewport?.getWorldTime() ?? worldTime.value), paused: true }, false);
 }
+function setSingleMonitor(enabled: boolean) {
+  if (cameraLocked.value || !viewport) return;
+  if (enabled) {
+    const camera = monitorCamera.value;
+    if (!camera || camera.enabled === false) return fail(new Error("请先启用要监看的机位"));
+    selectCameraFromViewport(camera.id, settingsShot.value?.id);
+  }
+  singleMonitor.value = enabled;
+}
+function updateManualFraming(framing: CameraFraming) {
+  if (manualRecording.value) manualFraming.value = framing;
+}
+function cancelRecording() {
+  if (recordingFrame) cancelAnimationFrame(recordingFrame);
+  recordingFrame = 0;
+  recordingTarget.value = undefined;
+  manualFraming.value = undefined;
+  recordingSettings.value = undefined;
+  recordingTime.value = 0;
+  viewport?.endCameraRecording();
+}
+function saveRecording(recording: NonNullable<CameraShot["recording"]>) {
+  const target = recordingTarget.value;
+  if (!target) return;
+  const take = { ...recordingSettings.value, frame: toFraming(recording[0]!), recording };
+  cancelRecording();
+  const camera = getStoredCamera(target.cameraId);
+  if (!camera || camera.enabled === false || (target.shotId && !getCameraShot(camera, target.shotId))) throw new Error("手拍镜头已变更，未覆盖原轨迹");
+  const id = target.shotId || crypto.randomUUID();
+  const next = target.shotId ? updateCameraTake(camera, id, () => take)
+    : insertCameraShot(camera, { ...take, id, start: 0, end: target.duration });
+  if (!changeCamera(next)) return;
+  void nextTick(() => { if (!disposed) selectCameraFromViewport(camera.id, id); });
+  notice.value = t`已保存${camera.name}的全片手拍轨迹`;
+}
+async function startRecording() {
+  // 取景窗会先结束普通手势，等最后一笔取景提交再在片头取起幅。
+  await nextTick();
+  const camera = monitorCamera.value;
+  if (!viewport || disposed || !camera || cameraLocked.value || timelineSeeking.value || !viewfinderVisible.value) return;
+  if (aiController.value || aiPreviewDocument.value) return fail(new Error("请等待 AI 完成场景编辑后再手拍"));
+  const shotId = settingsShot.value?.id ?? "";
+  const { shake, shakeRate } = viewfinderSettings.value;
+  const settings = { style: viewfinderStyle.value, heightMode: viewfinderHeightMode.value, shake, shakeRate };
+  cancelCameraGesture();
+  trackPicking.value = false;
+  try {
+    const frame = viewport.beginCameraRecording(camera.id, shotId);
+    const range = viewport.getFullFilmRange();
+    if (!range) throw new Error("没有可手拍的时间范围");
+    const duration = Math.min(maxFilmSeconds, Math.max(minShotSeconds, range.end - range.start));
+    const target = { cameraId: camera.id, shotId, duration };
+    recordingSettings.value = settings;
+    recordingTarget.value = target;
+    updateManualFraming(frame);
+    const total = getFullFilmFrameCount(duration);
+    let previous = { ...frame, time: 0 };
+    const recording = [previous];
+    const started = performance.now();
+    function tick() {
+      if (recordingTarget.value !== target) return;
+      try {
+        if (!viewport?.isCameraRecording() || !manualFraming.value || !viewfinderVisible.value || busy.value || props.saving || aiController.value) {
+          throw new Error("手拍已中止，原镜头未修改");
+        }
+        const time = Math.min(duration, (performance.now() - started) / 1000);
+        const pose = manualFraming.value;
+        viewport.setRecordingPose(pose, time, recordingSettings.value);
+        recordingTime.value = time;
+        // 预览跟随屏幕刷新，存档与导出共用 24fps 时刻。掉帧时在相邻原始姿态间插值，不烘入风格。
+        const current = { ...pose, time };
+        while (recording.length < total && recording.length / previsFps <= time) {
+          const at = recording.length / previsFps;
+          const sample = sampleCameraTake({ frame, recording: [previous, current] }, 0, at);
+          recording.push({ ...sample, time: at });
+        }
+        previous = current;
+        if (time === duration) {
+          recording.push(current);
+          saveRecording(recording);
+        } else recordingFrame = requestAnimationFrame(tick);
+      } catch (error) { cancelRecording(); fail(error); }
+    }
+    recordingFrame = requestAnimationFrame(tick);
+  } catch (error) { cancelRecording(); fail(error); }
+}
 function beginCameraGesture() {
   const camera = ensureCameraSelection();
   if (!camera) return;
@@ -2634,8 +2804,8 @@ function beginCameraGesture() {
 }
 function moveCameraGesture(delta: ViewfinderDelta) {
   const gesture = cameraGesture.value;
-  if (!gesture || gesture.committed) return;
-  let framing = gesture.framing;
+  let framing = manualRecording.value ? manualFraming.value : gesture?.framing;
+  if (!framing || (!manualRecording.value && gesture?.committed)) return;
   if (delta.kind === "look") framing = lookCamera(framing, delta.yaw, delta.pitch);
   else if (delta.kind === "zoom") framing = zoomCamera(framing, delta.factor);
   else if (delta.kind === "fly") framing = flyCamera(framing, delta.forward, delta.right, delta.lift);
@@ -2645,7 +2815,8 @@ function moveCameraGesture(delta: ViewfinderDelta) {
     const height = 2 * getCameraBasis(framing).distance * Math.tan(getCameraFov(framing.focalLength) * Math.PI / 360);
     framing = moveCamera(framing, delta.right * height, delta.up * height);
   } else return;
-  cameraGesture.value = { ...gesture, framing };
+  if (manualRecording.value) return updateManualFraming(framing);
+  if (gesture) cameraGesture.value = { ...gesture, framing };
   applyCameraPose();
 }
 // ACT: 手一松就把这次调整整体写进这段镜头（轨迹、注视点、焦距一起挪），不用另按保存。
@@ -2746,16 +2917,97 @@ function setTrackingSettings(patch: { smooth?: number; deadzone?: number; limit?
     return track;
   }, live);
 }
-/** 这段镜头的手持感（晃动、节奏）。 */
-/** 这段镜头的手持感（晃动、节奏）、结束焦距与希区柯克变焦。 */
-function setShotFeel(patch: { shake?: number; shakeRate?: number; easing?: "smooth" | "linear" }, live = false) {
+type CameraSettings = Pick<CameraTake, "heightMode" | "style" | "shake" | "shakeRate">;
+const settingsShot = computed(() => {
+  const camera = monitorCamera.value;
+  return editTake.value ?? (camera && getContinuousCameraShot(camera, filmTime.value)?.shot);
+});
+// 纯机位没有镜头段字段；手拍过程中也只改草稿，不把设置写回被替换的镜头。
+const pendingCameraSettings = shallowRef<CameraSettings>({});
+const recordingSettings = shallowRef<CameraSettings>();
+const viewfinderSettings = computed(() => recordingSettings.value ?? settingsShot.value ?? pendingCameraSettings.value);
+const viewfinderHeightMode = computed(() => viewfinderSettings.value.heightMode ?? "target");
+const viewfinderStyle = computed(() => viewfinderSettings.value.style ?? (settingsShot.value?.shake ? "handheld" : "standard"));
+function setCameraHeightMode(mode: NonNullable<CameraTake["heightMode"]>) {
+  setShotFeel({ heightMode: mode });
+}
+function setCameraStyle(style: NonNullable<CameraTake["style"]>) {
+  setShotFeel({ style });
+}
+function setShotFeel(patch: CameraSettings & Pick<CameraTake, "easing">, live = false) {
   const camera = monitorCamera.value && getStoredCamera(monitorCamera.value.id);
-  const shotId = editShotId.value;
-  if (!camera || !shotId || cameraLocked.value) return;
+  if (!camera || (cameraLocked.value && !manualRecording.value)) return;
+  const shake = patch.shake ?? viewfinderSettings.value.shake;
+  if (patch.style === "standard") patch = { ...patch, shake: 0 };
+  else if (patch.style && !shake) patch = { ...patch, shake: 0.35 };
+  else if (patch.shake && viewfinderStyle.value === "standard") patch = { ...patch, style: "handheld" };
+  const shotId = settingsShot.value?.id;
+  if (manualRecording.value || !shotId) {
+    const settings = manualRecording.value ? recordingSettings : pendingCameraSettings;
+    settings.value = { ...settings.value, ...patch };
+    return;
+  }
   changeCameraLive(updateCameraTake(camera, shotId, take => {
     const next: CameraTake = { ...take, ...patch };
     if (next.easing === "smooth") delete next.easing;
     return next;
+  }), live);
+}
+
+function roundHeight(value: number) { return Math.round(value * 100) / 100; }
+function cameraGround(point: PathPoint) {
+  return viewport?.groundHeightAt(point.x, point.z) ?? getTerrainHeight(props.modelValue.terrain, point.x, point.z);
+}
+function shotHeightAt(camera: SceneCamera, shot: CameraShot, time: number) {
+  const height = getTakeHeight(shot, (time - shot.start) / (shot.end - shot.start));
+  if (height !== undefined) return height;
+  const { position } = sampleSceneCamera({ ...camera, shots: [shot] }, time, track => viewport?.getSubjectPosition(track));
+  return position.y - cameraGround(position);
+}
+function withCameraHeight(pose: CameraFraming, height: number, mode: CameraTake["heightMode"]): CameraFraming {
+  const { position, target } = pose;
+  const y = cameraGround(position) + height;
+  const moveTarget = mode === "direction" || Math.hypot(target.x - position.x, target.y - y, target.z - position.z) <= 0.000001;
+  return { ...pose, position: { ...position, y }, target: moveTarget ? { ...target, y: target.y + (y - position.y) } : target };
+}
+const viewfinderHeight = computed(() => {
+  const camera = monitorCamera.value, shot = settingsShot.value;
+  if (!manualRecording.value && camera && shot) {
+    return anchorEditor.value?.height ?? keyEditor.value?.values.height ?? roundHeight(shotHeightAt(camera, shot, filmTime.value));
+  }
+  const position = (manualRecording.value ? manualFraming.value : monitorFraming.value)?.position;
+  return position ? roundHeight(position.y - cameraGround(position)) : 1.6;
+});
+function setCameraHeight(meters: number, live: boolean) {
+  if (!Number.isFinite(meters)) return;
+  const height = roundHeight(meters);
+  if (manualRecording.value) {
+    if (manualFraming.value) updateManualFraming(withCameraHeight(manualFraming.value, height, viewfinderHeightMode.value));
+    return;
+  }
+  if (cameraLocked.value) return;
+  if (anchorEditor.value) return updateCameraAnchor({ height }, live);
+  if (keyEditor.value) return updateShotKey({ height }, live);
+  const camera = monitorCamera.value && getStoredCamera(monitorCamera.value.id);
+  if (!camera) return;
+  const shot = getCameraShot(camera, settingsShot.value?.id);
+  if (!shot) {
+    changeCameraLive({ ...camera, frame: withCameraHeight(camera.frame, height, viewfinderHeightMode.value) }, live);
+    return;
+  }
+  const time = filmTime.value;
+  changeCameraLive(updateCameraTake(camera, shot.id, take => {
+    if (take.recording?.length) {
+      // 手拍已记录每帧的位置；按全片秒取未叠风格的画面，整轨只平移这一次的高度差。
+      const pose = sampleSceneCamera({ ...camera, shots: [shot] }, time);
+      return reframeCameraTake(take, pose, withCameraHeight(pose, height, take.heightMode));
+    }
+    if (!take.keys?.some(key => key.height !== undefined)) return { ...take, height };
+    const delta = height - shotHeightAt(camera, shot, time);
+    return {
+      ...take, height: take.height === undefined ? undefined : take.height + delta,
+      keys: take.keys.map(key => key.height === undefined ? key : { ...key, height: key.height + delta }),
+    };
   }), live);
 }
 
@@ -2788,18 +3040,38 @@ function anchorTarget() {
   const anchor = cameraAnchor.value;
   const camera = anchor && getStoredCamera(anchor.id);
   const shot = camera && getCameraShot(camera, anchor!.shotId);
-  if (!anchor || !camera || !shot?.path) return undefined;
-  const anchors = shot.path.length > 24 ? toPathAnchors(shot.path) : shot.path;
-  return anchor.index < anchors.length ? { camera, shot, anchors, index: anchor.index } : undefined;
+  if (!anchor || !camera || !shot?.path || shot.recording?.length) return undefined;
+  // 密集旧轨迹只精简显示的锚点，机高关键帧仍对齐原轨迹的采样时刻。
+  const path = shot.path;
+  const reduced = path.length > 24 ? toPathAnchors(path.map((point, index) => ({ ...point, index }))) : undefined;
+  const anchors = reduced?.map(point => path[point.index]!) ?? path;
+  if (!anchors[anchor.index]) return undefined;
+  const pathIndex = reduced?.[anchor.index]?.index ?? anchor.index;
+  const at = getTakeHeight(shot, 0) === undefined ? undefined : anchorTime(path, pathIndex, shot.easing);
+  return { camera, shot, anchors, index: anchor.index, at };
+}
+// 机高曲线按时间插值，锚点则按弧长分布；把锚点处的弧长比例反解回缓动前的镜头进度。
+function anchorTime(anchors: PathPoint[], index: number, easing: CameraTake["easing"]) {
+  if (!index) return 0;
+  if (index === anchors.length - 1) return 1;
+  const curve = getPathCurve(anchors);
+  const end = curve === anchors ? index : index * curveSteps;
+  let distance = 0;
+  for (let i = 1; i <= end; i++) {
+    const a = curve[i - 1]!, b = curve[i]!;
+    distance += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+  }
+  const amount = Math.min(1, distance / Math.max(0.000001, getPathLength(anchors)));
+  return easing === "linear" ? amount : 0.5 - Math.sin(Math.asin(1 - 2 * amount) / 3);
 }
 const anchorEditor = computed(() => {
   const target = anchorTarget();
   if (!target || editorPanel.value !== "life" || filmPreview.value) return undefined;
   const point = target.anchors[target.index]!;
-  const ground = viewport?.groundHeightAt(point.x, point.z) ?? 0;
+  const height = target.at === undefined ? undefined : getTakeHeight(target.shot, target.at);
   return {
     key: target.camera.id + ":" + target.shot.id + ":" + target.index, name: target.camera.name, color: cameraColor(target.camera.id), index: target.index, total: target.anchors.length,
-    height: point.y - ground,
+    height: roundHeight(height ?? point.y - cameraGround(point)),
   };
 });
 const anchorEditorStyle = computed(() => {
@@ -2819,13 +3091,18 @@ function writeAnchors(target: NonNullable<ReturnType<typeof anchorTarget>>, anch
 }
 function updateCameraAnchor(patch: { height?: number }, live: boolean) {
   const target = anchorTarget();
-  if (!target || cameraLocked.value) return;
-  const anchors = target.anchors.map((point, index) => {
-    if (index !== target.index) return point;
-    const next: PathPoint = { ...point };
-    if (patch.height !== undefined) next.y = (viewport?.groundHeightAt(point.x, point.z) ?? 0) + patch.height;
-    return next;
-  });
+  if (!target || cameraLocked.value || patch.height === undefined || !Number.isFinite(patch.height)) return;
+  const height = roundHeight(patch.height);
+  const { camera, shot, at } = target;
+  // 有定高或机高关键点时，单改路径 Y 会被覆盖。只改该时刻的高度，不挪路径导致锚点时刻漂移。
+  if (at !== undefined) {
+    const key = shot.keys?.find(item => Math.abs(item.at - at) < 0.0001);
+    if (!key && (shot.keys?.length ?? 0) >= 64) { notice.value = translate("一段镜头最多64个关键点"); return; }
+    writeShotKeys(camera.id, shot.id, keys => key ? keys.map(item => item.id === key.id ? { ...item, height } : item)
+      : [...keys, { id: crypto.randomUUID(), at, ...roundKey(getShotKeyValues(shot, at)), height }], live);
+    return;
+  }
+  const anchors = target.anchors.map((point, index) => index === target.index ? { ...point, y: cameraGround(point) + height } : point);
   writeAnchors(target, anchors, live);
 }
 function removeCameraAnchor() {
@@ -2852,7 +3129,9 @@ const keyEditor = computed(() => {
   const target = keyTarget();
   if (!target || editorPanel.value !== "life" || filmPreview.value) return undefined;
   const { camera, shot, key } = target;
-  return { key: camera.id + ":" + shot.id + ":" + key.id, name: camera.name, color: cameraColor(camera.id), time: (shot.start + key.at * (shot.end - shot.start)).toFixed(1) + "s", values: { focal: key.focal, pan: key.pan, tilt: key.tilt, roll: key.roll } };
+  const time = shot.start + key.at * (shot.end - shot.start);
+  const height = roundHeight(key.height ?? shotHeightAt(camera, shot, time));
+  return { key: camera.id + ":" + shot.id + ":" + key.id, name: camera.name, color: cameraColor(camera.id), time: time.toFixed(1) + "s", values: { focal: key.focal, pan: key.pan, tilt: key.tilt, roll: key.roll, height } };
 });
 const keyEditorStyle = computed(() => {
   const x = selectedShotKey.value?.x ?? 0;
@@ -2867,17 +3146,28 @@ function writeShotKeys(cameraId: string, shotId: string, change: (keys: NonNulla
     if (shot.id !== shotId) return shot;
     const keys = change([...(shot.keys ?? [])]).sort((a, b) => a.at - b.at);
     const { keys: _keys, ...rest } = shot;
+    // 首次在段中指定机高时，从原来的起幅升降，避免单个高度键改掉整段起幅。
+    if (shot.height === undefined && !_keys?.some(key => key.height !== undefined) && keys.some(key => key.height !== undefined && key.at > 0)) {
+      rest.height = roundHeight(shotHeightAt(camera, shot, shot.start));
+    }
     return keys.length ? { ...rest, keys } : rest;
   }) }, live);
 }
-function roundKey(values: ShotKeyValues): ShotKeyValues {
-  return { focal: Math.round(values.focal * 10) / 10, pan: Math.round(values.pan * 10) / 10, tilt: Math.round(values.tilt * 10) / 10, roll: Math.round(values.roll * 10) / 10 };
+type EditableKeyValues = ShotKeyValues & { height?: number };
+function roundKey<T extends Partial<EditableKeyValues>>(values: T): T {
+  const next = { ...values };
+  for (const field of ["focal", "pan", "tilt", "roll", "height"] as const) {
+    const value = values[field];
+    if (value !== undefined) next[field] = field === "height" ? roundHeight(value) : Math.round(value * 10) / 10;
+  }
+  return next;
 }
 /** 在这段镜头的at（0–1）处加关键点，值取此刻原本的焦段与朝向，加上之后画面不跳。 */
 function addShotKey(cameraId: string, shotId: string, at: number, x?: number) {
   const camera = getStoredCamera(cameraId);
   const shot = camera && getCameraShot(camera, shotId);
   if (!camera || !shot) return;
+  if (shot.recording?.length) { notice.value = translate("手拍镜头已有完整轨迹，不能添加关键点"); return; }
   const time = Math.min(1, Math.max(0, Math.round(at * 10000) / 10000));
   const existing = shot.keys?.find(key => Math.abs(key.at - time) * (shot.end - shot.start) < 0.05);
   if (existing) { selectShotKey(cameraId, shotId, existing.id, x); return; }
@@ -2908,10 +3198,10 @@ function openShotKey(cameraId: string, shot: CameraShot, keyId: string, at: numb
   // 播放头跳到关键点，取景窗里看到的就是这一刻的画面。
   seekFilm(shot.start + at * (shot.end - shot.start));
 }
-function updateShotKey(patch: Partial<ShotKeyValues>, live: boolean) {
+function updateShotKey(patch: Partial<EditableKeyValues>, live: boolean) {
   const target = keyTarget();
-  if (!target) return;
-  writeShotKeys(target.camera.id, target.shot.id, keys => keys.map(key => key.id === target.key.id ? { ...key, ...roundKey({ ...key, ...patch }) } : key), live);
+  if (!target || target.shot.recording?.length || (patch.height !== undefined && !Number.isFinite(patch.height))) return;
+  writeShotKeys(target.camera.id, target.shot.id, keys => keys.map(key => key.id === target.key.id ? { ...key, ...roundKey(patch) } : key), live);
 }
 /** 拖过的关键点同时选中，播放头跟到新时刻，取景窗里看到的就是它。 */
 function moveShotKey(cameraId: string, shotId: string, keyId: string, at: number, x?: number) {
@@ -2947,8 +3237,8 @@ function setFilmPreview(active: boolean) {
   if (active && (!studioCameras.value.length || locked.value || performanceDraft.value)) return;
   cancelCameraGesture();
   if (active) {
-    // 全屏预演看的是成片：退出机位编辑，从当前位置播放，播完则从头。
-    clearCameraSelection();
+    // 单镜全屏沿用锁定的镜头，普通全屏回到成片。
+    if (!singleMonitor.value) clearCameraSelection();
     if (!timelineRunning.value) toggleTimelinePlayback();
   }
   filmPreview.value = active;
@@ -4149,7 +4439,7 @@ async function addPromptImages(files: File[]) {
 const composerPlaceholder = computed(() => voiceActive.value ? translate("正在听，请说话…") : aiController.value ? translate("Enter 排队，Ctrl + Enter 引导当前任务") : isPerformanceConversation.value ? translate("继续描述要修改的动作、时间或速度…") : translate("描述场景或修改要求，@ 提及，/ 技能"));
 const sendDisabled = computed(() => aiController.value
   ? !prompt.value.trim() || !!editingMessageId.value || voiceActive.value
-  : locked.value || compacting.value || !!performanceDraft.value || voiceActive.value || imagesReading.value || (!prompt.value.trim() && !allReferenceImages.value.length && !promptDocuments.value.length) || !selectedAiModel.value || !props.generateAi);
+  : locked.value || compacting.value || !!performanceDraft.value || voiceActive.value || imagesReading.value || !!props.upstreamImageStatus || (!prompt.value.trim() && !allReferenceImages.value.length && !promptDocuments.value.length) || !selectedAiModel.value || !props.generateAi);
 const sendTitle = computed(() => aiController.value ? "排队发送，本轮完成后处理（Enter）；Ctrl/Cmd + Enter 引导当前任务" : performanceDraft.value ? "请先完成或取消路线" : editingMessageId.value ? "重发消息（Enter）" : "发送（Enter；Shift + Enter 换行）");
 const peopleShapes = new Set(["person", "riggedPerson", "seatedPerson"]);
 const promptMenuState = computed<{ open: boolean; kind: "mention" | "skill"; items: PromptMenuItem[]; start: number }>(() => {
@@ -4413,11 +4703,12 @@ function stopAi() {
 }
 async function generateFromReferenceImages() {
   if (locked.value || aiController.value || !props.generateAi) return;
+  if (props.upstreamImageStatus) return;
   if (!allReferenceImages.value.length) { notice.value = translate("请先在画布连入参考图或在输入框添加图片。"); return; }
   if (!selectedAiModel.value) { notice.value = translate("请先在下方选择支持视觉的模型。"); modelPicker.value?.open(); return; }
   performanceContext.value = undefined;
   if (editorPanel.value === "life") closeInspector();
-  if (!prompt.value.trim()) prompt.value = "请根据参考图精确反推空间结构、建筑比例、主要物体布局与参考机位焦段，生成可多机位预演的 3D 白模场景。";
+  if (!prompt.value.trim()) prompt.value = "以参考图可见物体和透视为锚点，推断画外布局、背侧和通道，搭建一套可走位、侧拍、反拍的完整三维白模，匹配参考机位并说明推断部分。";
   await nextTick();
   await runAi();
 }
@@ -4443,13 +4734,14 @@ async function runAi(queued?: { text: string }) {
   const attachments = queued ? [] : promptImages.value;
   const documents = queued ? [] : promptDocuments.value;
   const editing = queued ? "" : editingMessageId.value;
-  const upstream = !queued && props.upstreamImages?.length ? props.upstreamImages : [];
-  const images = [...upstream, ...attachments.map(({ name, dataUrl }) => ({ name, dataUrl }))].slice(0, 4);
+  const images = queued ? [] : allReferenceImages.value;
+  if (!queued && props.upstreamImageStatus) return;
+  if (images.length > 4) { notice.value = translate("上游和本轮附件合计最多 4 张不同的参考图，请减少图片后重试。"); return; }
   // /skill:名字 开头：对话里照原样显示，给模型的要求去掉命令，技能正文由 Agent 一侧带上。
   const skill = parseSkillCommand(instruction);
   const said = skill ? skill.rest || `按技能「${skill.name}」执行。` : instruction;
-  // 附带参考图时绝不走演绎专属通道，必须进入完整场景建模通道以支持图生白模。
-  const performanceOnly = isPerformanceConversation.value && !images.length;
+  // 演绎对话中的附图用于动作与构图；只有明确点“参考图建景”才退出该上下文。
+  const performanceOnly = isPerformanceConversation.value;
   if (performanceOnly) {
     const context = performanceContext.value;
     if (context?.objectId && !props.modelValue.objects.some(object => object.id === context.objectId)) {
@@ -4629,11 +4921,22 @@ function syncEditing() {
   viewport.setSceneBrush(editorPanel.value === "brush" && sceneBrushPainting.value && !sceneBrushSelecting.value && !locked.value ? sceneBrushSettings.value : null);
   viewport.setPerformanceEditing(editorPanel.value === "life" || !!performancePlanningId.value, selectedTrackId.value, selectedPerformancePoint.value);
   viewport.sync(viewportDocument(), true);
-  viewport.setCamerasVisible(showCamerasInScene.value && !locked.value);
+  if (!manualRecording.value) {
+    const camera = singleMonitor.value && selectedCamera.value;
+    if (camera && camera.enabled !== false) {
+      if (!selectedShotId.value) selectedShotId.value = getContinuousCameraShot(camera, filmTime.value)?.shot.id ?? "";
+      viewport.setSoloShot(camera.id, selectedShotId.value);
+    } else {
+      singleMonitor.value = false;
+      viewport.setSoloShot(null);
+    }
+  }
+  const editCameras = showCamerasInScene.value && !locked.value;
+  viewport.setCamerasVisible(manualRecording.value || editCameras);
   viewport.setShowAllCameras(true);
-  viewport.setCameraEditing(showCamerasInScene.value && !locked.value ? selectedCameraId.value || null : null);
+  viewport.setCameraEditing(recordingTarget.value?.cameraId ?? (editCameras ? selectedCameraId.value || null : null));
   applyCameraPose();
-  viewport.setCameraShotSelection(showCamerasInScene.value && !locked.value ? monitorCamera.value?.id ?? null : null, editShotId.value);
+  viewport.setCameraShotSelection(editCameras ? monitorCamera.value?.id ?? null : null, editShotId.value);
   if ((!showCamerasInScene.value && editorPanel.value !== "life") || cameraLocked.value || !monitorCamera.value) cameraPathDrawing.value = false;
   viewport.setCameraPathDrawing(cameraPathDrawing.value ? monitorCamera.value?.id ?? null : null);
 }
@@ -5230,7 +5533,7 @@ function saveObjectPlacements(placements: (ObjectTransform & { id: string })[]) 
   void nextTick(() => { if (version === gravityCommitVersion) gravityCommitPending = false; });
 }
 function flushView() {
-  if (!viewport) return;
+  if (!viewport || manualRecording.value) return;
   const atmosphereValue = atmosphereDraft.value ?? props.modelValue.atmosphere;
   const atmosphereChanged = !!atmosphereDraft.value && JSON.stringify(atmosphereDraft.value) !== JSON.stringify(props.modelValue.atmosphere);
   atmosphereDraft.value = undefined;
@@ -5242,6 +5545,7 @@ function flushView() {
   commit({ ...props.modelValue, objects, time, atmosphere: atmosphereValue, view: viewport.getView(), ...(life && snapshotRuntime ? { life: { ...life, time: Math.min(86400, viewport.getLifeTime()) } } : {}) }, atmosphereChanged);
 }
 async function requestSave() {
+  if (manualRecording.value) return;
   finishCameraGesture();
   if (performanceDraft.value) { notice.value = translate("请先完成或取消正在绘制的路线，再保存场景。"); return; }
   if (terrainColorDraft.value && !applyTerrainColor(terrainColorDraft.value)) return;
@@ -5250,6 +5554,7 @@ async function requestSave() {
   flushView(); await nextTick(); emit("save");
 }
 function requestClose() {
+  cancelRecording();
   cancelCameraGesture();
   cancelTerrainColor();
   cancelAtmosphereDraft();
@@ -5270,6 +5575,10 @@ function requestClose() {
 }
 async function handleKeyDown(event: KeyboardEvent) {
   if (event.isComposing) return;
+  if (manualRecording.value) {
+    if (event.key === "Escape") { event.preventDefault(); cancelRecording(); }
+    return;
+  }
   if ((event.key === "Escape" || (event.ctrlKey || event.metaKey) && ["z", "y"].includes(event.key.toLowerCase())) && viewport?.cancelBoxSelection()) { event.preventDefault(); return; }
   if (timelineSeeking.value) { if (event.key === "Escape") seekTimeline(0, "cancel"); return; }
   if (performanceDraft.value && !locked.value && !(event.target as HTMLElement).closest("input,textarea,select,[contenteditable='true']")) {
@@ -5335,6 +5644,9 @@ function mountViewport() {
     viewport = createSceneViewport(canvas.value, { document: viewportDocument(), loadModel: props.loadModel, showHelpers: false, canSelect: () => !locked.value,
       onWorldTimeChange: time => { if (!disposed) worldTime.value = time; },
       onLifeStatus: status => { if (!disposed) lifeStatus.value = status; },
+      onRecordingDrag: (part, delta) => {
+        if (manualFraming.value) updateManualFraming(dragCameraHandle(manualFraming.value, part, delta));
+      },
       onCameraSelect: pickCamera, onCameraTransform: transformCamera, onCameraPlace: placeCameraInScene, onCameraLabels: labels => { if (!disposed) cameraLabels.value = labels; }, onCameraPathDraw: drawCameraPath, onCameraPathEdit: editCameraPath, onCameraAnchorSelect: anchor => { cameraAnchor.value = anchor ?? undefined; }, onCameraAnchorScreen: screen => { cameraAnchorScreen.value = screen; },
       onFilmPreviewChange: active => { if (!disposed) filmPreview.value = active; },
       onPerformanceSelect: selectPerformance,
@@ -5414,7 +5726,8 @@ watch(() => props.modelValue, (value, previous) => {
   if (editorPanel.value === "object" && !subjectId.value) editorPanel.value = "scene";
   syncEditing();
 });
-watch([selectedCameraId, selectedShotId, editShotId, cameraPathDrawing, showCamerasInScene, editTool], syncEditing);
+watch([selectedCameraId, selectedShotId, editShotId, singleMonitor, cameraPathDrawing, showCamerasInScene, editTool], syncEditing);
+watch(() => monitorCamera.value?.id, () => { pendingCameraSettings.value = {}; });
 watch([() => monitorCamera.value?.id, editShotId, editorPanel], () => {
   const anchor = cameraAnchor.value;
   if (anchor && (anchor.id !== monitorCamera.value?.id || anchor.shotId !== editShotId.value || editorPanel.value !== "life")) closeCameraAnchor();
@@ -5443,15 +5756,15 @@ watch(reasoningLevels, levels => { if (thinkingLevel.value && !levels.includes(t
 // 手柄在拖动中被收起（锁定、换面板、取消选中）：元素一卸载就收不到松手事件，这里把拖动收干净，不留半截草稿和悬着的角标。
 watch(showObjectHandles, shown => { if (!shown) abortObjectHandleDrag(); });
 watch(locked, disabled => { if (disabled) finishVoiceInput(); });
-onMounted(() => { void loadSessions(); mountViewport(); if (chatBox.value) { const element = chatBox.value; chatObserver = new ResizeObserver(() => { chatHeight.value = Math.ceil(element.offsetHeight); }); chatObserver.observe(element); }assetDragWindow = canvas.value?.ownerDocument.defaultView ?? null; window.document.addEventListener("visibilitychange", handleVoiceVisibility); emit("loadModels"); });
-onBeforeUnmount(() => { if (aiController.value) saveSessions(); compactionController.value?.abort(); toolbarObserver?.disconnect(); chatObserver?.disconnect();finishVoiceInput(); clearAiTimers(); pendingAiProgress.clear(); window.document.removeEventListener("visibilitychange", handleVoiceVisibility); disposed = true; assetDropVersion++; sceneBrushVersion++; cancelAssetPlacement(); operationController.abort(); aiController.value?.abort(); viewport?.dispose(); });
+onMounted(() => { void loadSessions(); mountViewport(); if (chatBox.value) { const element = chatBox.value; chatObserver = new ResizeObserver(() => { chatHeight.value = Math.ceil(element.offsetHeight); }); chatObserver.observe(element); }assetDragWindow = canvas.value?.ownerDocument.defaultView ?? null; window.document.addEventListener("visibilitychange", handleVisibilityChange); emit("loadModels"); });
+onBeforeUnmount(() => { cancelRecording(); if (aiController.value) saveSessions(); compactionController.value?.abort(); toolbarObserver?.disconnect(); chatObserver?.disconnect();finishVoiceInput(); clearAiTimers(); pendingAiProgress.clear(); window.document.removeEventListener("visibilitychange", handleVisibilityChange); disposed = true; assetDropVersion++; sceneBrushVersion++; cancelAssetPlacement(); operationController.abort(); aiController.value?.abort(); viewport?.dispose(); });
 // ===== ACT: 外部总Agent事件桥 =====
 // 画布上的总Agent通过节点函数（index.vue 按 editorEvents.ts 逐个注册成 nodeTools）操作编辑器：每个界面操作一个入口，
 // 像用户点一样立即生效、可撤销；返回结果，执行期间界面报的错（fail）作为调用失败抛出。参数用名字（物体名、机位名、第N镜），这里换成id。
 type HostResult = Record<string, unknown> & { files?: StudioEventFile[] };
 const hostRound = (value: number) => Math.round(value * 100) / 100;
 function hostDefined<T extends object>(value: T) { return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as Partial<T>; }
-function hostBusyError() { return new Error(`编辑器正忙（${busy.value || "正在保存场景"}），用editorWait等后台任务做完或稍后再试`); }
+function hostBusyError() { return new Error(`编辑器正忙（${manualRecording.value ? "正在手拍" : busy.value || "正在保存场景"}），用editorWait等后台任务做完或稍后再试`); }
 async function hostAction(run: (failed: () => boolean) => HostResult | void | Promise<HostResult | void>, options: { whileLocked?: boolean } = {}): Promise<HostResult> {
   if (disposed || !viewport) throw new Error("场景编辑器还没打开或已经关闭");
   if (!options.whileLocked && locked.value) throw hostBusyError();
@@ -5500,7 +5813,7 @@ function hostFindCamera(name: string) {
   if (!cameras.length) throw new Error("场景里还没有机位：先一键分镜（editorAutoCoverage）或用stageShots摆镜头");
   throw new Error(list.length ? `“${query}”对上了多个机位：${list.map(camera => camera.name).join("、")}，写全名或id` : `没有机位“${query}”，现有：${cameras.slice(0, 16).map(camera => camera.name).join("、")}`);
 }
-/** 第N镜（成片行、镜头表的镜号）→ 机位、这一镜里这台机位的全部镜头段（一镜可能是反应段接台词段），以及at时刻（缺省取中间）所在的那段。 */
+/** 第N镜（成片行、镜头表的镜号）→ 机位、这一镜里这台机位的全部镜头段（一镜可能是反应段接动作段），以及at时刻（缺省取中间）所在的那段。 */
 function hostProgramShot(number: number, at?: number) {
   const cuts = programCuts.value;
   const cut = cuts.find(item => item.number === number);
@@ -5889,7 +6202,7 @@ async function hostCameras(args: StudioEventInput<"editorCameras">): Promise<Hos
       return { shots: hostShotList() };
     }
     case "retimeShot": {
-      // 这一镜的头 = 第一段的开头，尾 = 最后一段的结尾；中间的反应段、台词段切点不动。
+      // 这一镜的头 = 第一段的开头，尾 = 最后一段的结尾；中间的反应段、动作段切点不动。
       if (args.start === undefined && args.end === undefined) throw new Error("retimeShot要给start或end（成片秒）");
       const found = shot();
       const first = found.segments[0]!, last = found.segments.at(-1)!;
@@ -5926,7 +6239,6 @@ async function hostCameras(args: StudioEventInput<"editorCameras">): Promise<Hos
       await nextTick();
       return { shots: hostShotList() };
     }
-    case "fixLineTiming": fixLineTiming(); await nextTick(); return { shots: hostShotList() };
   }
 }
 function hostPerformance(args: StudioEventInput<"editorPerformance">) {
@@ -5969,15 +6281,15 @@ async function hostPrevis({ script }: StudioEventInput<"editorPrevisScript">) {
   await nextTick();
   return { objects: latestScene().objects.length, shots: hostShotList() };
 }
-async function hostExport({ longEdge, mode, to }: StudioEventInput<"editorExport">) {
+async function hostExport({ longEdge, mode, shotNumber, to }: StudioEventInput<"editorExport">) {
   const destination = to ?? (props.exportCanvas ? "canvas" : "files");
   if (destination === "canvas" && !props.exportCanvas) throw new Error("导出到画布要在 WauleFlow 画布的节点里用；改用to:\"files\"存进工作区");
-  const resolvedMode: ExportVideoMode = mode ?? (canExportLiveProgram.value ? effectiveExportMode.value : "cameras");
+  const resolvedMode: ExportVideoMode = mode ?? effectiveExportMode.value;
   const files: File[] = [];
   fileSink = file => files.push(file);
   let result: Awaited<ReturnType<typeof runExport>>;
-  try { result = await runExport(destination, longEdge ?? 1280, resolvedMode); } finally { fileSink = undefined; }
-  return { mode: resolvedMode, to: destination, longEdge: longEdge ?? 1280, ...(result ?? {}), ...(files.length ? { files: files.map(file => ({ label: file.name, file })) } : {}) };
+  try { result = await runExport(destination, longEdge ?? 1280, resolvedMode, shotNumber); } finally { fileSink = undefined; }
+  return { mode: resolvedMode, ...(shotNumber !== undefined ? { shotNumber } : {}), to: destination, longEdge: longEdge ?? 1280, ...(result ?? {}), ...(files.length ? { files: files.map(file => ({ label: file.name, file })) } : {}) };
 }
 async function hostAgentChat(args: StudioEventInput<"editorAgentChat">): Promise<HostResult> {
   if (disposed || !viewport) throw new Error("场景编辑器还没打开或已经关闭");
@@ -6152,6 +6464,9 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
 <style scoped lang="scss">
 @keyframes exportHint { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--el-color-primary) 0%, transparent); } 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--el-color-primary) 30%, transparent); color: var(--el-color-primary); } }
 .sceneStudio {
+  &.manualRecording {
+    > :not(.cameraViewfinder):not(.worldCanvas), .cameraLabels .cameraLabelChip, .performanceLabels > button { pointer-events: none; }
+  }
   --studioGlassBackground: color-mix(in srgb, var(--el-bg-color-overlay) 70%, transparent);
   --studioControlBackground: color-mix(in srgb, var(--el-fill-color) 45%, transparent);
   --studioHoverBackground: color-mix(in srgb, var(--el-fill-color) 70%, transparent);
@@ -6379,6 +6694,7 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
       .cameraActionGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
         > button { min-height: 34px; padding: 6px 8px; justify-content: flex-start; gap: 6px; border-radius: 8px; background: var(--studioControlBackground); color: var(--el-text-color-primary); font-size: 11px; &.active { background: var(--el-color-primary); color: #fff; } }
       }
+      .cameraGuideHint { margin: 0; font-size: 12px; line-height: 1.6; color: var(--el-text-color-regular); strong { color: var(--el-text-color-primary); } }
       .coveragePresets {
         .coverageButtons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px;
           > button { min-height: 30px; padding: 5px 6px; border-radius: 7px; background: var(--studioControlBackground); color: var(--el-text-color-regular); font-size: 11px; &:hover:not(:disabled) { color: var(--el-color-primary); } }
@@ -6441,8 +6757,6 @@ defineExpose({ flushView, captureCover: () => viewport?.capture(undefined, 640, 
   .filmSafeFrame { position: absolute; inset: 0; z-index: 8; display: grid; place-items: center; pointer-events: none;
     > i { position: relative; height: 100%; max-width: 100%; aspect-ratio: 9 / 16;
       &::after { content: ""; position: absolute; top: 9%; bottom: 22%; left: 6%; right: 6%; border: 1px dashed rgb(255 255 255 / 50%); border-radius: 4px; } } }
-  .filmCaption.portrait { bottom: 23%; font-size: 18px; }
-  .filmCaption { position: absolute; z-index: 9; left: 10%; right: 10%; bottom: calc(28px + var(--performanceBottom, 0px)); margin: 0; text-align: center; color: #fff; font-size: 22px; line-height: 1.4; text-shadow: 0 2px 4px rgba(0, 0, 0, 0.9), 0 0 8px rgba(0, 0, 0, 0.6); pointer-events: none; }
   .quickCreation { position: absolute; z-index: 8; bottom: calc(16px + var(--performanceBottom)); left: calc(100% - 16px - var(--chatWidth)); display: flex; flex-direction: column; gap: 8px; width: var(--chatWidth); padding: 12px; border-radius: 16px; background: var(--studioGlassBackground); box-shadow: var(--studioShadow); transition: left 240ms cubic-bezier(0.16, 1, 0.3, 1), width 240ms cubic-bezier(0.16, 1, 0.3, 1), bottom 240ms cubic-bezier(0.16, 1, 0.3, 1), transform 240ms cubic-bezier(0.16, 1, 0.3, 1); &:focus-within { outline: 1px solid var(--el-color-primary); outline-offset: 2px; }
     .assistantConversation { display: flex; flex-direction: column; min-height: 0; overflow: hidden; padding-bottom: 8px; border-bottom: 1px solid var(--studioBorderColor);
       .panelHeading { padding: 0 3px 6px; }

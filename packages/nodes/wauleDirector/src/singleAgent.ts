@@ -144,6 +144,7 @@ export async function runHolodeckAgent(input: {
   /** 用户这句话本身（不含历史和附加说明）：换新对话交接时用，省得把整段历史再塞一遍。 */
   request?: string;
   images?: CreationImage[];
+  currentImages?: boolean;
   systemPrompt: string;
   tools: NodeAiTool[];
   lifeGroupId?: string;
@@ -238,7 +239,7 @@ export async function runHolodeckAgent(input: {
   }
   function publishResult(id: string, name: string, result: AgentToolResult) {
     const label = toolLabels.get(id) || toolLabel(name);
-    if (!legacyReferenceImages || name !== "worldRead") publishImages(id, label, result);
+    if (!legacyReferenceImages || name !== (lifeOnly ? "stageRead" : "worldRead")) publishImages(id, label, result);
     let status = toolStatuses.get(id) === "error" ? "error" as const : toolStatuses.get(id) === "interrupted" ? "interrupted" as const : "success" as const;
     const summaries: string[] = [];
     let resultText = "";
@@ -267,8 +268,9 @@ export async function runHolodeckAgent(input: {
     updateStatus("连接创作服务");
     // ACT: 创建请求最多等待20秒并取回会话ID，再检查取消，避免已创建会话因客户端中途取消而失去关闭句柄。
     let hostTools = [...new Set(input.hostTools ?? [])];
+    const referenceReadTool = lifeOnly ? "stageRead" : "worldRead";
     const referenceImageInstruction = images.length
-      ? `\n\n${lifeOnly ? referenceImageLifeProtocol : referenceImageSceneProtocol}\n若启动接口不支持直接附图，会在首次成功的 worldRead 工具结果中提供真实图片及编号；先读取图片再处理用户要求。历史与当前图片的归属以用户提示中的编号和名称为准，不将参考图当成生成结果或场景观察截图。`
+      ? `\n\n${input.currentImages ? `${lifeOnly ? referenceImageLifeProtocol : referenceImageSceneProtocol}\n` : "当前没有新增附图，历史附图只用于理解本轮明确提到的指代，不主动重新建景。\n"}若启动接口不支持直接附图，首次成功的 ${referenceReadTool} 会提供真实图片及编号；先读图再处理当前要求。附图归属以消息标注为准，不把输入参考当成场景观察结果。`
       : "";
     const createSession = () => post<{ sessionId: string }>("create", {
       directory: input.directory, systemPrompt: input.systemPrompt + referenceImageInstruction,
@@ -354,7 +356,8 @@ export async function runHolodeckAgent(input: {
         compact = !rejectedKeys.has("includeToolResults");
         inRunCompaction = !rejectedKeys.has("compaction");
         attachImages = !legacyReferenceImages;
-        response = await startRun(input.prompt, input.thinkingLevel, true);
+        const prompt = legacyReferenceImages ? `${input.prompt}\n\n当前宿主未直接附图，请先调用 ${referenceReadTool}({}) 读取附图，即使舞台简报已附也不能跳过。` : input.prompt;
+        response = await startRun(prompt, input.thinkingLevel, true);
       }
     }
     let truncated = false;
@@ -472,7 +475,7 @@ export async function runHolodeckAgent(input: {
           const result = toToolResult(await tool.execute(normalizedArgs as Record<string, unknown>, signal));
           signal.throwIfAborted();
           publishResult(id, event.name, result);
-          const deliverReferences = legacyReferenceImages && !referenceImagesDelivered && event.name === "worldRead";
+          const deliverReferences = legacyReferenceImages && !referenceImagesDelivered && event.name === referenceReadTool;
           const steering = takeSteering();
           const submittedResult = deliverReferences || steering ? {
             content: [...result.content, ...(deliverReferences ? [{ type: "text" as const, text: `以下为用户参考图片，按原始提示中的图片编号依次排列；历史与当前归属以原始提示为准，不是本次生成结果或场景观察截图。\n${input.images!.map((image, index) => `图片 ${index + 1}：${JSON.stringify(image.name.slice(0, 200))}`).join("\n")}` }, ...images] : []), ...(steering ? [{ type: "text" as const, text: steering }] : [])],
@@ -594,7 +597,7 @@ export async function runHolodeckAgent(input: {
       completed = { text: "", incomplete: `${reason}，没能全部做完${last ? `（中断前在做：${last.slice(0, 120)}）` : ""}。已经做成的修改照常提交核对后交付，发“继续”可以接着做剩下的部分。` };
     }
     if (!completed) throw new Error("Agent 未正常完成，本轮草稿未应用");
-    if (legacyReferenceImages && !referenceImagesDelivered) throw new Error("Agent 尚未通过 worldRead 读取本轮参考图片，本次草稿未应用，请重新生成。");
+    if (legacyReferenceImages && !referenceImagesDelivered) throw new Error(`Agent 尚未通过 ${referenceReadTool} 读取附图，本次草稿未应用，请重新生成。`);
     succeeded = true;
   } finally {
     clearTimeout(idleTimer);

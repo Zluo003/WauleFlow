@@ -31,7 +31,7 @@ export function footprintOf(asset: SceneObject["asset"]) {
   return measureAssetFootprint(asset.path && (asset.model || asset.recipe || asset.blueprint) ? { ...asset, path: undefined } : asset);
 }
 const definitionOf = (asset: SceneObject["asset"]) => asset.model || asset.recipe || asset.blueprint ? resolveAssetModel(asset.path ? { ...asset, path: undefined } : asset) : undefined;
-export type SurfaceProbe = { sample: (x: number, z: number) => { top: number; floor: number; up: boolean } | undefined; inside?: (x: number, y: number, z: number) => boolean; dispose: () => void };
+export type SurfaceProbe = { base?: number; sample: (x: number, z: number) => { top: number; floor: number; up: boolean } | undefined; inside?: (x: number, y: number, z: number) => boolean; dispose: () => void };
 
 
 const built = new Map<string, Group>();
@@ -86,6 +86,7 @@ export function createSurfaceProbe(document: SceneDocument, center: P, half: num
     return groups;
   };
   return {
+    base,
     inside(x, y, z) { return insideSolid(collect(x, z), x, y, z); },
     sample(x, z) {
       collect(x, z);
@@ -174,10 +175,11 @@ export function findRaySeats(probe: SurfaceProbe, center: P, radius: number, occ
 }
 
 /** 高度表里“挡路”的格：顶面比地面高0.3米以上（家具、墙）。给直接控制的走位绕开整块布景里的东西。 */
-export function probeBlocked(probe: SurfaceProbe, x: number, z: number) {
+export function probeBlocked(probe: SurfaceProbe, x: number, z: number, seat = false) {
   const sample = probe.sample(x, z);
   // 站在墙、柱子里面（墙高过射线起点，向下打看不见它）也算挡住。
-  return !!sample && (sample.top - sample.floor > 0.3 || sample.up && !!probe.inside?.(x, sample.top + 1, z));
+  if (sample && sample.top - sample.floor > (seat && sample.up ? 0.75 : 0.3)) return true;
+  return !!probe.inside?.(x, (sample?.floor ?? probe.base ?? 0) + 1, z);
 }
 
 /**
@@ -192,6 +194,7 @@ export function createSightProbe(document: SceneDocument) {
   });
   const ray = new Raycaster();
   const from = new Vector3(), direction = new Vector3();
+  const hasBackdrop = candidates.some(({ object }) => object.asset.shape === "backdrop");
   return (aim: { x: number; y: number; z: number }, camera: { x: number; y: number; z: number }) => {
     direction.set(camera.x - aim.x, camera.y - aim.y, camera.z - aim.z);
     const length = direction.length();
@@ -205,9 +208,12 @@ export function createSightProbe(document: SceneDocument) {
       if (candidate.group) groups.push(candidate.group);
     }
     if (!groups.length) return false;
-    // 注视点在人头上，起点让开0.35米（人的身体不在探针里，但贴着的桌面、椅背不算挡脸）。
-    ray.set(from.set(aim.x, aim.y, aim.z), direction); ray.near = 0.35; ray.far = length;
-    return ray.intersectObjects(groups, true).some(hit => hit.object.visible);
+    ray.set(from.set(aim.x, aim.y, aim.z), direction); ray.near = 0.05; ray.far = length;
+    if (ray.intersectObjects(groups, true).some(hit => hit.object.visible && !hit.object.userData.backdrop)) return true;
+    // 与视口一致：单面活动墙只从机位朝主体检查，背面不挡镜头。
+    if (!hasBackdrop) return false;
+    ray.set(from.set(camera.x, camera.y, camera.z), direction.negate()); ray.near = 0; ray.far = length - 0.05;
+    return ray.intersectObjects(groups, true).some(hit => hit.object.visible && hit.object.userData.backdrop);
   };
 }
 
@@ -215,6 +221,6 @@ export function createSightProbe(document: SceneDocument) {
 export function surfaceProbeFor(document: SceneDocument, center: P, half: number, geometry?: StageGeometry, only?: (object: SceneObject) => boolean): SurfaceProbe {
   if (!geometry || only) return createSurfaceProbe(document, center, half, only);
   const base = Math.min(...document.objects.filter(object => object.visible).map(object => object.position.y), 0);
-  return { sample: (x, z) => geometry.surface(x, z, base + 2.25), ...(geometry.inside ? { inside: geometry.inside } : {}), dispose() {} };
+  return { base, sample: (x, z) => geometry.surface(x, z, base + 2.25), ...(geometry.inside ? { inside: geometry.inside } : {}), dispose() {} };
 }
 export function sightProbeFor(document: SceneDocument, geometry?: StageGeometry) { return geometry ? geometry.sight : createSightProbe(document); }

@@ -82,13 +82,23 @@ export type PerformanceEvent = z.infer<typeof performanceEventSchema>;
 export type PerformanceTrack = z.infer<typeof performanceTrackSchema>;
 export type StoredPerformanceTrack = PerformanceTrack;
 
-export function getPerformanceEventDuration(event: PerformanceEvent) {
-  if (event.seconds !== undefined) return event.seconds;
-  // 与getPerformanceClips保持一致：动画库事件按库时长计算，避免时间轴锚点和编辑窗到达时间不一致。
+// 旧事件的 seconds 是排期时长，sourceIn/Out 是源时间；时间轴和导航播放必须用同一组换算结果。
+export function getPerformanceEventTiming(event: PerformanceEvent) {
   const library = event.animation ? getCharacterAnimation(event.animation) : undefined;
   const sourceIn = event.sourceIn ?? 0;
-  const sourceOut = event.sourceOut ?? library?.duration ?? event.motion?.keyframes.at(-1)?.time ?? 3;
-  return (sourceOut - sourceIn) / (event.rate ?? 1);
+  const motionEnd = event.motion?.keyframes.at(-1)?.time ?? 0;
+  const limit = library?.duration ?? 86400;
+  const end = event.sourceOut ?? library?.duration ?? (event.seconds !== undefined ? sourceIn + event.seconds * (event.rate ?? 1) : motionEnd || 3);
+  const span = Math.max(0, Math.min(end, limit) - sourceIn);
+  const seconds = event.seconds ?? span / (event.rate ?? 1);
+  const rate = event.rate ?? (seconds > 0 ? Math.max(0.1, Math.min(8, span / seconds)) : 1);
+  const sourceOut = Math.min(limit, sourceIn + Math.min(span, seconds * rate));
+  const sourceDuration = library?.duration ?? Math.max(0.001, sourceOut, motionEnd);
+  return { seconds, sourceDuration, sourceIn, sourceOut, rate };
+}
+
+export function getPerformanceEventDuration(event: PerformanceEvent) {
+  return event.seconds ?? getPerformanceEventTiming(event).seconds;
 }
 
 export function getPerformanceSegmentLength(track: PerformanceTrack, index: number) {
@@ -133,16 +143,15 @@ export function validatePerformanceReferences(tracks: readonly StoredPerformance
     if (!track.objectId) continue;
     if (!ids.has(track.objectId)) throw new Error("演绎引用的场景物体不存在：" + track.objectId);
     if (track.enabled === false) continue;
-    // 只是标记时间的姿态片段（说话、站着、看着：没有动作库也没有骨骼动作）胶囊人也能挂，导演工具靠它记台词时间、分镜按它切镜。
-    if (track.controller === "object" && track.clips?.some(clip => clip.enabled !== false && clip.kind === "pose" && clip.animation) && !riggedIds.has(track.objectId)) throw new Error("直接控制的动作库动作须绑定场景中的骨骼人物：" + track.objectId);
-    if (track.controller === "object" && track.clips?.some(clip => clip.enabled !== false && clip.kind === "pose" && clip.motion) && !posable(track.objectId)) throw new Error("直接控制的骨骼动作须绑定场景中的骨骼人物或胶囊人：" + track.objectId);
+    // 只检查真正参与演绎的成员和动作；纯计时标记不要求人物骨架。
+    const subjects = getPerformanceSubjectIds(track, tracks, groups);
+    const poses = track.clips?.filter(clip => clip.kind === "pose").filter(clip => clip.enabled !== false) ?? track.events ?? [];
+    if (poses.some(pose => pose.animation) && !subjects.some(id => riggedIds.has(id))) throw new Error("动作库片段须绑定场景中的骨骼人物：" + track.objectId);
+    if (poses.some(pose => pose.motion) && !subjects.some(posable)) throw new Error("骨骼动作片段须绑定场景中的骨骼人物或胶囊人：" + track.objectId);
     for (const event of track.clips ? [] : track.events ?? []) {
       if (event.target && !ids.has(event.target)) throw new Error("关键事件引用的目标不存在：" + event.target);
       if (event.animation && !getCharacterAnimation(event.animation)) throw new Error("动作库片段不存在：" + event.animation);
     }
-    if (track.events?.some(event => event.motion) && !getPerformanceObjectIds(track.objectId, groups).some(posable)) throw new Error("自定义骨骼动作须绑定场景中的骨骼人物、胶囊人或包含它们的分组：" + track.objectId);
-    if (track.clips?.some(clip => clip.kind === "pose" && clip.animation) && !getPerformanceObjectIds(track.objectId, groups).some(id => riggedIds.has(id))) throw new Error("动作库片段须绑定场景中的骨骼人物：" + track.objectId);
-    if (track.clips?.some(clip => clip.kind === "pose" && clip.motion) && !getPerformanceObjectIds(track.objectId, groups).some(posable)) throw new Error("骨骼动作片段须绑定场景中的骨骼人物或胶囊人：" + track.objectId);
     for (const clip of track.clips ?? []) {
       if (clip.enabled === false) continue;
       if (clip.kind === "attach" && (!ids.has(clip.targetId) || clip.targetId === track.objectId)) throw new Error("附着目标不存在或指向自身：" + clip.id);
@@ -184,25 +193,9 @@ function existingTracks(tracks: readonly StoredPerformanceTrack[], objects: Scen
   const ids = new Set(objects.map(object => object.id));
   return tracks.filter(track => ids.has(track.objectId)).map(track => normalizeOpenRoute(performanceTrackSchema.parse(track)));
 }
-// ACT: 动线是开放路径；历史的 loop 标记与回到起点的重复末点都还原成普通开放路线。
+// 关闭历史循环，不删除明确画出的返程段及其末点事件。
 function normalizeOpenRoute(track: PerformanceTrack): PerformanceTrack {
-  if (track.clips?.length || track.points.length < 2) return track.loop ? { ...track, loop: false } : track;
-  if (track.points.length < 3) return { ...track, loop: false };
-  const first = track.points[0]!;
-  const last = track.points[track.points.length - 1]!;
-  if (Math.hypot(last[0] - first[0], last[1] - first[1], last[2] - first[2]) > 0.001) return { ...track, loop: false };
-  const points = track.points.slice(0, -1);
-  const segmentSeconds = track.segmentSeconds ? track.segmentSeconds.slice(0, Math.min(track.segmentSeconds.length, points.length - 1)) : undefined;
-  const events = track.events?.filter(event => event.at < points.length);
-  const inertias = track.inertias?.slice(0, points.length);
-  const teleports = track.teleports?.filter(value => value < points.length - 1);
-  return {
-    ...track, loop: false, points,
-    ...(segmentSeconds ? { segmentSeconds } : {}),
-    ...(events ? { events } : {}),
-    ...(inertias ? { inertias } : {}),
-    ...(teleports ? { teleports } : {}),
-  };
+  return track.loop ? { ...track, loop: false } : track;
 }
 export function getPerformanceObjectIds(objectId: string, groups: readonly SceneObjectGroup[] = []): readonly string[] {
   return groups.find(group => group.objectIds.includes(objectId))?.objectIds ?? [objectId];
@@ -272,17 +265,17 @@ export function compilePerformanceTracks(tracks: readonly StoredPerformanceTrack
  * 这段原用时按比例分给前后两半；之后的分段用时、事件、瞬移、惯性都顺移一位。
  */
 export function insertPerformancePoint(track: PerformanceTrack, index: number, point: PerformancePoint, fraction: number): Pick<PerformanceTrack, "points" | "segmentSeconds" | "events" | "teleports" | "inertias"> {
-  if (index < 0 || index >= track.points.length - 1) throw new Error("只能在两个路径点之间加点");
+  if (!Number.isInteger(index) || index < 0 || index >= track.points.length - 1 || !Number.isFinite(fraction)) throw new Error("只能在两个路径点之间加点");
   if (track.teleports?.includes(index)) throw new Error("瞬移段不能插入路径点");
   if (track.points.length >= 64) throw new Error("一条动线最多64个路径点");
   const split = Math.max(0.01, Math.min(0.99, fraction));
-  const duration = getPerformanceSegmentDuration(track, index);
-  const explicit = (track.segmentSeconds?.[index] ?? 0) > 0;
+  const duration = track.segmentSeconds?.[index] ?? 0;
+  const first = duration * split;
   const segmentSeconds = Array.from({ length: track.points.length }, (_, cursor) => {
     if (cursor < index) return track.segmentSeconds?.[cursor] ?? 0;
     // 原来是自动速度的段保持自动；写过用时的段按比例拆开。
-    if (cursor === index) return explicit ? Math.max(0.1, Math.round(duration * split * 10) / 10) : 0;
-    if (cursor === index + 1) return explicit ? Math.max(0.1, Math.round(duration * (1 - split) * 10) / 10) : 0;
+    if (cursor === index) return first;
+    if (cursor === index + 1) return duration - first;
     return track.segmentSeconds?.[cursor - 1] ?? 0;
   });
   let inertias = track.inertias ? [...track.inertias] : undefined;

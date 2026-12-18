@@ -19,9 +19,11 @@ export const shotKeySchema = z.strictObject({
   pan: z.number().finite().min(-1440).max(1440),
   tilt: z.number().finite().min(-1440).max(1440),
   roll: z.number().finite().min(-1440).max(1440),
+  height: coordinate.optional(),
 });
 export type ShotKey = z.infer<typeof shotKeySchema>;
-export type ShotKeyValues = Omit<ShotKey, "id" | "at">;
+// 离地高度单独插值，不要求每个焦段、朝向关键点都指定高度。
+export type ShotKeyValues = Omit<ShotKey, "id" | "at" | "height">;
 
 /** ACT: 成片画幅（宽高比）：横屏16:9、电影宽银幕2.39:1和1.85:1、老电视4:3、竖屏短剧9:16。 */
 export const filmFormats = { "16:9": 16 / 9, "2.39:1": 2.39, "1.85:1": 1.85, "4:3": 4 / 3, "9:16": 9 / 16 } as const;
@@ -55,6 +57,11 @@ export const cameraFramingSchema = z.strictObject({
   roll: z.number().finite().min(-180).max(180).optional(),
 }).refine(framing => separation(framing.position, framing.target) > 0.000001, { path: ["target"], message: "摄像机位置与注视点不能重合" });
 
+// 手录帧使用成片秒数，不随剪辑段移动、拉伸或拆分；24fps 允许同时记录 0 秒和 60 秒。
+const recordingFrameSchema = cameraFramingSchema.safeExtend({ time: z.number().finite().min(0).max(maxFilmSeconds) });
+const recordingSchema = z.array(recordingFrameSchema).min(1).max(maxFilmSeconds * 24 + 1)
+  .refine(frames => frames.every((frame, index) => !index || frame.time > frames[index - 1]!.time), "手录帧时间须严格递增");
+
 // ACT: 点跟踪：point是点中的那一点——有objectId时记在物体自己的坐标里（物体走动、转身都跟着），没有时是场景里固定的一点。
 // aim是云台盯住这一点；follow是机位带着当前相对位置跟着它走。
 // 云台手感（像稳定器的智能跟随）：smooth是跟随的平滑时间（秒），目标突然变化时镜头柔和地追过去；
@@ -71,10 +78,14 @@ export const cameraTrackingSchema = z.strictObject({
 }).refine(track => !!track.objectId || !!track.point, { path: ["point"], message: "跟踪需要一个物体或一个点" });
 export const trackingDefaults = { smooth: 0.4, deadzone: 0, limit: 180, stabilize: 0.5 } as const;
 
-// ACT: 一段镜头只有一个画面frame，再加一条划出来的机位轨迹path：这段时间里机位沿轨迹从头走到尾，镜头始终对着注视点；
-// aimEnd是这段镜头结束时的注视点（摇镜）；焦段、转向、翻滚的变化都写在关键点keys里。
+// 普通镜头从 frame 出发，沿 path 移动、摇向 aimEnd，keys 控制焦段、朝向和机高；手录直接使用完整画面。
 const shotFields = {
   frame: cameraFramingSchema,
+  recording: recordingSchema.optional(),
+  // 离地米数，由视口按机位脚下地形换算；调整高度时保持注视点或视线方向。
+  height: coordinate.optional(),
+  heightMode: z.enum(["target", "direction"]).optional(),
+  style: z.enum(["standard", "handheld", "steadicam"]).optional(),
   path: z.array(pathPoint).min(2).max(maxPathPoints).optional(),
   aimEnd: vector.optional(),
   easing: z.enum(["smooth", "linear"]).optional(),
@@ -86,7 +97,7 @@ const shotFields = {
   shakeRate: z.number().finite().min(0.25).max(4).optional(),
   // 几台机位的镜头段时间重叠时，成片播front大的那段（在成片行里点选决定）。
   front: z.number().int().min(0).max(1000000).optional(),
-  // 镜头备注：这段镜头里的台词或画面说明；监看和全屏预演显示成字幕，镜头表写进备注栏。
+  // 镜头备注仅用于编辑和镜头表，不叠加到预演画面。
   note: z.string().trim().min(1).max(500).optional(),
 };
 
@@ -99,7 +110,7 @@ export const cameraShotSchema = z.strictObject({
 }).refine(shot => shot.end - shot.start >= minShotSeconds - 0.000001, { path: ["end"], message: "镜头段不能短于0.2秒" });
 
 
-// ACT: 机位自身的frame是镜头段以外时刻的画面；shots是在时间轴上框选出来的镜头段，各自在自己的时间范围里生效。
+// 机位自身的frame是没有镜头段时的画面；成片切镜只看各段的时间范围。
 export const cameraTrackSchema = z.strictObject({
   id: identifier,
   name: z.string().trim().min(1).max(160),
@@ -119,12 +130,21 @@ export type CameraFraming = z.infer<typeof cameraFramingSchema>;
 export type CameraShot = z.infer<typeof cameraShotSchema>;
 export type CameraTracking = z.infer<typeof cameraTrackingSchema>;
 export type SceneCamera = z.infer<typeof cameraTrackSchema>;
-/** 一段取景：镜头段，或机位在镜头段以外时刻的画面。 */
-export type CameraTake = Pick<CameraShot, "frame" | "path" | "aimEnd" | "easing" | "shake" | "shakeRate" | "track" | "keys">;
+const takeKeys = ["frame", "recording", "height", "heightMode", "style", "path", "aimEnd", "easing", "shake", "shakeRate", "track", "keys"] as const;
+export type CameraTake = Pick<CameraShot, (typeof takeKeys)[number]>;
 /** 取样出来的画面：有关键点时带up（画面上方向），整圈翻滚、翻跟头都能表示；存回文档前用toFraming去掉。 */
 export type CameraPose = CameraFraming & { up?: Vector };
 export function toFraming(pose: CameraPose): CameraFraming {
-  return { position: { ...pose.position }, target: { ...pose.target }, focalLength: pose.focalLength, ...(pose.roll ? { roll: pose.roll } : {}) };
+  const frame = copyFraming(pose);
+  if (!pose.up) return frame;
+  // 手拍起幅可能来自越过垂直方向的关键点，按实际画面上方向还原横滚，不能直接丢掉 up。
+  const { right, up } = getCameraBasis(pose);
+  const axis = pose.up;
+  const project = (onto: Vector) => axis.x * onto.x + axis.y * onto.y + axis.z * onto.z;
+  const roll = wrapDegrees(Math.atan2(project(right), project(up)) * 180 / Math.PI);
+  if (roll) frame.roll = roll;
+  else delete frame.roll;
+  return frame;
 }
 /** 跟踪用：给出跟踪点此刻的世界坐标；物体不存在时返回undefined，镜头退回到写下的画面。 */
 export type CameraSubjectResolver = (track: CameraTracking) => Vector | undefined;
@@ -231,9 +251,40 @@ export function sampleCameraPath(anchors: readonly Vector[], progress: number): 
 export function getPathLength(points: readonly Vector[]) { const curve = getPathCurve(points); return pathLengths(curve)[curve.length - 1]!; }
 function polylineLength(points: readonly Vector[]) { return pathLengths(points)[points.length - 1]!; }
 
-/** 一段取景在进度progress（0–1）时的画面，不含跟踪。 */
-export function sampleCameraTake(take: CameraTake, progress: number): CameraPose {
+function signedDegrees(value: number) { return ((value + 180) % 360 + 360) % 360 - 180; }
+
+function sampleRecording(frames: NonNullable<CameraTake["recording"]>, time: number): CameraFraming {
+  let left = 0, right = frames.length - 1;
+  if (!Number.isFinite(time) || time <= frames[left]!.time) return copyFraming(frames[left]!);
+  if (time >= frames[right]!.time) return copyFraming(frames[right]!);
+  while (right - left > 1) {
+    const mid = (left + right) >> 1;
+    if (frames[mid]!.time <= time) left = mid;
+    else right = mid;
+  }
+  const a = frames[left]!, b = frames[right]!;
+  if (time === a.time) return copyFraming(a);
+  const t = (time - a.time) / (b.time - a.time);
+  const position = mixed(a.position, b.position, t);
+  let target = mixed(a.target, b.target, t);
+  // 两帧视线恰好相反时绕侧面转过去，避免插值穿过机位。
+  const from = difference(a.target, a.position), to = difference(b.target, b.position);
+  if (length(added(normalized(from), normalized(to))) < 0.000001) {
+    target = added(target, scaled(getCameraBasis(a).right, Math.sin(Math.PI * t) * (length(from) + length(to)) / 2));
+  }
+  const focalLength = a.focalLength + (b.focalLength - a.focalLength) * t;
+  const roll = signedDegrees((a.roll ?? 0) + signedDegrees((b.roll ?? 0) - (a.roll ?? 0)) * t);
+  return { position, target, focalLength, ...(roll ? { roll } : {}) };
+}
+
+/** 普通运镜用段内进度；手录用成片秒数 time。仅按进度预览轨迹时遍历整条录制。均不含跟踪和风格。 */
+export function sampleCameraTake(take: CameraTake, progress: number, time?: number): CameraPose {
   const t = clampUnit(progress);
+  const frames = take.recording;
+  if (frames?.length) {
+    const start = frames[0]!.time;
+    return sampleRecording(frames, time ?? start + (frames.at(-1)!.time - start) * t);
+  }
   const amount = take.easing === "linear" ? t : t * t * (3 - 2 * t);
   const { frame } = take;
   const position = take.path ? sampleCameraPath(take.path, amount) : { ...frame.position };
@@ -244,10 +295,10 @@ export function sampleCameraTake(take: CameraTake, progress: number): CameraPose
   if (!take.keys?.length) return { position, target, focalLength, ...(Math.abs(roll) > 0.0001 ? { roll } : {}) };
   // 镜头关键点按时间（不是缓动后的位置）过渡焦段与朝向。
   const lens = getShotKeyValues(take, t);
-  return { ...orientCamera(position, target, roll, lens.pan, lens.tilt, lens.roll), focalLength: clampFocal(lens.focal) };
+  return { ...orientCamera(position, target, roll, lens.pan, lens.tilt, lens.roll), focalLength: lens.focal };
 }
 
-function wrapDegrees(value: number) { const wrapped = ((value + 180) % 360 + 360) % 360 - 180; return Math.abs(wrapped) < 0.0001 ? 0 : Math.round(wrapped * 100) / 100; }
+function wrapDegrees(value: number) { const wrapped = signedDegrees(value); return Math.abs(wrapped) < 0.0001 ? 0 : Math.round(wrapped * 100) / 100; }
 /**
  * 从机位看向注视点的原朝向出发，再转向pan、俯仰tilt、翻滚roll（度）。用“画面上方向”up表示结果，
  * 俯仰越过±90°（翻跟头）、翻滚转整圈都连续，不会在头顶突然翻转。
@@ -296,7 +347,21 @@ export function getShotKeyValues(take: Pick<CameraTake, "frame" | "keys">, progr
   const frames = keys.length && keys[0]!.at <= 0.0001 ? keys : [start, ...keys];
   const times = frames.map(key => key.at);
   const channel = (pick: (key: (typeof frames)[number]) => number) => throughKeys(times, frames.map(pick), t);
-  return { focal: Math.exp(channel(key => Math.log(Math.max(1, key.focal)))), pan: channel(key => key.pan), tilt: channel(key => key.tilt), roll: channel(key => key.roll) };
+  const focal = clampFocal(Math.exp(channel(key => Math.log(Math.max(1, key.focal)))));
+  return { focal, pan: channel(key => key.pan), tilt: channel(key => key.tilt), roll: channel(key => key.roll) };
+}
+
+/** 段内离地米数；手录已有完整世界坐标，未指定高度的普通镜头也保留原机位 Y。 */
+export function getTakeHeight(take: CameraTake, progress: number): number | undefined {
+  if (take.recording?.length) return undefined;
+  const keys = take.keys?.filter(key => key.height !== undefined).sort((a, b) => a.at - b.at);
+  if (!keys?.length) return take.height;
+  const times = keys.map(key => key.at), heights = keys.map(key => key.height!);
+  if (take.height !== undefined && times[0]! > 0) {
+    times.unshift(0);
+    heights.unshift(take.height);
+  }
+  return throughKeys(times, heights, clampUnit(progress));
 }
 
 /** 每个锚点在轨迹曲线上的弧长位置（米）。 */
@@ -305,18 +370,26 @@ function anchorDistances(points: readonly Vector[]) {
   const lengths = pathLengths(curve);
   return points.map((_, index) => lengths[curve === points ? index : index * curveSteps]!);
 }
-/** 这一刻生效的跟踪：所在镜头段自己的，否则机位的。 */
-export function getCameraTrackingAt(camera: SceneCamera, time: number): CameraTracking | undefined {
-  return getCameraShotAt(camera, time)?.track ?? camera.track;
+/** 手录已经包含完整朝向和位置，不再叠加镜头段或机位的跟踪。 */
+function takeTracking(camera: SceneCamera, shot?: CameraShot) {
+  return shot?.recording?.length ? undefined : shot?.track ?? camera.track;
 }
-// ACT: 手持感：几组频率互不成倍数的正弦叠成平滑的随机晃动（位置、转向、俯仰、横滚各一路），由时间和镜头段决定，
-// 同一时刻永远是同一个晃法，拖播放头、反复预演都一样。跟踪、云台之后再叠加，像人扛着稳定器拍。
+export function getCameraTrackingAt(camera: SceneCamera, time: number): CameraTracking | undefined {
+  return getContinuousCameraTracking(camera, time);
+}
+// ACT: 风格只在跟踪、云台之后叠一次，手录存未叠风格的画面。新风格按机位取种子，拆段不重置相位。
 function seedOf(text: string) { let hash = 2166136261; for (let index = 0; index < text.length; index++) hash = Math.imul(hash ^ text.charCodeAt(index), 16777619); return (hash >>> 0) / 4294967296; }
 export function applyHandheld(pose: CameraFraming, camera: SceneCamera, time: number): CameraFraming {
-  const shot = getCameraShotAt(camera, time);
-  const amount = shot?.shake ?? 0;
-  if (!shot || amount <= 0) return pose;
-  const seed = seedOf(shot.id) * 100, t = time * (shot.shakeRate ?? 1);
+  const at = Number.isFinite(time) ? Math.max(0, time) : 0;
+  const shot = getContinuousCameraShot(camera, at)?.shot;
+  if (!shot || shot.style === "standard") return pose;
+  const steady = shot.style === "steadicam";
+  const amount = (shot.shake ?? (shot.style ? 0.35 : 0)) * (steady ? 0.3 : 1);
+  if (amount <= 0) return pose;
+  const fullClock = shot.style || shot.recording?.length;
+  const seed = seedOf(fullClock ? camera.id : shot.id) * 100;
+  const clock = fullClock ? at : Math.min(shot.end, Math.max(shot.start, at));
+  const t = clock * (shot.shakeRate ?? 1) * (steady ? 0.45 : 1);
   const noise = (channel: number) => {
     const phase = seed + channel * 7.31;
     return 0.55 * Math.sin(2 * Math.PI * 0.37 * t + phase) + 0.3 * Math.sin(2 * Math.PI * 0.91 * t + phase * 1.7) + 0.15 * Math.sin(2 * Math.PI * 2.3 * t + phase * 2.9);
@@ -373,23 +446,20 @@ export function getContinuousCameraShot(camera: SceneCamera, time: number): { sh
 
 /** 连续机位全程导出时这一刻生效的跟踪。 */
 export function getContinuousCameraTracking(camera: SceneCamera, time: number): CameraTracking | undefined {
-  return getContinuousCameraShot(camera, time)?.shot.track ?? camera.track;
+  return takeTracking(camera, getContinuousCameraShot(camera, time)?.shot);
 }
 
-/** 机位在成片第time秒的画面：落在镜头段里按镜头段走，否则是机位自身的画面；再按跟踪瞄准或跟随物体。 */
+/** 监看和单机位导出共用采样；成片是否上画仍由 getCameraShotAt 判定。 */
 export function sampleSceneCamera(camera: SceneCamera, time: number, resolve?: CameraSubjectResolver): CameraFraming {
-  const at = Number.isFinite(time) ? Math.max(0, time) : 0;
-  const shot = getCameraShotAt(camera, at);
-  const pose = shot ? sampleCameraTake(shot, (at - shot.start) / Math.max(0.000001, shot.end - shot.start)) : copyFraming(camera.frame);
-  return applyCameraTracking(pose, shot?.track ?? camera.track, resolve);
+  return sampleContinuousCamera(camera, time, resolve);
 }
 
-/** 单机位全程连续画面：无镜头段时沿用机位自身取景与跟踪；有镜头段时在首段前守起点、段内走运镜、段后守落幅。 */
+/** 普通镜头在段外守幅，手录始终按成片秒数走。单镜独立采样时传入仅含该段的 shots。 */
 export function sampleContinuousCamera(camera: SceneCamera, time: number, resolve?: CameraSubjectResolver): CameraFraming {
   const at = Number.isFinite(time) ? Math.max(0, time) : 0;
   const active = getContinuousCameraShot(camera, at);
-  const pose = active ? sampleCameraTake(active.shot, active.progress) : copyFraming(camera.frame);
-  return applyCameraTracking(pose, active?.shot.track ?? camera.track, resolve);
+  const pose = active ? sampleCameraTake(active.shot, active.progress, at) : copyFraming(camera.frame);
+  return applyCameraTracking(pose, takeTracking(camera, active?.shot), resolve);
 }
 
 export function applyCameraTracking(pose: CameraFraming, track: CameraTracking | undefined, resolve?: CameraSubjectResolver): CameraFraming {
@@ -418,24 +488,26 @@ export function getTopShotFront(cameras: readonly SceneCamera[]) {
   return cameras.reduce((top, camera) => Math.max(top, ...(camera.shots ?? []).map(shot => shot.front ?? 0)), 0);
 }
 
-/** 成片按机位分成的段（相邻同一机位合并），时间轴顶部“成片”行显示它。 */
+/** 成片行保留每个上画镜头的切点，同一镜头内仅在候选机位变化时再分段。 */
 export function getProgramSegments(cameras: readonly SceneCamera[], duration: number): { start: number; end: number; cameraId: string; choices: string[] }[] {
   const end = Math.max(duration, 0.000001);
   const times = new Set([0]);
   for (const camera of cameras) for (const shot of camera.shots ?? []) { times.add(shot.start); times.add(shot.end); }
   // choices：这一段时间里同时有镜头段的机位（多于一个就是重叠，可在成片行里选播哪个）。
   const segments: { start: number; end: number; cameraId: string; choices: string[] }[] = [];
-  let open = false;
+  let openShot: CameraShot | undefined;
   for (const time of [...times].filter(time => time >= 0 && time < end).sort((a, b) => a - b)) {
-    const camera = getProgramCamera(cameras, time);
+    const covering = getCoveringCameras(cameras, time);
+    const active = covering[0];
     const last = segments.at(-1);
     // 没有镜头段的空档不出现在成片行里。
-    if (!camera) { if (open && last) last.end = time; open = false; continue; }
-    const choices = getCoveringCameras(cameras, time).map(item => item.camera.id);
-    if (open && last && last.cameraId === camera.id && last.choices.join() === choices.join()) continue;
-    if (open && last) last.end = time;
+    if (!active) { if (openShot && last) last.end = time; openShot = undefined; continue; }
+    const { camera, shot } = active;
+    const choices = covering.map(item => item.camera.id);
+    if (openShot === shot && last && last.cameraId === camera.id && last.choices.join() === choices.join()) continue;
+    if (openShot && last) last.end = time;
     segments.push({ start: time, end, cameraId: camera.id, choices });
-    open = true;
+    openShot = shot;
   }
   return segments;
 }
@@ -464,15 +536,20 @@ export function createSceneCamera(id: string, name: string, frame: CameraFraming
 
 /**
  * ACT: 切割镜头段：在成片第time秒把一段镜头切成前后两段，后段id为newId。
- * 切点处机位位置、朝向、焦距、倾斜都接得上：前段的终点和后段的起点就是原镜头那一刻的画面，轨迹在切点处断开成两条。
+ * 普通运镜在切点处拆分轨迹；手拍只拆上画区间，完整录制和整轨编辑用的基准画面都不变。
  */
 export function splitCameraShot(camera: SceneCamera, shotId: string, time: number, newId: string): SceneCamera {
   const shot = getCameraShot(camera, shotId);
   if (!shot || !Number.isFinite(time) || time < shot.start + minShotSeconds - 1e-6 || time > shot.end - minShotSeconds + 1e-6) throw new Error("切点离镜头段两端太近（每段至少0.2秒）");
+  if (shot.recording?.length) {
+    const before = { ...shot, end: time };
+    const after = { ...shot, id: newId, start: time };
+    return { ...camera, shots: camera.shots!.flatMap(item => item.id === shotId ? [before, after] : [item]) };
+  }
   const progress = (time - shot.start) / (shot.end - shot.start);
   const amount = shot.easing === "linear" ? progress : progress * progress * (3 - 2 * progress);
   const { frame } = shot;
-  const actual = sampleCameraTake(shot, progress);
+  const actual = sampleCameraTake(shot, progress, time);
   const baseTarget = shot.aimEnd ? mixed(frame.target, shot.aimEnd, amount) : { ...frame.target };
   const baseFocal = frame.focalLength;
   const baseRoll = frame.roll ?? 0;
@@ -487,7 +564,8 @@ export function splitCameraShot(camera: SceneCamera, shotId: string, time: numbe
   // 关键点按时间分到前后两段；切点两边各补一个关键点，切开后焦段、朝向接得上。
   let headKeys: ShotKey[] | undefined, tailKeys: ShotKey[] | undefined;
   if (shot.keys?.length) {
-    const values = getShotKeyValues(shot, progress);
+    const height = getTakeHeight(shot, progress);
+    const values = { ...getShotKeyValues(shot, progress), ...(height !== undefined ? { height } : {}) };
     headKeys = [...shot.keys.filter(key => key.at < progress - 0.0001).map(key => ({ ...key, at: Math.min(1, key.at / progress) })), { id: shot.id + "-cut", at: 1, ...values }];
     tailKeys = [{ id: newId + "-cut", at: 0, ...values }, ...shot.keys.filter(key => key.at > progress + 0.0001).map(key => ({ ...key, at: Math.max(0, (key.at - progress) / (1 - progress)) }))];
   }
@@ -497,6 +575,7 @@ export function splitCameraShot(camera: SceneCamera, shotId: string, time: numbe
     ...(shot.aimEnd ? { aimEnd: baseTarget } : {}) };
   const tailFrame: CameraFraming = { position: tail ? { x: tail[0]!.x, y: tail[0]!.y, z: tail[0]!.z } : { ...frame.position }, target: baseTarget, focalLength: clampFocal(baseFocal), ...(Math.abs(baseRoll) > 0.0001 ? { roll: baseRoll } : {}) };
   const after: CameraShot = { ...shared, id: newId, start: time, end: shot.end, frame: separation(tailFrame.position, tailFrame.target) > 0.000001 ? tailFrame : toFraming(actual), ...keep(tail), ...(tailKeys ? { keys: tailKeys } : {}),
+    ...(tailKeys?.[0]?.height !== undefined ? { height: tailKeys[0].height } : {}),
     ...(shot.aimEnd ? { aimEnd: shot.aimEnd } : {}) };
   return { ...camera, shots: (camera.shots ?? []).flatMap(item => item.id === shot.id ? [before, after] : [item]) };
 }
@@ -510,11 +589,21 @@ export function removeCameraShot(camera: SceneCamera, shotId: string): SceneCame
   return shots.length ? { ...rest, shots } : rest;
 }
 
-const takeKeys = ["frame", "path", "aimEnd", "easing", "shake", "shakeRate", "track", "keys"] as const;
 export function getCameraTake(source: CameraTake | SceneCamera): CameraTake {
-  const { frame } = source;
-  const take = source as CameraTake;
-  return { frame, ...(take.path ? { path: take.path } : {}), ...(take.aimEnd ? { aimEnd: take.aimEnd } : {}), ...(take.easing && take.easing !== "smooth" ? { easing: take.easing } : {}), ...(take.shake ? { shake: take.shake } : {}), ...(take.shake && take.shakeRate && take.shakeRate !== 1 ? { shakeRate: take.shakeRate } : {}), ...(take.track ? { track: take.track } : {}), ...(take.keys?.length ? { keys: [...take.keys].sort((a, b) => a.at - b.at) } : {}) };
+  const { frame, recording, height, heightMode, style, shake, shakeRate, path, aimEnd, easing, track, keys }: CameraTake = source;
+  const take: CameraTake = { frame };
+  if (style) take.style = style;
+  if (shake !== undefined) take.shake = shake;
+  if (shakeRate !== undefined) take.shakeRate = shakeRate;
+  if (height !== undefined) take.height = height;
+  if (heightMode) take.heightMode = heightMode;
+  if (recording?.length) return { ...take, recording };
+  if (path) take.path = path;
+  if (aimEnd) take.aimEnd = aimEnd;
+  if (easing === "linear") take.easing = easing;
+  if (track) take.track = track;
+  if (keys?.length) take.keys = [...keys].sort((a, b) => a.at - b.at);
+  return take;
 }
 /** 改写一段镜头的取景；shotId为空时改机位自身的画面（只有frame）。 */
 export function updateCameraTake(camera: SceneCamera, shotId: string | null | undefined, patch: (take: CameraTake) => CameraTake): SceneCamera {
@@ -528,29 +617,40 @@ export function updateCameraTake(camera: SceneCamera, shotId: string | null | un
   }) };
 }
 
-// ACT: 取景窗里调画面是“整体改这段镜头”：把机位的位移加到整条轨迹上，注视点的位移、焦距倍率、横滚差同时加到起止两端，原来的运动保持不变。
+// ACT: 取景窗里调画面是“整体改这段镜头”：相同的位移、变焦和横滚差应用于轨迹或每一帧录制，保留原时间。
 export function reframeCameraTake(take: CameraTake, from: CameraFraming, to: CameraFraming): CameraTake {
   const move = difference(to.position, from.position), aim = difference(to.target, from.target);
   const zoom = to.focalLength / from.focalLength, turn = (to.roll ?? 0) - (from.roll ?? 0);
-  const shift = <T extends Vector>(point: T): T => ({ ...point, ...clampVector(added(point, move)) });
-  const frame: CameraFraming = { position: clampVector(added(take.frame.position, move)), target: clampVector(added(take.frame.target, aim)), focalLength: clampFocal(take.frame.focalLength * zoom), ...(Math.abs((take.frame.roll ?? 0) + turn) > 0.05 ? { roll: Math.max(-180, Math.min(180, (take.frame.roll ?? 0) + turn)) } : {}) };
+  const shift = (point: Vector) => clampVector(added(point, move));
+  const adjust = (source: CameraFraming): CameraFraming => {
+    const roll = turn ? signedDegrees((source.roll ?? 0) + turn) : source.roll;
+    return { position: shift(source.position), target: clampVector(added(source.target, aim)), focalLength: clampFocal(source.focalLength * zoom), ...(roll ? { roll } : {}) };
+  };
+  const frame = adjust(take.frame);
   if (separation(frame.position, frame.target) <= 0.000001) return take;
+  if (take.recording?.length) {
+    const recording = take.recording.map(item => ({ ...adjust(item), time: item.time }));
+    if (recording.some(item => separation(item.position, item.target) <= 0.000001)) return take;
+    return { ...take, frame, recording };
+  }
+  const lift = (height?: number) => height === undefined ? {} : { height: clampCoordinate(height + move.y) };
   return {
-    ...take, frame,
+    ...take, frame, ...lift(take.height),
     ...(take.path ? { path: take.path.map(shift) } : {}),
     ...(take.aimEnd ? { aimEnd: clampVector(added(take.aimEnd, aim)) } : {}),
     // 整体变焦时关键点的焦段一起按倍率变，推拉的节奏不变。
-    ...(take.keys?.length ? { keys: take.keys.map(key => ({ ...key, focal: clampFocal(key.focal * zoom) })) } : {}),
+    ...(take.keys?.length ? { keys: take.keys.map(key => ({ ...key, ...lift(key.height), focal: clampFocal(key.focal * zoom) })) } : {}),
   };
 }
 
 /** 把划出的线变成机位轨迹：起点就是机位的位置，镜头仍对着原来的注视点。 */
 export function setCameraTakePath(take: CameraTake, points: readonly PathPoint[]): CameraTake {
+  if (take.recording?.length) return take;
   const path = simplifyPath(points);
   if (path.length < 2 || getPathLength(path) < 0.05) { const { path: _path, ...rest } = take; return rest; }
   const frame = { ...copyFraming(take.frame), position: { x: path[0]!.x, y: path[0]!.y, z: path[0]!.z } };
   if (separation(frame.position, frame.target) <= 0.000001) return take;
-  return { ...take, frame, path };
+  return { ...getCameraTake(take), frame, path };
 }
 
 /**
@@ -638,7 +738,7 @@ export function lookCamera(framing: CameraFraming, yaw: number, pitch: number): 
 
 /** 云台横滚（荷兰角）：degrees向右倾为正。 */
 export function rollCamera(framing: CameraFraming, degrees: number): CameraFraming {
-  const value = (((framing.roll ?? 0) + degrees + 180) % 360 + 360) % 360 - 180;
+  const value = signedDegrees((framing.roll ?? 0) + degrees);
   const { roll: _roll, ...rest } = copyFraming(framing);
   return Math.abs(value) > 0.05 ? { ...rest, roll: Math.round(value * 100) / 100 } : rest;
 }
@@ -647,6 +747,12 @@ function shifted(framing: CameraFraming, delta: Vector) {
   const { position, target } = framing;
   for (const axis of ["x", "y", "z"] as const) delta[axis] = Math.min(10000 - Math.max(position[axis], target[axis]), Math.max(-10000 - Math.min(position[axis], target[axis]), delta[axis]));
   return withFraming(framing, added(position, delta), added(target, delta));
+}
+
+/** 在场景里拖动机身或注视点，另一端保持不动。 */
+export function dragCameraHandle(framing: CameraFraming, part: "position" | "target", delta: Vector): CameraFraming {
+  const next = { ...framing, [part]: clampVector(added(framing[part], delta)) };
+  return separation(next.position, next.target) > 0.1 ? next : framing;
 }
 
 /** 移动机位，注视点一起走：right、up、forward是沿画面右、上、前方向的米数，lift是沿世界竖直方向的米数。 */
@@ -709,7 +815,10 @@ const shotSizeHeights: Record<(typeof shotSizeKinds)[number], number> = { extrem
 
 /** 运镜：推拉沿视线、横移、升降、绕注视点40°环绕写成轨迹；摇35°、焦段拉长1.8倍写成关键点；clear回到固定机位。 */
 export function applyTakeMove(take: CameraTake, kind: (typeof cameraMoveKinds)[number], createId: () => string): CameraTake {
-  const { path: _path, keys: _keys, aimEnd: _aim, ...base } = take;
+  // 手拍是完整姿态轨迹，普通运镜（含清除运镜）不能替代或删除它。
+  if (take.recording?.length) return take;
+  const { path: _path, keys: _keys, aimEnd: _aim, ...base } = getCameraTake(take);
+  if (_keys?.some(key => key.height !== undefined)) base.height = getTakeHeight(take, 0);
   if (kind === "clear") return base;
   const position = base.frame.position, target = base.frame.target;
   const dx = target.x - position.x, dy = target.y - position.y, dz = target.z - position.z;
@@ -718,14 +827,21 @@ export function applyTakeMove(take: CameraTake, kind: (typeof cameraMoveKinds)[n
   const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
   const at = (offset: Vector, scale: number) => ({ x: position.x + offset.x * scale, y: position.y + offset.y * scale, z: position.z + offset.z * scale });
   const line = (end: Vector) => setCameraTakePath(base, [{ ...position }, end]);
-  const keyed = (values: { focal?: number; pan?: number }) => ({ ...base, keys: [{ id: createId(), at: 0, focal: base.frame.focalLength, pan: 0, tilt: 0, roll: 0 }, { id: createId(), at: 1, focal: values.focal ?? base.frame.focalLength, pan: values.pan ?? 0, tilt: 0, roll: 0 }] });
+  const keyed = (values: { focal?: number; pan?: number; height?: number }) => {
+    const first = { id: createId(), at: 0, focal: base.frame.focalLength, pan: 0, tilt: 0, roll: 0 };
+    return { ...base, keys: [first, { ...first, id: createId(), at: 1, ...values }] };
+  };
   switch (kind) {
     case "push": return line(at(forward, Math.min(distance * 0.35, 6)));
     case "pull": return line(at(forward, -Math.min(distance * 0.35, 6)));
     case "truckLeft": return line(at(right, -clamp(distance * 0.3, 1, 6)));
     case "truckRight": return line(at(right, clamp(distance * 0.3, 1, 6)));
-    case "craneUp": return line(at({ x: 0, y: 1, z: 0 }, clamp(distance * 0.25, 1, 4)));
-    case "craneDown": return line(at({ x: 0, y: 1, z: 0 }, -Math.min(clamp(distance * 0.25, 1, 4), Math.max(0.3, position.y - 0.4))));
+    case "craneUp": case "craneDown": {
+      const rise = clamp(distance * 0.25, 1, 4);
+      const delta = kind === "craneUp" ? rise : -Math.min(rise, Math.max(0.3, (base.height ?? position.y) - 0.4));
+      // 已锁离地高度时，视口会覆盖轨迹的 Y，改用高度关键帧升降。
+      return base.height === undefined ? line(at({ x: 0, y: 1, z: 0 }, delta)) : keyed({ height: clampCoordinate(base.height + delta) });
+    }
     case "orbitLeft": case "orbitRight": {
       const sign = kind === "orbitLeft" ? -1 : 1, radius = Math.hypot(position.x - target.x, position.z - target.z), start = Math.atan2(position.x - target.x, position.z - target.z);
       return setCameraTakePath(base, Array.from({ length: 5 }, (_, index) => { const angle = start + sign * (index / 4) * 40 * Math.PI / 180; return { x: target.x + Math.sin(angle) * radius, y: position.y, z: target.z + Math.cos(angle) * radius }; }));
@@ -749,10 +865,7 @@ export function applyTakeSize(take: CameraTake, kind: (typeof shotSizeKinds)[num
     next = { x: target.x + (position.x - target.x) * scale, y: target.y + (position.y - target.y) * scale, z: target.z + (position.z - target.z) * scale };
   }
   const frame = { ...take.frame, position: next, focalLength: Math.round(focal * 10) / 10 };
-  const factor = frame.focalLength / take.frame.focalLength;
-  const shift = { x: next.x - position.x, y: next.y - position.y, z: next.z - position.z };
-  const path = take.path?.map(point => ({ x: point.x + shift.x, y: point.y + shift.y, z: point.z + shift.z }));
-  return { ...take, frame, ...(path ? { path } : {}), ...(take.keys ? { keys: take.keys.map(key => ({ ...key, focal: Math.max(focalLimits.min, Math.min(focalLimits.max, key.focal * factor)) })) } : {}) };
+  return reframeCameraTake(take, take.frame, frame);
 }
 
 // ACT: 机位角度（分镜表最基本的一项）：平视、俯拍、仰拍、顶拍机位绕注视点上下转到对应仰角（距离不变，轨迹一起平移）；荷兰角给画面加15°倾斜（再点一次扶正）。
@@ -762,8 +875,7 @@ export function applyTakeAngle(take: CameraTake, kind: (typeof cameraAngleKinds)
   const frame = take.frame;
   if (kind === "dutch") {
     const roll = Math.abs(frame.roll ?? 0) > 1 ? 0 : 15;
-    const { roll: _roll, ...rest } = frame;
-    return { ...take, frame: roll ? { ...rest, roll } : rest };
+    return reframeCameraTake(take, frame, { ...frame, roll });
   }
   const { position, target } = frame;
   const distance = Math.hypot(position.x - target.x, position.y - target.y, position.z - target.z) || 1;
@@ -774,9 +886,7 @@ export function applyTakeAngle(take: CameraTake, kind: (typeof cameraAngleKinds)
   // 仰拍机位不能钻到地下：离地至少0.25米，不够就把仰角收小。
   if (target.y + Math.sin(elevation) * distance < 0.25) elevation = Math.asin(Math.max(-1, Math.min(1, (0.25 - target.y) / distance)));
   const next = { x: target.x + dir.x * Math.cos(elevation) * distance, y: target.y + Math.sin(elevation) * distance, z: target.z + dir.z * Math.cos(elevation) * distance };
-  const shift = { x: next.x - position.x, y: next.y - position.y, z: next.z - position.z };
-  const path = take.path?.map(point => ({ x: point.x + shift.x, y: point.y + shift.y, z: point.z + shift.z }));
-  return { ...take, frame: { ...frame, position: { x: Math.round(next.x * 100) / 100, y: Math.round(next.y * 100) / 100, z: Math.round(next.z * 100) / 100 } }, ...(path ? { path } : {}) };
+  return reframeCameraTake(take, frame, { ...frame, position: { x: Math.round(next.x * 100) / 100, y: Math.round(next.y * 100) / 100, z: Math.round(next.z * 100) / 100 } });
 }
 /** 按机位和注视点的高低差说角度：顶拍、俯拍、平视、仰拍；有明显倾斜时加“荷兰角”。 */
 export function describeCameraAngle(frame: { position: Vector; target: Vector; roll?: number }) {
@@ -792,7 +902,7 @@ function roundCutTime(value: number) {
 
 /**
  * 在 [start, end] 区间内将成片切镜轨切换到指定机位：
- * 腾出目标机位在该区间的冲突段，写入或置顶镜头段并赋予最高 front 优先级。
+ * 在切点处拆段，保留区间内各自的运镜和手录，只补空档并置顶。
  */
 export function switchProgramSegmentCamera(
   cameras: readonly SceneCamera[],
@@ -807,15 +917,33 @@ export function switchProgramSegmentCamera(
   const topFront = getTopShotFront(cameras) + 1;
   return cameras.map(camera => {
     if (camera.id !== targetCameraId) return camera;
-    const kept: CameraShot[] = [];
-    for (const shot of camera.shots ?? []) {
-      if (shot.end <= start + 1e-6 || shot.start >= end - 1e-6) { kept.push(shot); continue; }
-      if (shot.start < start - minShotSeconds + 1e-6) kept.push({ ...shot, end: start });
-      if (shot.end > end + minShotSeconds - 1e-6) kept.push({ ...shot, id: createId(), start: end });
+    let divided = camera;
+    for (const cut of [start, end]) {
+      const shot = getCameraShotAt(divided, cut);
+      if (shot && cut > shot.start + 1e-6 && cut < shot.end - 1e-6) divided = splitCameraShot(divided, shot.id, cut, createId());
     }
-    const baseFrame = toFraming(sampleSceneCamera(camera, start));
-    const inserted: CameraShot = { id: createId(), start, end, frame: baseFrame, front: topFront };
-    const shots = [...kept, inserted].sort((a, b) => a.start - b.start).slice(0, 64);
+    const shots: CameraShot[] = [];
+    let cursor = start;
+    const fillGap = (until: number) => {
+      if (until - cursor <= 1e-6) return;
+      if (until - cursor < minShotSeconds - 1e-6) throw new Error("切镜后需补的空档不足0.2秒，请调整切点");
+      const active = getContinuousCameraShot(camera, cursor);
+      const { heightMode, style, shake, shakeRate, track } = active?.shot ?? {};
+      const take = active?.shot.recording?.length ? getCameraTake(active.shot) : getCameraTake({
+        frame: toFraming(sampleSceneCamera(camera, cursor)),
+        height: active && getTakeHeight(active.shot, active.progress), heightMode, style, shake, shakeRate, track,
+      });
+      shots.push({ ...take, id: createId(), start: cursor, end: until, front: topFront });
+    };
+    for (const shot of divided.shots ?? []) {
+      if (shot.end <= start + 1e-6 || shot.start >= end - 1e-6) { shots.push(shot); continue; }
+      fillGap(shot.start);
+      shots.push({ ...shot, front: topFront });
+      cursor = shot.end;
+    }
+    fillGap(end);
+    if (shots.length > 64) throw new Error("切镜后该机位超过64段，请先精简镜头段");
+    shots.sort((a, b) => a.start - b.start);
     return cameraTrackSchema.parse({ ...camera, enabled: true, shots });
   });
 }
@@ -832,13 +960,13 @@ export function cutProgramToCamera(
   createId: () => string,
 ): SceneCamera[] {
   const at = roundCutTime(time);
-  if (at >= maxFilmSeconds - minShotSeconds) return [...cameras];
-  const shotsDuration = getCamerasDuration(cameras);
-  const total = Math.min(maxFilmSeconds, shotsDuration > 0 ? Math.max(duration, shotsDuration) : Math.max(minFilmSeconds, duration));
+  const minDuration = minShotSeconds - 1e-6;
+  if (maxFilmSeconds - at < minDuration) return [...cameras];
+  const total = Math.min(maxFilmSeconds, Math.max(duration, getCamerasDuration(cameras)) || minFilmSeconds);
   const segments = getProgramSegments(cameras, total);
   const current = segments.find(segment => at >= segment.start && at < segment.end);
-  const nextBoundary = segments.find(segment => segment.start > at + minShotSeconds)?.start;
-  let end = current && current.end - at >= minShotSeconds ? Math.min(maxFilmSeconds, current.end) : Math.min(maxFilmSeconds, nextBoundary ?? total);
-  if (end - at < minShotSeconds) end = Math.min(maxFilmSeconds, roundCutTime(Math.max(total, at + 3)));
+  const nextBoundary = segments.find(segment => segment.start - at >= minDuration)?.start;
+  let end = current && current.end - at >= minDuration ? Math.min(maxFilmSeconds, current.end) : Math.min(maxFilmSeconds, nextBoundary ?? total);
+  if (end - at < minDuration) end = Math.min(maxFilmSeconds, roundCutTime(Math.max(total, at + 3)));
   return switchProgramSegmentCamera(cameras, at, end, targetCameraId, createId);
 }
