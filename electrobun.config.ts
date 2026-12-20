@@ -10,7 +10,7 @@ export default {
   app: {
     name: "WauleFlow",
     identifier: "com.wauleflow.desktop",
-    version: process.env.appVersion ?? "0.1.10",
+    version: process.env.appVersion ?? "0.1.11",
     urlSchemes: ["wauleflow", "yingflow", "newyingzo"],
   },
   build: {
