@@ -266,9 +266,25 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
   const capabilities = asRecord(item.capabilities ?? item.model_info ?? item.modelInfo);
   const imageSizes = asStringArray(item.image_sizes ?? item.imageSizes ?? capabilities.image_sizes ?? capabilities.imageSizes);
   const imageRatios = asStringArray(item.image_ratios ?? item.imageRatios ?? capabilities.image_ratios ?? capabilities.imageRatios);
-  const durationResolutionMap = normalizeDurationResolutionMap(
+  const rawDurationResolutionMap = normalizeDurationResolutionMap(
     item.duration_resolution_map ?? item.durationResolutionMap ?? capabilities.duration_resolution_map ?? capabilities.durationResolutionMap,
   );
+  const filteredDurationResolutionMap = type === "video" && isMuseVideo20Model(id) && rawDurationResolutionMap
+    ? rawDurationResolutionMap.flatMap(row => {
+      const filteredDurations = row.duration.filter(item => item >= 4 && item <= 30);
+      if (!filteredDurations.length) return [];
+      if (!row.ratio?.length) {
+        return [{ duration: filteredDurations, resolution: row.resolution }];
+      }
+      const filteredRatios = row.ratio.filter(entry => entry.trim().toLowerCase() !== "21:9");
+      return [{
+        duration: filteredDurations,
+        resolution: row.resolution,
+        ...(filteredRatios.length ? { ratio: filteredRatios } : {}),
+      }];
+    })
+    : rawDurationResolutionMap;
+  const durationResolutionMap = filteredDurationResolutionMap?.length ? filteredDurationResolutionMap : undefined;
   const mode = (item.mode ?? capabilities.mode) as MediaModel["mode"];
   const audio = (item.audio ?? capabilities.audio) as MediaModel["audio"];
   const voices = type === "audio" ? normalizeAudioVoices(item.voices ?? capabilities.voices) : undefined;

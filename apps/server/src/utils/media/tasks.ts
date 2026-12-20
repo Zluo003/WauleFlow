@@ -288,7 +288,7 @@ async function execute(task: MediaTask, resume: boolean) {
         const code = (cause as { code?: string } | null)?.code;
         record.state = code === "MEDIA_TASK_CANCELLED"
           ? "cancelled"
-          : notSubmitted || code === "MEDIA_TASK_FAILED"
+          : notSubmitted || code === "MEDIA_TASK_FAILED" || code === "MEDIA_TASK_EXPIRED"
             ? "failed"
             : "interrupted";
         const result = errorFromCause(cause);

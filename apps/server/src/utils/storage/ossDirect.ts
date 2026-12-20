@@ -18,6 +18,23 @@ export const maxOssFileBytes = Number.MAX_SAFE_INTEGER;
 const headTailBytes = 4096;
 const defaultMultipartConcurrency = 4;
 const maxDownloadResumeRetries = 3;
+const downloadRetryDelayMs = 1500;
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise(resolve => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export type OssUploadPurpose = "input" | "relay" | "thumb";
 
@@ -394,8 +411,9 @@ export async function downloadUrlToFileStream(options: {
           signal,
         });
       } catch (error) {
-        if (!signal?.aborted && offset > 0 && resumeAttempts < maxDownloadResumeRetries) {
+        if (!signal?.aborted && resumeAttempts < maxDownloadResumeRetries) {
           resumeAttempts += 1;
+          await sleepWithAbort(downloadRetryDelayMs * resumeAttempts, signal);
           continue;
         }
         throw error;
@@ -467,7 +485,7 @@ export async function downloadUrlToFileStream(options: {
           try {
             readResult = await reader.read();
           } catch (error) {
-            if (!signal?.aborted && offset > 0 && resumeAttempts < maxDownloadResumeRetries) {
+            if (!signal?.aborted && resumeAttempts < maxDownloadResumeRetries) {
               streamInterrupted = true;
               break;
             }
@@ -501,11 +519,13 @@ export async function downloadUrlToFileStream(options: {
 
       if (streamInterrupted) {
         resumeAttempts += 1;
+        await sleepWithAbort(downloadRetryDelayMs * resumeAttempts, signal);
         continue;
       }
       if (totalBytes !== undefined && offset < totalBytes) {
         if (offset > 0 && resumeAttempts < maxDownloadResumeRetries) {
           resumeAttempts += 1;
+          await sleepWithAbort(downloadRetryDelayMs * resumeAttempts, signal);
           continue;
         }
       }

@@ -183,7 +183,7 @@ function resolveVideoTaskType(rawOther: Record<string, unknown> | undefined): st
 const seedAudioModelId = "seed-audio-1.5";
 const kling45ModelId = "kling-4.5-preview";
 const kling45Ratios = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"]);
-const museVideo20Ratios = new Set(["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"]);
+const museVideo20Ratios = new Set(["16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"]);
 
 function isSeedAudioModel(modelId: string): boolean {
   return modelId.trim().toLowerCase() === seedAudioModelId;
@@ -261,8 +261,8 @@ function validateMuseVideo20Request(request: MediaGenerationRequest): void {
   if (res && res !== "720p") {
     invalid("Muse Video 2.0 仅支持 720p 分辨率");
   }
-  if (request.duration !== undefined && (!Number.isInteger(request.duration) || request.duration < 4 || request.duration > 60)) {
-    invalid("Muse Video 2.0 视频时长须为 4 至 60 秒的整数");
+  if (request.duration !== undefined && (!Number.isInteger(request.duration) || request.duration < 4 || request.duration > 30)) {
+    invalid("Muse Video 2.0 视频时长须为 4 至 30 秒的整数");
   }
   const hasFirstFrame = Boolean(request.firstFrame);
   const hasLastFrame = Boolean(request.lastFrame);
@@ -293,7 +293,7 @@ function validateMuseVideo20Request(request: MediaGenerationRequest): void {
   if (!hasFrameInput) {
     const ratio = (request.ratio ?? "").trim().toLowerCase();
     if (ratio && !museVideo20Ratios.has(ratio)) {
-      invalid(`Muse Video 2.0 不支持画幅比例 ${request.ratio}，请从 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9 / adaptive 中选择`);
+      invalid(`Muse Video 2.0 不支持画幅比例 ${request.ratio}，请从 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / adaptive 中选择`);
     }
   }
 }
@@ -627,12 +627,37 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function extractCloudTaskError(task: CloudMediaTaskResponse): string {
+const pollNormalMaxDelayMs = 5000;
+const pollRetryBackoffMs = [2000, 5000, 10000, 15000] as const;
+const pollTransientFailureWindowMs = 10 * 60 * 1000;
+const submitRecoverRetryDelaysMs = [2000, 4000] as const;
+
+function isTransientCloudError(cause: unknown, externalSignal?: AbortSignal): boolean {
+  if (externalSignal?.aborted) return false;
+  const code = typeof (cause as { code?: unknown } | null)?.code === "string"
+    ? (cause as { code: string }).code
+    : "";
+  if (code === "MEDIA_TASK_FAILED" || code === "MEDIA_TASK_CANCELLED" || code === "MEDIA_TASK_EXPIRED") {
+    return false;
+  }
+  const status = typeof (cause as { status?: unknown } | null)?.status === "number"
+    ? (cause as { status: number }).status
+    : undefined;
+  if (status !== undefined) {
+    return status === 408 || status === 429 || status >= 500;
+  }
+  if (cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")) {
+    return true;
+  }
+  return true;
+}
+
+function extractCloudTaskError(task: CloudMediaTaskResponse, fallback = "云端媒体生成任务执行失败"): string {
   if (typeof task.error === "string" && task.error.trim()) return task.error.trim();
   if (task.error && typeof task.error === "object" && typeof task.error.message === "string" && task.error.message.trim()) {
     return task.error.message.trim();
   }
-  return "云端媒体生成任务执行失败";
+  return fallback;
 }
 
 function normalizeCloudOutputs(
@@ -752,12 +777,32 @@ async function findCloudTaskByClientTaskId(clientTaskId: string, signal?: AbortS
       method: "GET",
       authenticated: true,
       query: { client_task_id: clientTaskId, page: 1, page_size: 5 },
-      timeoutMs: 15000,
+      timeoutMs: 20000,
       signal,
     },
   );
   const list = Array.isArray(raw) ? raw : Array.isArray(raw.items) ? raw.items : Array.isArray(raw.data) ? raw.data : [];
   return list.find(item => item.client_task_id === clientTaskId) ?? list[0] ?? null;
+}
+
+async function recoverSubmittedCloudTask(clientTaskId: string, signal?: AbortSignal): Promise<CloudMediaTaskResponse | null> {
+  for (let attempt = 0; attempt <= submitRecoverRetryDelaysMs.length; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      const recovered = await findCloudTaskByClientTaskId(clientTaskId, signal);
+      if (resolveRemoteTaskId(recovered)) {
+        return recovered;
+      }
+    } catch (cause) {
+      if (signal?.aborted) throw signal.reason ?? cause;
+      if (!isTransientCloudError(cause, signal)) return null;
+    }
+    const waitMs = submitRecoverRetryDelaysMs[attempt];
+    if (waitMs !== undefined) {
+      await sleepWithAbort(waitMs, signal);
+    }
+  }
+  return null;
 }
 
 async function pollCloudTaskUntilDone(
@@ -768,9 +813,35 @@ async function pollCloudTaskUntilDone(
 ): Promise<{ assets: NonNullable<MediaGenerationCheckpoint["assets"]>; draft?: ProviderTaskData }> {
   let delayMs = 1500;
   let invalidStatusCount = 0;
+  let transientFailureStartedAt: number | undefined;
+  let transientFailureCount = 0;
   while (true) {
     signal?.throwIfAborted();
-    const detail = await queryCloudTaskById(remoteTaskId, signal);
+    let detail: CloudMediaTaskResponse;
+    try {
+      detail = await queryCloudTaskById(remoteTaskId, signal);
+    } catch (cause) {
+      if (signal?.aborted) throw signal.reason ?? cause;
+      if (!isTransientCloudError(cause, signal)) throw cause;
+      const now = Date.now();
+      transientFailureStartedAt ??= now;
+      transientFailureCount += 1;
+      if (now - transientFailureStartedAt >= pollTransientFailureWindowMs) {
+        const reason = cause instanceof Error && cause.message.trim() ? cause.message.trim() : "网络连接异常";
+        throw Object.assign(
+          new Error(`连续 10 分钟无法查询云端任务状态（${reason}），请检查网络后复查任务`),
+          { status: 504, code: "MEDIA_TASK_POLL_TIMEOUT" },
+        );
+      }
+      const backoffMs = pollRetryBackoffMs[Math.min(transientFailureCount - 1, pollRetryBackoffMs.length - 1)]!;
+      await sleepWithAbort(backoffMs, signal);
+      continue;
+    }
+    if (transientFailureStartedAt !== undefined) {
+      transientFailureStartedAt = undefined;
+      transientFailureCount = 0;
+      delayMs = 2000;
+    }
     const status = detail && typeof detail === "object" && !Array.isArray(detail) && typeof detail.status === "string"
       ? detail.status.trim().toLowerCase()
       : "";
@@ -780,7 +851,7 @@ async function pollCloudTaskUntilDone(
         throw Object.assign(new Error("云端任务状态响应格式无效"), { status: 502, code: "MEDIA_TASK_FAILED" });
       }
       await sleepWithAbort(delayMs, signal);
-      delayMs = Math.min(5000, Math.round(delayMs * 1.35));
+      delayMs = Math.min(pollNormalMaxDelayMs, Math.round(delayMs * 1.35));
       continue;
     }
     invalidStatusCount = 0;
@@ -799,12 +870,19 @@ async function pollCloudTaskUntilDone(
       getNewYingzoChannel().invalidateSessionCache();
       throw Object.assign(new Error(extractCloudTaskError(detail)), { status: 502, code: "MEDIA_TASK_FAILED" });
     }
+    if (status === "expired" || status === "timeout" || status === "timed_out") {
+      getNewYingzoChannel().invalidateSessionCache();
+      throw Object.assign(
+        new Error(extractCloudTaskError(detail, "媒体生成任务已超时，预扣费用已自动退还")),
+        { status: 504, code: "MEDIA_TASK_EXPIRED" },
+      );
+    }
     if (status === "cancelled" || status === "canceled") {
       getNewYingzoChannel().invalidateSessionCache();
       throw Object.assign(new Error("媒体生成任务已取消"), { status: 499, code: "MEDIA_TASK_CANCELLED" });
     }
     await sleepWithAbort(delayMs, signal);
-    delayMs = Math.min(5000, Math.round(delayMs * 1.35));
+    delayMs = Math.min(pollNormalMaxDelayMs, Math.round(delayMs * 1.35));
   }
 }
 
@@ -955,35 +1033,48 @@ async function executeMedia(
 
       signal?.throwIfAborted();
       markSubmitted();
-      const submittedTask = await fetchCloudJson<CloudMediaTaskResponse>("/v1/media/tasks", {
-        method: "POST",
-        authenticated: true,
-        headers: { "Idempotency-Key": clientTaskId },
-        body: {
-          client_task_id: clientTaskId,
-          modality: mediaType,
-          action,
-          ...(taskType ? { task_type: taskType } : {}),
-          model: request.modelId,
-          input: isDraftUpgrade
-            ? { prompt: "" }
-            : {
-                prompt: request.prompt,
-                ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-                ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
-                ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
-                ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
-                ...(maskKey ? { mask_key: maskKey } : {}),
-                ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
-                ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
-                ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
-              },
-          input_meta: buildInputMeta(request, videoDurations),
-          params: buildParamsPayload(mediaType, request, { frameModeOmitsRatio }),
-        },
-        timeoutMs: 30000,
-        signal,
-      });
+      let submittedTask: CloudMediaTaskResponse;
+      try {
+        submittedTask = await fetchCloudJson<CloudMediaTaskResponse>("/v1/media/tasks", {
+          method: "POST",
+          authenticated: true,
+          headers: { "Idempotency-Key": clientTaskId },
+          body: {
+            client_task_id: clientTaskId,
+            modality: mediaType,
+            action,
+            ...(taskType ? { task_type: taskType } : {}),
+            model: request.modelId,
+            input: isDraftUpgrade
+              ? { prompt: "" }
+              : {
+                  prompt: request.prompt,
+                  ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
+                  ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
+                  ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
+                  ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
+                  ...(maskKey ? { mask_key: maskKey } : {}),
+                  ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
+                  ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
+                  ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
+                },
+            input_meta: buildInputMeta(request, videoDurations),
+            params: buildParamsPayload(mediaType, request, { frameModeOmitsRatio }),
+          },
+          timeoutMs: 60000,
+          signal,
+        });
+      } catch (submitCause) {
+        if (signal?.aborted || !isTransientCloudError(submitCause, signal)) {
+          throw submitCause;
+        }
+        // 提交阶段发生超时或瞬时网络错误时，网关可能已按 Idempotency-Key 建单，先按 clientTaskId 找回并无缝衔接轮询
+        const recovered = await recoverSubmittedCloudTask(clientTaskId, signal);
+        if (!recovered) {
+          throw submitCause;
+        }
+        submittedTask = recovered;
+      }
 
       remoteTaskId = resolveRemoteTaskId(submittedTask);
       if (!remoteTaskId) {
@@ -992,7 +1083,7 @@ async function executeMedia(
       // 异步任务已创建并完成预扣费，立即失效本地余额缓存以便前端拉取最新可用余额与在途冻结额
       getNewYingzoChannel().invalidateSessionCache();
       await task?.save({ providerData: { remoteTaskId, clientTaskId } });
-      const initialStatus = (submittedTask.status || "").toLowerCase();
+      const initialStatus = (submittedTask.status || "").trim().toLowerCase();
       if (initialStatus === "succeeded" || initialStatus === "completed") {
         task?.onProgress?.(100);
         assets = normalizeCloudOutputs(submittedTask, mediaType);
@@ -1000,6 +1091,15 @@ async function executeMedia(
         if (submittedDraft) {
           await task?.save({ providerData: { remoteTaskId, clientTaskId, draft: submittedDraft } });
         }
+      } else if (initialStatus === "failed" || initialStatus === "error") {
+        throw Object.assign(new Error(extractCloudTaskError(submittedTask)), { status: 502, code: "MEDIA_TASK_FAILED" });
+      } else if (initialStatus === "expired" || initialStatus === "timeout" || initialStatus === "timed_out") {
+        throw Object.assign(
+          new Error(extractCloudTaskError(submittedTask, "媒体生成任务已超时，预扣费用已自动退还")),
+          { status: 504, code: "MEDIA_TASK_EXPIRED" },
+        );
+      } else if (initialStatus === "cancelled" || initialStatus === "canceled") {
+        throw Object.assign(new Error("媒体生成任务已取消"), { status: 499, code: "MEDIA_TASK_CANCELLED" });
       } else {
         if (typeof submittedTask.progress === "number" && Number.isFinite(submittedTask.progress)) {
           task?.onProgress?.(Math.max(0, Math.min(100, Math.round(submittedTask.progress))));

@@ -50,6 +50,5 @@
   "暂无生成视频": "Belum ada video yang dibuat",
   "首尾帧": "Bingkai awal & akhir",
   "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定": "Gambar referensi digunakan berurutan sebagai frame awal dan akhir; rasio aspek ditentukan secara otomatis",
-  "原生支持至 30 秒，超过 30 秒将自动智能体拼接": "Didukung secara native hingga 30 detik; durasi di atas 30 detik akan disambung otomatis oleh agen",
   "首尾帧模式下由首尾帧自动决定画幅，不传递比例": "Pada mode frame awal/akhir, rasio aspek ditentukan otomatis dari frame dan tidak dikirim"
 }

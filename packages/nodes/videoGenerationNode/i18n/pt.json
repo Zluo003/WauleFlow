@@ -50,6 +50,5 @@
   "暂无生成视频": "Nenhum vídeo gerado ainda",
   "首尾帧": "Primeiro e último quadro",
   "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定": "As imagens de referência são usadas em ordem como primeiro e último quadros; a proporção é definida automaticamente",
-  "原生支持至 30 秒，超过 30 秒将自动智能体拼接": "Suporte nativo até 30s; durações acima de 30s são unidas automaticamente pelo agente",
   "首尾帧模式下由首尾帧自动决定画幅，不传递比例": "No modo de primeiro e último quadro, a proporção é definida pelos quadros e não é enviada"
 }

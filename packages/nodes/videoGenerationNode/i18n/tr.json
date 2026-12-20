@@ -50,6 +50,5 @@
   "暂无生成视频": "Henüz oluşturulmuş video yok",
   "首尾帧": "İlk ve son çerçeve",
   "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定": "Görsel referansları sırayla ilk ve son kare olarak kullanılır; en-boy oranı otomatik olarak belirlenir",
-  "原生支持至 30 秒，超过 30 秒将自动智能体拼接": "30 saniyeye kadar yerel olarak desteklenir; 30 saniyeyi aşan süreler ajan tarafından otomatik birleştirilir",
   "首尾帧模式下由首尾帧自动决定画幅，不传递比例": "İlk/son kare modunda en-boy oranı karelere göre otomatik belirlenir ve oran gönderilmez"
 }

@@ -50,6 +50,5 @@
   "暂无生成视频": "Belum ada video yang dihasilkan",
   "首尾帧": "Bingkai pertama & akhir",
   "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定": "Imej rujukan digunakan mengikut urutan sebagai bingkai pertama dan terakhir; nisbah aspek ditentukan secara automatik",
-  "原生支持至 30 秒，超过 30 秒将自动智能体拼接": "Sokongan asli sehingga 30 saat; tempoh melebihi 30 saat akan disambung secara automatik oleh ejen",
   "首尾帧模式下由首尾帧自动决定画幅，不传递比例": "Dalam mod bingkai pertama/terakhir, nisbah aspek ditentukan oleh bingkai dan tidak dihantar"
 }

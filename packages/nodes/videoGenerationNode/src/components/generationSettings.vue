@@ -26,7 +26,6 @@
           </el-select>
         </div>
       </div>
-      <div v-if="showLongDurationHint" class="settingsNotice">原生支持至 30 秒，超过 30 秒将自动智能体拼接</div>
       <template v-if="!retake">
         <template v-if="omitRatio">
           <div class="sectionLabel">视频比例</div>
@@ -87,14 +86,6 @@ const mappings = computed(() => props.model?.durationResolutionMap ?? []);
 const durations = computed(() => props.retake ? [] : [...new Set(mappings.value.flatMap(item => item.duration))].sort((a, b) => a - b));
 const resolutions = computed(() => resolutionsFor(duration.value));
 const draftEnabled = computed(() => props.model?.supportsDraftMode === true && resolution.value === "480p");
-const isMuseVideo20 = computed(() => {
-  const normalized = (props.model?.modelId ?? "").trim().toLowerCase();
-  return normalized === "muse-video-2.0"
-    || normalized === "muse-video-2"
-    || normalized === "muse-video-2-0"
-    || normalized === "muse_video_2_0";
-});
-const showLongDurationHint = computed(() => !props.retake && isMuseVideo20.value && typeof duration.value === "number" && duration.value > 30);
 
 function selectResolution(value: string) {
   resolution.value = value;

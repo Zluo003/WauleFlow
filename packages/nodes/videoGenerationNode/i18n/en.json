@@ -50,6 +50,5 @@
   "暂无可用视频模型，请先登录账号": "No video models available. Please sign in first.",
   "首尾帧": "First & last frames",
   "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定": "Image references are used in order as the first and last frames; aspect ratio is determined automatically",
-  "原生支持至 30 秒，超过 30 秒将自动智能体拼接": "Natively supports up to 30s; durations over 30s are automatically stitched by the agent",
   "首尾帧模式下由首尾帧自动决定画幅，不传递比例": "In first/last frame mode, aspect ratio is determined by the frames and is not sent"
 }

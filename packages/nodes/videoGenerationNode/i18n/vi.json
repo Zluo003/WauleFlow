@@ -50,6 +50,5 @@
   "暂无生成视频": "Chưa có video được tạo",
   "首尾帧": "Khung hình đầu và cuối",
   "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定": "Ảnh tham chiếu được dùng theo thứ tự làm khung đầu và khung cuối; tỷ lệ khung hình được xác định tự động",
-  "原生支持至 30 秒，超过 30 秒将自动智能体拼接": "Hỗ trợ gốc tối đa 30 giây; vượt quá 30 giây tác nhân sẽ tự động ghép nối",
   "首尾帧模式下由首尾帧自动决定画幅，不传递比例": "Ở chế độ khung đầu/cuối, tỷ lệ khung hình do các khung quyết định tự động và không gửi kèm"
 }
