@@ -2,8 +2,8 @@
   <el-popover v-model:visible="settingsVisible" trigger="click" placement="top-start" width="min(340px, calc(100vw - 24px))" :disabled="disabled" :showArrow="false" :popperStyle="{ padding: '14px' }">
     <template #reference>
       <el-button class="settingsButton" text size="small" :disabled="disabled" :aria-expanded="settingsVisible" aria-label="视频生成设置">
-        <span class="ratioShape" :style="ratioStyle(ratio)" aria-hidden="true" />
-        <span>{{ [formatRatio(ratio), formatSummaryResolution(resolution), duration && !retake ? `${duration}秒` : ''].filter(Boolean).join(' · ') }}</span>
+        <span v-if="!omitRatio && !retake" class="ratioShape" :style="ratioStyle(ratio)" aria-hidden="true" />
+        <span>{{ [omitRatio || retake ? '' : formatRatio(ratio), formatSummaryResolution(resolution), duration && !retake ? `${duration}秒` : ''].filter(Boolean).join(' · ') }}</span>
         <component :is="settingsVisible ? IconChevronDown : IconChevronUp" :size="14" aria-hidden="true" />
       </el-button>
     </template>
@@ -15,7 +15,7 @@
       <div v-if="durations.length || resolutions.length" class="outputOptions">
         <div v-if="durations.length" class="outputField">
           <div class="sectionLabel">时长</div>
-          <el-select v-model="duration" :disabled="disabled" :teleported="false" aria-label="视频时长">
+          <el-select v-model="duration" :disabled="disabled" :filterable="durations.length > 15" :teleported="false" aria-label="视频时长">
             <el-option v-for="item in durations" :key="item" :value="item" :label="`${item}秒`" />
           </el-select>
         </div>
@@ -26,15 +26,24 @@
           </el-select>
         </div>
       </div>
-      <div v-if="ratios.length && !retake" class="sectionLabel">视频比例</div>
-      <div v-if="ratios.length && !retake" class="ratioOptions" role="group" aria-label="视频比例">
-        <el-button v-for="item in ratios" :key="item" class="ratioButton" :disabled="disabled" :aria-label="`比例 ${formatRatio(item)}`" :aria-pressed="ratio === item" @click="ratio = item">
-          <span class="ratioContent">
-            <span class="ratioShape" :style="ratioStyle(item)" aria-hidden="true" />
-            <span>{{ formatRatio(item) }}</span>
-          </span>
-        </el-button>
-      </div>
+      <div v-if="showLongDurationHint" class="settingsNotice">原生支持至 30 秒，超过 30 秒将自动智能体拼接</div>
+      <template v-if="!retake">
+        <template v-if="omitRatio">
+          <div class="sectionLabel">视频比例</div>
+          <div class="settingsNotice">首尾帧模式下由首尾帧自动决定画幅，不传递比例</div>
+        </template>
+        <template v-else-if="ratios.length">
+          <div class="sectionLabel">视频比例</div>
+          <div class="ratioOptions" role="group" aria-label="视频比例">
+            <el-button v-for="item in ratios" :key="item" class="ratioButton" :disabled="disabled" :aria-label="`比例 ${formatRatio(item)}`" :aria-pressed="ratio === item" @click="ratio = item">
+              <span class="ratioContent">
+                <span class="ratioShape" :style="ratioStyle(item)" aria-hidden="true" />
+                <span>{{ formatRatio(item) }}</span>
+              </span>
+            </el-button>
+          </div>
+        </template>
+      </template>
       <div v-if="model?.supportsDraftMode && !retake" class="draftOption">
         <div class="draftLabelGroup">
           <span class="sectionLabel">样片模式（480p 预演）</span>
@@ -59,7 +68,7 @@ import type { NodeMediaModel } from "@wauleflow/nodes-scaffold/runtime";
 import modelForm from "@wauleflow/node-shared/modelForm";
 
 // 片段重拍的时长由选区决定、比例跟随原视频，不提供这两项选择。
-const props = defineProps<{ model?: NodeMediaModel; disabled?: boolean; ratios: string[]; retake?: boolean }>();
+const props = defineProps<{ model?: NodeMediaModel; disabled?: boolean; ratios: string[]; omitRatio?: boolean; retake?: boolean }>();
 const settingsVisible = ref(false);
 const duration = defineModel<number | undefined>("duration", { required: true });
 const resolution = defineModel<string>("resolution", { required: true });
@@ -78,6 +87,14 @@ const mappings = computed(() => props.model?.durationResolutionMap ?? []);
 const durations = computed(() => props.retake ? [] : [...new Set(mappings.value.flatMap(item => item.duration))].sort((a, b) => a - b));
 const resolutions = computed(() => resolutionsFor(duration.value));
 const draftEnabled = computed(() => props.model?.supportsDraftMode === true && resolution.value === "480p");
+const isMuseVideo20 = computed(() => {
+  const normalized = (props.model?.modelId ?? "").trim().toLowerCase();
+  return normalized === "muse-video-2.0"
+    || normalized === "muse-video-2"
+    || normalized === "muse-video-2-0"
+    || normalized === "muse_video_2_0";
+});
+const showLongDurationHint = computed(() => !props.retake && isMuseVideo20.value && typeof duration.value === "number" && duration.value > 30);
 
 function selectResolution(value: string) {
   resolution.value = value;
@@ -159,6 +176,17 @@ function ratioStyle(value: string) {
     gap: 12px;
     margin-bottom: 14px;
     .outputField { flex: 1; min-width: 0; }
+  }
+
+  .settingsNotice {
+    margin-bottom: 14px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--el-fill-color-light);
+    color: var(--el-text-color-secondary);
+    font-size: 12px;
+    line-height: 1.45;
+    &:last-child { margin-bottom: 0; }
   }
 
   .ratioOptions {

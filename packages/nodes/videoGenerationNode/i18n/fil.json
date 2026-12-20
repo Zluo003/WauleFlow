@@ -48,5 +48,8 @@
   "选择替换视频": "Pumili ng kapalit na video",
   "引用节点暂无内容，请先补充引用内容": "Ang tinutukoy na node ay wala pang nilalaman. Mangyaring magdagdag muna ng nilalaman dito",
   "暂无生成视频": "Wala pang nabuong mga video",
-  "首尾帧": "Unang at huling frame"
+  "首尾帧": "Unang at huling frame",
+  "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定": "Ang mga larawang sanggunian ay ginagamit nang sunod-sunod bilang una at huling frame; awtomatikong itinatakda ang aspect ratio",
+  "原生支持至 30 秒，超过 30 秒将自动智能体拼接": "May native na suporta hanggang 30 segundo; kapag lampas sa 30 segundo, awtomatikong pinagdurugtong ng agent",
+  "首尾帧模式下由首尾帧自动决定画幅，不传递比例": "Sa mode ng una at huling frame, awtomatikong itinatakda ng mga frame ang aspect ratio at hindi ito ipinapasa"
 }

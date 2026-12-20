@@ -159,6 +159,7 @@ export interface MediaModel {
   scenarios?: AudioScenario[];
   supportsVoiceDesign?: boolean;
   supportsDraftMode?: boolean;
+  frameModeOmitsRatio?: boolean;
   scenarioLimits?: Partial<Record<AudioScenario, AudioScenarioLimit>>;
   description?: string;
   pricingSummary?: string;

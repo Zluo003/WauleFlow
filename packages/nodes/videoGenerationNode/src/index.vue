@@ -95,7 +95,7 @@
           @preview="setReferencePreview"
           @remove="removeReference" />
         <div v-if="frameMode" class="referenceHint">
-          {{ selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : selectedModel?.supportsDraftMode ? "1 张图片作为首帧，2 张图片按顺序作为首帧、尾帧（不支持多图或音视频参考）" : "图片引用按顺序作为首帧、尾帧" }}
+          {{ selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : selectedModel?.supportsDraftMode ? "1 张图片作为首帧，2 张图片按顺序作为首帧、尾帧（不支持多图或音视频参考）" : omitRatioInFrameMode ? "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定" : "图片引用按顺序作为首帧、尾帧" }}
         </div>
         <promptInput v-if="!data.retake || (sourceFile && trackClips.length)" v-model="editorModel" :text="data.retake ? combinedPromptText : data.prompt" @update:text="value => { if (!data.retake) data.prompt = value; }" :references="promptReferences" :materials="materialMentions" :selectMaterial="selectMaterialReference" :selectAsset="selectAssetReference" expandable />
         <div class="promptFooter">
@@ -132,6 +132,7 @@
             v-model:generateAudio="data.generateAudio"
             v-model:other="data.other"
             :ratios="ratioOptions"
+            :omitRatio="omitRatioInFrameMode"
             :retake="data.retake"
             :model="selectedModel"
             :disabled="generating || deleting || !selectedModel" />
@@ -464,8 +465,11 @@ const selectedModel = useNodeModelSelection(models, computed({ get: () => data.v
 const ratioOptions = computed(() => getVideoRatios(selectedModel.value?.durationResolutionMap, data.value.duration, data.value.resolution));
 const modelMemory = useNodeModelMemory("video");
 useModelForm(data, selectedModel);
+const frameModeValues = new Set(["startEndRequired", "endFrameOptional", "startFrameOptional"]);
+const isFrameModeValue = (mode: unknown) => typeof mode === "string" && frameModeValues.has(mode);
 const selectedMode = computed(() => selectedModel.value?.mode?.find((item) => JSON.stringify(item) === data.value.mode) as NodeVideoRequest["mode"]);
-const frameMode = computed(() => ["startEndRequired", "endFrameOptional", "startFrameOptional"].includes(String(selectedMode.value)));
+const frameMode = computed(() => isFrameModeValue(selectedMode.value));
+const omitRatioInFrameMode = computed(() => frameMode.value && selectedModel.value?.frameModeOmitsRatio === true);
 const mediaCounts = computed(() => ({
   image: refList.value.filter((item) => item.dataType === "IMAGE").length,
   video: refList.value.filter((item) => item.dataType === "VIDEO").length,
@@ -526,17 +530,23 @@ function sourceRatio(ratios: string[]) {
   return ratios.filter(ratio => Number.isFinite(distance(ratio))).sort((left, right) => distance(left) - distance(right))[0];
 }
 
+function resolveDefaultMode(choice: NodeMediaModel, matches: (string | string[])[], currentMode = data.value.mode) {
+  const existingMatch = matches.find((item) => JSON.stringify(item) === currentMode);
+  if (existingMatch !== undefined) return existingMatch;
+  const modes = choice.mode ?? [];
+  return matches.find(Array.isArray) ?? matches.find((item) => item === "singleImage")
+    ?? matches.find((item) => item === "endFrameOptional") ?? matches[0]
+    ?? modes.find((item) => JSON.stringify(item) === currentMode) ?? modes.find(Array.isArray) ?? modes[0];
+}
+
 // ACT: 引用改变时只替换不适用的模式；普通媒体优先作为参考，避免自动变成首尾帧。
 watch([selectedModel, matchingModes, () => data.value.mode], ([choice, matches]) => {
   if (!choice || matches.some((item) => JSON.stringify(item) === data.value.mode)) return;
-  const modes = choice.mode ?? [];
-  const mode = matches.find(Array.isArray) ?? matches.find((item) => item === "singleImage")
-    ?? matches.find((item) => item === "endFrameOptional") ?? matches[0]
-    ?? modes.find((item) => JSON.stringify(item) === data.value.mode) ?? modes.find(Array.isArray) ?? modes[0];
+  const mode = resolveDefaultMode(choice, matches);
   data.value.mode = mode === undefined ? "" : JSON.stringify(mode);
 }, { flush: "sync" });
 // ACT: 参数在节点内归一化，未选中、未挂载底部设置时也可由 Agent 直接生成。
-watch([selectedModel, () => data.value.duration, () => data.value.resolution, () => data.value.ratio, clipLength, sourceAspect], ([choice]) => {
+watch([selectedModel, selectedMode, () => data.value.duration, () => data.value.resolution, () => data.value.ratio, clipLength, sourceAspect], ([choice]) => {
   if (!choice) return;
   const durations = getDurations(choice);
   // 重拍的时长跟随当前片段，只用来筛选可选的分辨率和比例。
@@ -546,7 +556,9 @@ watch([selectedModel, () => data.value.duration, () => data.value.resolution, ()
   if (!resolutions.includes(data.value.resolution)) {
     data.value.resolution = choice.supportsDraftMode && resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? "";
   }
-  data.value.ratio = (data.value.retake && sourceRatio(ratioOptions.value)) || selectRatio(ratioOptions.value, data.value.ratio);
+  if (!omitRatioInFrameMode.value) {
+    data.value.ratio = (data.value.retake && sourceRatio(ratioOptions.value)) || selectRatio(ratioOptions.value, data.value.ratio);
+  }
   if (choice.audio !== "optional") data.value.generateAudio = choice.audio === true;
 }, { flush: "sync" });
 const modelGroups = computed(() => groupNodeModels(models.value));
@@ -636,7 +648,11 @@ function getGenerationInput(prompt: string, duration = data.value.duration): Omi
   });
   const firstFrame = frameMode.value && (selectedMode.value !== "startFrameOptional" || images.length > 1) ? images[0] : undefined;
   const lastFrame = frameMode.value ? images[selectedMode.value === "startFrameOptional" && images.length === 1 ? 0 : 1] : undefined;
+  const omitRatio = choice.frameModeOmitsRatio === true && (frameMode.value || Boolean(firstFrame || lastFrame));
   const otherPayload: Record<string, unknown> = { ...data.value.other };
+  if (omitRatio) {
+    delete otherPayload.ratio;
+  }
   if (choice.supportsDraftMode) {
     if (data.value.resolution === "480p") otherPayload.draft = true;
     else delete otherPayload.draft;
@@ -655,7 +671,7 @@ function getGenerationInput(prompt: string, duration = data.value.duration): Omi
     mode: selectedMode.value,
     duration,
     resolution: data.value.resolution || undefined,
-    ratio: data.value.ratio || undefined,
+    ...(omitRatio ? {} : { ratio: data.value.ratio || undefined }),
     generateAudio: choice.audio === "optional" ? data.value.generateAudio : choice.audio,
     other: Object.keys(otherPayload).length ? otherPayload : undefined,
     outputDirectory: `assets/${id}`,
@@ -975,15 +991,16 @@ function getConfig() {
       modelId: selectedModel.value?.modelId ?? "",
       duration: data.value.duration,
       resolution: data.value.resolution,
-      ratio: data.value.ratio,
+      ...(omitRatioInFrameMode.value ? {} : { ratio: data.value.ratio }),
       mode: selectedMode.value,
       generateAudio: data.value.generateAudio,
       ...(selectedModel.value?.supportsDraftMode ? { draft: data.value.resolution === "480p" } : {}),
+      ...(selectedModel.value?.frameModeOmitsRatio ? { frameModeOmitsRatio: true } : {}),
       other: data.value.other,
     },
     ...(activeDraftVideo.value ? { draftVideo: activeDraftVideo.value } : {}),
     models: models.value,
-    ratios: ratioOptions.value,
+    ratios: omitRatioInFrameMode.value ? [] : ratioOptions.value,
     matchingModes: matchingModes.value,
   };
 }
@@ -1041,10 +1058,16 @@ async function applyVideoConfig(args: VideoConfigPatch, signal: AbortSignal | un
   if (choice.supportsDraftMode && requestedDraft === false && resolutionValue !== "1080p") {
     throw new Error("正片模式（draft=false）仅支持 1080p 分辨率");
   }
+  const matches = getMatchingModes(choice);
+  if (args.mode !== undefined && !matches.some((item) => JSON.stringify(item) === JSON.stringify(args.mode))) throw new Error("所选模式不受当前模型支持或不适用于当前引用，请根据模型能力及已连接素材选择");
+  const resolvedMode = args.mode !== undefined ? args.mode : resolveDefaultMode(choice, matches);
+  const targetOmitRatio = choice.frameModeOmitsRatio === true && isFrameModeValue(resolvedMode);
   const ratios = getVideoRatios(choice.durationResolutionMap, duration, resolutionValue);
-  if (args.ratio !== undefined && !ratios.includes(args.ratio)) throw new Error(`当前模型不支持比例 ${args.ratio}，可选：${ratios.join("、")}`);
-  const ratio = args.ratio ?? selectRatio(ratios, data.value.ratio);
-  if (args.mode !== undefined && !getMatchingModes(choice).some((item) => JSON.stringify(item) === JSON.stringify(args.mode))) throw new Error("所选模式不受当前模型支持或不适用于当前引用，请根据模型能力及已连接素材选择");
+  const requestedRatio = args.ratio?.trim() || undefined;
+  if (!targetOmitRatio && requestedRatio !== undefined && !ratios.includes(requestedRatio)) throw new Error(`当前模型不支持比例 ${requestedRatio}，可选：${ratios.join("、")}`);
+  const ratio = targetOmitRatio
+    ? selectRatio(ratios, data.value.ratio)
+    : (requestedRatio ?? selectRatio(ratios, data.value.ratio));
   if (args.generateAudio !== undefined && choice.audio !== "optional" && args.generateAudio !== (choice.audio === true)) throw new Error("当前模型不支持切换声音，请查看 getConfig 返回的 audio 能力");
   const other = getModelFormValues(choice, choice === selectedModel.value ? data.value.other : {}, rawOtherUpdates);
   data.value.model = getNodeModelKey(choice);
@@ -1114,7 +1137,7 @@ async function listHistoryItemsFallback(): Promise<NodeMediaValue[]> {
 
 nodeTools.register({
   name: "getConfig",
-  description: "读取此视频生成节点的当前配置、自定义配置 other、可选视频模型能力及适合当前引用的模式，models 中的 rules 声明自定义字段，不含密钥；ratios 为当前时长与分辨率的可选比例，其他组合见 durationResolutionMap",
+  description: "读取此视频生成节点的当前配置、自定义配置 other、可选视频模型能力及适合当前引用的模式，models 中的 rules 声明自定义字段，不含密钥；ratios 为当前时长与分辨率的可选比例，其他组合见 durationResolutionMap；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时，无需传入 ratio（报价与提交会自动省略）",
   parameters: z.strictObject({}),
   async execute(_args, { signal }) {
     signal?.throwIfAborted();
@@ -1126,13 +1149,13 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setConfig",
-  description: "修改此视频生成节点的模型、时长、分辨率、比例、模式、声音或自定义配置 other；先用 getConfig 查询能力，providerId 与 modelId 必须同时提供；other 按目标模型 rules 的 field 和值要求填写，仅更新传入字段，其余保留，切换模型时使用新模型默认值；mode 使用返回的原始字符串或数组，须匹配当前引用；不修改提示词、不启动生成",
+  description: "修改此视频生成节点的模型、时长、分辨率、比例、模式、声音或自定义配置 other；先用 getConfig 查询能力，providerId 与 modelId 必须同时提供；other 按目标模型 rules 的 field 和值要求填写，仅更新传入字段，其余保留，切换模型时使用新模型默认值；mode 使用返回的原始字符串或数组，须匹配当前引用；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；不修改提示词、不启动生成",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     duration: z.number().positive().optional(),
     resolution: z.string().min(1).optional(),
-    ratio: z.string().min(1).optional(),
+    ratio: z.string().optional(),
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
     generateAudio: z.boolean().optional(),
     other: z.record(z.string(), z.json()).optional(),
@@ -1176,14 +1199,14 @@ nodeTools.register({
 
 nodeTools.register({
   name: "configureAndGenerateVideo",
-  description: "一步设置视频生成参数（模型、分辨率 resolution/size、比例 ratio、时长 duration、模式 mode、声音 generateAudio、自定义配置 other 与提示词 prompt）并立即启动后台视频生成；未传模型时沿用当前选中模型或首个可用模型；立即返回已开始，用 getGenerationStatus 查询结果",
+  description: "一步设置视频生成参数（模型、分辨率 resolution/size、比例 ratio、时长 duration、模式 mode、声音 generateAudio、自定义配置 other 与提示词 prompt）并立即启动后台视频生成；未传模型时沿用当前选中模型或首个可用模型；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；立即返回已开始，用 getGenerationStatus 查询结果",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     duration: z.number().positive().optional(),
     resolution: z.string().min(1).optional(),
     size: z.string().min(1).optional(),
-    ratio: z.string().min(1).optional(),
+    ratio: z.string().optional(),
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
     generateAudio: z.boolean().optional(),
     other: z.record(z.string(), z.json()).optional(),

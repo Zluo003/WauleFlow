@@ -213,17 +213,17 @@ const mediaRequestBaseFields = {
   providerId: z.string().regex(/^[a-z][a-zA-Z0-9]{0,95}$/).describe("模型所属 providerId，来自 listModels"),
   modelId: z.string().trim().min(1).max(256).describe("模型 ID，来自 listModels"),
   prompt: z.string().trim().max(100000).optional().describe("生成提示词"),
-  ratio: z.string().optional().describe("画面比例，例如 16:9、9:16、1:1"),
+  ratio: z.string().optional().describe("画面比例，例如 16:9、9:16、1:1、adaptive（当视频模型 frameModeOmitsRatio 为 true 如 muse-video-2.0 且传入首尾帧时无需传递，发往网关时自动省略）"),
   size: z.string().trim().min(1).max(64).optional().describe("图片尺寸档位（如 1K/2K/4K 或具体宽高，依模型而定）"),
   resolution: z.string().trim().min(1).max(64).optional().describe("视频分辨率（如 720p/1080p）"),
-  duration: z.number().finite().positive().max(3600).optional().describe("视频时长（秒）"),
+  duration: z.number().finite().positive().max(3600).optional().describe("视频时长（秒），具体支持范围以 listModels 返回的 durationResolutionMap 为准（如 muse-video-2.0 支持 4～60 秒整数，超过 30 秒自动智能体拼接）"),
   generateAudio: z.boolean().optional().describe("视频是否同时生成音频"),
   mode: z.union([z.string(), z.array(z.string()).min(1).max(3)]).optional().describe("视频参考模式"),
-  images: z.array(mediaRefImage).max(64).optional().describe("工作区参考图数组（图片生成、视频生成及音频 seed-audio-1.5 多模态配音均支持；seed-audio-1.5 最多 1 张且与音视频互斥）"),
-  videos: z.array(mediaRefVideo).max(64).optional().describe("工作区参考视频数组（视频生成及音频 seed-audio-1.5 多模态视频配音均支持；seed-audio-1.5 最多 1 条且与参考图互斥）"),
-  audios: z.array(mediaRefAudio).max(64).optional().describe("工作区参考音频数组（视频生成及音频 seed-audio-1.5 多模态配音/音色设计均支持；seed-audio-1.5 最多 6 条且与参考图互斥）"),
-  firstFrame: mediaRefImage.optional().describe("视频首帧参考图"),
-  lastFrame: mediaRefImage.optional().describe("视频尾帧参考图"),
+  images: z.array(mediaRefImage).max(64).optional().describe("工作区参考图数组（图片生成、视频生成及音频 seed-audio-1.5 多模态配音均支持；muse-video-2.0 最多 20 张且与首尾帧互斥；seed-audio-1.5 最多 1 张且与音视频互斥）"),
+  videos: z.array(mediaRefVideo).max(64).optional().describe("工作区参考视频数组（视频生成及音频 seed-audio-1.5 多模态视频配音均支持；muse-video-2.0 最多 5 段且与首尾帧互斥；seed-audio-1.5 最多 1 条且与参考图互斥）"),
+  audios: z.array(mediaRefAudio).max(64).optional().describe("工作区参考音频数组（视频生成及音频 seed-audio-1.5 多模态配音/音色设计均支持；muse-video-2.0 最多 5 段且与首尾帧互斥；seed-audio-1.5 最多 6 条且与参考图互斥）"),
+  firstFrame: mediaRefImage.optional().describe("视频首帧参考图（muse-video-2.0 传入首尾帧时与参考素材互斥，且自动省略 ratio）"),
+  lastFrame: mediaRefImage.optional().describe("视频尾帧参考图（使用尾帧须同时传入首帧；muse-video-2.0 传入首尾帧时与参考素材互斥，且自动省略 ratio）"),
   referenceOrder: mediaReferenceOrder.optional().describe("提示词引用标记与素材的对应顺序"),
   voice: z.string().trim().min(1).max(256).optional().describe("音频音色 ID（可从 listModels(kind='audio') 的 voices[].voice 选取；seed-audio-1.5 的 text-reading 必填，omni-dubbing 可选）"),
   speed: z.number().finite().positive().optional().describe("音频语速"),
@@ -654,7 +654,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
 
   tools.push(wrapTool(
     "listModels",
-    "查询 WauleFlow 当前登录账号在云端网关下可用的语言/文本模型（供 runAgent）与图片/视频/音频媒体模型（供 generateMedia/getMediaPrice 及画布生成节点），返回 providerId、modelId、支持的比例/分辨率/时长、音频场景能力（scenarios/supportsVoiceDesign/scenarioLimits）、音色列表（voices 含 title/voice/gender/age/language/style）及价格摘要。无需工作区或前端页面。",
+    "查询 WauleFlow 当前登录账号在云端网关下可用的语言/文本模型（供 runAgent）与图片/视频/音频媒体模型（供 generateMedia/getMediaPrice 及画布生成节点），返回 providerId、modelId、支持的比例/分辨率/时长、frameModeOmitsRatio（首尾帧是否自动省略画幅）、音频场景能力（scenarios/supportsVoiceDesign/scenarioLimits）、音色列表（voices 含 title/voice/gender/age/language/style）及价格摘要。无需工作区或前端页面。",
     z.toJSONSchema(listModelsSchema, { io: "input" }),
     async input => {
       const { kind, fresh } = listModelsSchema.parse(input);
@@ -698,7 +698,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
 
   tools.push(wrapTool(
     "generateMedia",
-    "直接通过 WauleFlow 云端网关生成图片、视频或音频并保存到工作区（默认 assets/generated），无需打开画布界面。先用 listModels 查询有效 providerId/modelId 与规格（含 seed-audio-1.5 的音色列表与场景限制：text-reading 必填 voice 且 ≤300 字不可带参考素材；omni-dubbing 支持多模态视频/音频/图片配音与音色设计，≤10,000 字，videos≤1、audios≤6、images≤1 且图片与音视频互斥）。支持同步等待（默认）或传 async: true / taskId 启动持久化异步任务并立即返回 taskId（再由 mediaTask 查询或取消）。",
+    "直接通过 WauleFlow 云端网关生成图片、视频或音频并保存到工作区（默认 assets/generated），无需打开画布界面。先用 listModels 查询有效 providerId/modelId 与规格（含 muse-video-2.0：仅 720p、4～60 秒整数、多参考上限 20 图 / 5 视频 / 5 音频且总数 ≤30、与首尾帧互斥、首尾帧模式不传 ratio；以及 seed-audio-1.5 的音色列表与场景限制：text-reading 必填 voice 且 ≤300 字不可带参考素材；omni-dubbing 支持多模态视频/音频/图片配音与音色设计，≤10,000 字，videos≤1、audios≤6、images≤1 且图片与音视频互斥）。支持同步等待（默认）或传 async: true / taskId 启动持久化异步任务并立即返回 taskId（再由 mediaTask 查询或取消）。",
     z.toJSONSchema(generateMediaSchema, { io: "input" }),
     async (input, target, signal) => {
       const { mediaType, async: isAsync, taskId: providedTaskId, ...rawRequest } = generateMediaSchema.parse(input);

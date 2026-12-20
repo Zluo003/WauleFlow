@@ -25,6 +25,7 @@ export type CloudMediaModel = MediaModel & {
   supportsReferenceOrder?: boolean;
   supportsRetake?: boolean;
   supportsDraftMode?: boolean;
+  frameModeOmitsRatio?: boolean;
   description?: string;
   pricingSummary?: string;
 };
@@ -249,6 +250,14 @@ function normalizeAudioScenarioLimits(raw: unknown): Partial<Record<AudioScenari
   return Object.keys(limits).length ? limits : undefined;
 }
 
+export function isMuseVideo20Model(modelId: string): boolean {
+  const normalized = modelId.trim().toLowerCase();
+  return normalized === "muse-video-2.0"
+    || normalized === "muse-video-2"
+    || normalized === "muse-video-2-0"
+    || normalized === "muse_video_2_0";
+}
+
 function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): CloudMediaModel | null {
   const item = asRecord(raw);
   const id = asString(item.id ?? item.model_id ?? item.modelId).trim();
@@ -284,6 +293,13 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     item.supports_draft_mode ?? item.supportsDraftMode
     ?? capabilities.supports_draft_mode ?? capabilities.supportsDraftMode,
   );
+  const rawFrameModeOmitsRatio = item.frame_mode_omits_ratio ?? item.frameModeOmitsRatio
+    ?? capabilities.frame_mode_omits_ratio ?? capabilities.frameModeOmitsRatio;
+  const frameModeOmitsRatio = type === "video" && (
+    typeof rawFrameModeOmitsRatio === "boolean"
+      ? rawFrameModeOmitsRatio
+      : isMuseVideo20Model(id)
+  );
   const pricingSummary = asString(item.pricing_summary ?? item.pricingSummary).trim();
   return {
     providerId: cloudProviderId,
@@ -306,6 +322,7 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     supportsReferenceOrder,
     supportsRetake,
     ...(supportsDraftMode ? { supportsDraftMode } : {}),
+    ...(frameModeOmitsRatio ? { frameModeOmitsRatio } : {}),
     ...(typeof item.description === "string" ? { description: item.description } : {}),
     ...(pricingSummary ? { pricingSummary } : {}),
   } as CloudMediaModel;
@@ -320,6 +337,21 @@ onAuthSessionChanged(() => {
 
 export function invalidateAppCatalogCache() {
   cachedCatalog = null;
+}
+
+export async function shouldOmitRatioInFrameMode(modelId: string, signal?: AbortSignal): Promise<boolean> {
+  if (isMuseVideo20Model(modelId)) return true;
+  const normalized = modelId.trim().toLowerCase();
+  const cached = cachedCatalog?.data.videoModels.find(item => item.modelId.trim().toLowerCase() === normalized);
+  if (cached) return cached.frameModeOmitsRatio === true;
+  try {
+    const catalog = await getAppCatalog({ signal });
+    return catalog.videoModels.some(
+      item => item.modelId.trim().toLowerCase() === normalized && item.frameModeOmitsRatio === true,
+    );
+  } catch {
+    return false;
+  }
 }
 
 function emptyCatalog(): AppModelCatalog {

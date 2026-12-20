@@ -24,6 +24,7 @@ export type NodeMediaModel = Omit<MediaModel, "mode"> & {
   supportsReferenceOrder?: boolean;
   supportsRetake?: boolean;
   supportsDraftMode?: boolean;
+  frameModeOmitsRatio?: boolean;
 };
 type ModelIdentity = { providerId: string; modelId: string; routeId?: string };
 

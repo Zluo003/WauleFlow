@@ -5,7 +5,7 @@ import { mkdir, readFile, realpath, stat, unlink } from "@wauleflow/file";
 import type { ProviderPrice, ProviderTaskData } from "@wauleflow/providers";
 import type { AudioScenario, GeneratedMedia, MediaGenerationRequest, MediaModel, MediaReference } from "@wauleflow/tools-scaffold/runtime";
 import { fetchCloudJson } from "@/utils/auth";
-import { getAppCatalog } from "@/utils/ai/catalog";
+import { getAppCatalog, isMuseVideo20Model, shouldOmitRatioInFrameMode } from "@/utils/ai/catalog";
 import { getNewYingzoChannel } from "@/utils/channel";
 import { downloadUrlToFileStream, uploadFileToOss } from "@/utils/storage/ossDirect";
 import { detectMimeType, readPriceReference } from "@/utils/media/priceReference";
@@ -146,6 +146,7 @@ type CloudMediaTaskResponse = {
   task_type?: string;
   status: string;
   progress?: number;
+  url?: string;
   video_url?: string;
   last_frame_url?: string;
   audio_url?: string;
@@ -182,6 +183,7 @@ function resolveVideoTaskType(rawOther: Record<string, unknown> | undefined): st
 const seedAudioModelId = "seed-audio-1.5";
 const kling45ModelId = "kling-4.5-preview";
 const kling45Ratios = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"]);
+const museVideo20Ratios = new Set(["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"]);
 
 function isSeedAudioModel(modelId: string): boolean {
   return modelId.trim().toLowerCase() === seedAudioModelId;
@@ -247,6 +249,52 @@ function validateKling45VideoRequest(request: MediaGenerationRequest): void {
   }
   if (request.duration !== undefined && (!Number.isInteger(request.duration) || request.duration < 4 || request.duration > 45)) {
     invalid("Kling 4.5 Preview 视频时长须为 4 至 45 秒的整数");
+  }
+}
+
+function validateMuseVideo20Request(request: MediaGenerationRequest): void {
+  const rawOther = getOtherRecord(request);
+  if (resolveDraftTaskId(rawOther) || rawOther?.draft === true) {
+    invalid("Muse Video 2.0 不支持样片模式或样片转正");
+  }
+  const res = (request.resolution ?? "").trim().toLowerCase();
+  if (res && res !== "720p") {
+    invalid("Muse Video 2.0 仅支持 720p 分辨率");
+  }
+  if (request.duration !== undefined && (!Number.isInteger(request.duration) || request.duration < 4 || request.duration > 60)) {
+    invalid("Muse Video 2.0 视频时长须为 4 至 60 秒的整数");
+  }
+  const hasFirstFrame = Boolean(request.firstFrame);
+  const hasLastFrame = Boolean(request.lastFrame);
+  const hasFrameInput = hasFirstFrame || hasLastFrame;
+  const imageCount = request.images?.length ?? 0;
+  const videoCount = request.videos?.length ?? 0;
+  const audioCount = request.audios?.length ?? 0;
+  const totalRefCount = imageCount + videoCount + audioCount;
+
+  if (hasLastFrame && !hasFirstFrame) {
+    invalid("使用尾帧时必须同时提供首帧图片");
+  }
+  if (hasFrameInput && totalRefCount > 0) {
+    invalid("Muse Video 2.0 首尾帧与参考图片、参考视频、参考音频互斥，不能同时传入");
+  }
+  if (imageCount > 20) {
+    invalid("Muse Video 2.0 最多支持 20 张参考图片");
+  }
+  if (videoCount > 5) {
+    invalid("Muse Video 2.0 最多支持 5 段参考视频");
+  }
+  if (audioCount > 5) {
+    invalid("Muse Video 2.0 最多支持 5 段参考音频");
+  }
+  if (totalRefCount > 30) {
+    invalid("Muse Video 2.0 参考素材总数不能超过 30 个");
+  }
+  if (!hasFrameInput) {
+    const ratio = (request.ratio ?? "").trim().toLowerCase();
+    if (ratio && !museVideo20Ratios.has(ratio)) {
+      invalid(`Muse Video 2.0 不支持画幅比例 ${request.ratio}，请从 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / 21:9 / adaptive 中选择`);
+    }
   }
 }
 
@@ -335,6 +383,9 @@ export function validateMediaGenerationRequest(
   if (mediaType === "video" && isKling45Model(request.modelId)) {
     validateKling45VideoRequest(request);
   }
+  if (mediaType === "video" && isMuseVideo20Model(request.modelId)) {
+    validateMuseVideo20Request(request);
+  }
 }
 
 function buildInputMeta(request: MediaGenerationRequest, videoDurations?: number[]) {
@@ -387,7 +438,11 @@ export async function cancelRemoteMediaTask(remoteTaskId: string, signal?: Abort
   }
 }
 
-function buildParamsPayload(mediaType: "image" | "video" | "audio", request: MediaGenerationRequest) {
+function buildParamsPayload(
+  mediaType: "image" | "video" | "audio",
+  request: MediaGenerationRequest,
+  options?: { frameModeOmitsRatio?: boolean },
+) {
   const other = getOtherRecord(request) ? { ...getOtherRecord(request)! } : {};
   delete other.maskPath;
   delete other.mask;
@@ -428,10 +483,17 @@ function buildParamsPayload(mediaType: "image" | "video" | "audio", request: Med
           : undefined;
     delete other.generate_audio;
     delete other.generateAudio;
+    const omitRatio = Boolean(
+      (options?.frameModeOmitsRatio || isMuseVideo20Model(request.modelId))
+      && (request.firstFrame || request.lastFrame),
+    );
+    if (omitRatio) {
+      delete other.ratio;
+    }
     return {
       ...other,
       ...(taskType ? { task_type: taskType } : {}),
-      ...(request.ratio ? { ratio: request.ratio } : {}),
+      ...(!omitRatio && request.ratio ? { ratio: request.ratio } : {}),
       ...(request.resolution ? { resolution: request.resolution } : {}),
       ...(request.duration !== undefined ? { duration: request.duration } : {}),
       ...(generateAudio !== undefined ? { generate_audio: generateAudio } : {}),
@@ -480,6 +542,9 @@ export async function getMediaPrice(
   const resolvedVideoDurations = (mediaType === "video" || mediaType === "audio") && request.videos?.length
     ? (videoDurations?.length ? videoDurations : await probeVideoDurations(directory, request.videos, signal))
     : undefined;
+  const frameModeOmitsRatio = mediaType === "video" && Boolean(request.firstFrame || request.lastFrame)
+    ? await shouldOmitRatioInFrameMode(request.modelId, signal)
+    : false;
   try {
     const raw = await fetchCloudJson<CloudQuoteResponse>("/v1/media/quote", {
       method: "POST",
@@ -488,7 +553,7 @@ export async function getMediaPrice(
         modality: mediaType,
         model: request.modelId,
         ...(taskType ? { task_type: taskType } : {}),
-        params: buildParamsPayload(mediaType, request),
+        params: buildParamsPayload(mediaType, request, { frameModeOmitsRatio }),
         input_meta: buildInputMeta(request, resolvedVideoDurations),
       },
       timeoutMs: 10000,
@@ -571,7 +636,7 @@ function extractCloudTaskError(task: CloudMediaTaskResponse): string {
 }
 
 function normalizeCloudOutputs(
-  task: Pick<CloudMediaTaskResponse, "outputs" | "video_url" | "audio_url" | "images" | "audios" | "result" | "data" | "urls">,
+  task: Pick<CloudMediaTaskResponse, "outputs" | "url" | "video_url" | "audio_url" | "images" | "audios" | "result" | "data" | "urls">,
   mediaType: "image" | "video" | "audio",
 ): NonNullable<MediaGenerationCheckpoint["assets"]> {
   const outputs = Array.isArray(task.outputs) ? task.outputs : [];
@@ -624,11 +689,16 @@ function normalizeCloudOutputs(
       }));
     }
   }
-  if (mediaType === "video" && typeof task.video_url === "string" && /^https?:\/\//i.test(task.video_url)) {
+  const videoUrl = typeof task.video_url === "string" && /^https?:\/\//i.test(task.video_url)
+    ? task.video_url
+    : typeof task.url === "string" && /^https?:\/\//i.test(task.url)
+      ? task.url
+      : "";
+  if (mediaType === "video" && videoUrl) {
     return [{
       type: "url" as const,
       mediaType: "video",
-      url: task.video_url,
+      url: videoUrl,
       mimeType: "video/mp4",
     }];
   }
@@ -879,6 +949,9 @@ async function executeMedia(
       const negativePrompt = !isDraftUpgrade && typeof rawOther?.negativePrompt === "string" ? rawOther.negativePrompt : undefined;
       const action = rawOther?.retake === true ? "retake" : "generate";
       const taskType = mediaType === "video" && !isDraftUpgrade ? resolveVideoTaskType(rawOther) : undefined;
+      const frameModeOmitsRatio = mediaType === "video" && !isDraftUpgrade && Boolean(request.firstFrame || request.lastFrame)
+        ? await shouldOmitRatioInFrameMode(request.modelId, signal)
+        : false;
 
       signal?.throwIfAborted();
       markSubmitted();
@@ -906,7 +979,7 @@ async function executeMedia(
                 ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
               },
           input_meta: buildInputMeta(request, videoDurations),
-          params: buildParamsPayload(mediaType, request),
+          params: buildParamsPayload(mediaType, request, { frameModeOmitsRatio }),
         },
         timeoutMs: 30000,
         signal,
