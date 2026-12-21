@@ -24,7 +24,7 @@
                     <component v-if="data.type === 'directory'" :is="node.expanded && !node.isLeaf ? IconFolderOpen : IconFolder" class="folderIcon" :size="18" aria-hidden="true" />
                     <icon-vector v-else class="canvasIcon" :size="18" />
                     <el-input v-if="data.draft" ref="folderInput" v-model="folderDraft" class="nameEditor" size="small" aria-label="文件夹名称" :disabled="busy" :maxlength="120" @click.stop @keydown.stop @keydown.enter.prevent="saveFolder" @keydown.esc.prevent="cancelFolder" @blur="saveFolder" />
-                    <el-input v-else-if="editingId === data.path" ref="nameInput" v-model="canvasName" class="nameEditor" size="small" :disabled="busy" :maxlength="120" :aria-label="newCanvasId === data.path ? '新画布名称' : '画布名称'" @click.stop @keydown.stop @keydown.enter="saveCanvas" @keydown.esc.prevent="finishEdit" @blur="saveCanvas" />
+                    <el-input v-else-if="editingId === data.path" ref="nameInput" v-model="canvasName" class="nameEditor" size="small" :disabled="busy" :maxlength="120" :aria-label="newCanvasId === data.path ? '新画布名称' : '画布名称'" @click.stop @keydown.stop @keydown.enter.prevent="saveCanvas" @keydown.esc.prevent="finishEdit" @blur="saveCanvas" />
                     <span v-else class="entryName">{{ data.name }}</span>
                     <icon-check v-if="activeCanvasId === data.path" class="selectedIcon" :size="16" aria-hidden="true" />
                     <el-button v-if="!data.draft && editingId !== data.path" class="moreButton" text :icon="IconDots" :disabled="pickerBusy || editingId !== null || folderDraft !== null" :aria-label="'更多 ' + data.name" title="更多" @click.stop="openItemMenu($event, data)" />
@@ -50,7 +50,7 @@
       </el-card>
     </div>
   </panel>
-  <el-dropdown ref="itemMenu" trigger="contextmenu" virtualTriggering :virtualRef="menuAnchor" placement="bottom-start" :showArrow="false" :hideOnClick="false" :appendTo="canvasPicker" popperClass="canvasActionMenu" @command="handleItemCommand" @visibleChange="(opened: boolean) => { if (!opened) moveVisible = false; }">
+  <el-dropdown ref="itemMenu" trigger="contextmenu" virtualTriggering :virtualRef="menuAnchor" placement="bottom-start" :showArrow="false" :hideOnClick="false" :appendTo="canvasPicker" :popperClass="menuEntry ? 'canvasActionMenu' : 'canvasActionMenu canvasActionMenuClosing'" @command="handleItemCommand" @visibleChange="(opened: boolean) => { if (!opened) { moveVisible = false; menuEntry = undefined; } }">
     <template #dropdown>
       <el-dropdown-menu v-if="menuEntry">
         <el-dropdown-item command="move" :disabled="pickerBusy">
@@ -103,8 +103,12 @@ watch([() => workspaceStore.project?.directory, workspaceName], () => {
   projectNameDraft.value = workspaceName.value;
 }, { immediate: true });
 
+function isImeComposing(event?: Event) {
+  return event instanceof KeyboardEvent && (event.isComposing || event.keyCode === 229);
+}
+
 function saveProjectName(event: Event) {
-  if (event instanceof KeyboardEvent && event.isComposing) return;
+  if (isImeComposing(event)) return;
   const project = workspaceStore.project;
   if (project) workspaceStore.renameProject(project.directory, projectNameDraft.value);
   projectNameDraft.value = workspaceName.value;
@@ -129,6 +133,7 @@ const newCanvasId = ref<string | null>(null);
 const nameInput = ref<InputInstance>();
 const canvasName = ref("");
 const renameError = ref("");
+let failedRenameValue: string | null = null;
 const { setNodes, setEdges, setViewport } = useVueFlow();
 type CanvasEntry = { path: string; name: string; type: "file" | "directory"; children?: CanvasEntry[]; empty?: boolean; draft?: boolean };
 const folders = inject<ShallowRef<CanvasEntry[]>>("canvasFolders", shallowRef<CanvasEntry[]>([]));
@@ -174,7 +179,13 @@ function parentPath(path: string) { return path.slice(0, path.lastIndexOf("/") +
 const filterEntry: FilterNodeMethodFunction = (query: string, entry) => !!entry.draft || String(entry.path).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
 watch([searchQuery, treeEntries], async () => { await nextTick(); canvasTree.value?.filter(searchQuery.value); });
 watch(canvasListVisible, opened => {
-  if (!opened) { treeRequest++; loadingTree.value = false; itemMenu.value?.handleClose(); cancelFolder(); }
+  if (!opened) {
+    treeRequest++;
+    loadingTree.value = false;
+    closeItemMenu();
+    cancelFolder();
+    if (!busy.value && editingId.value !== null) void finishEdit();
+  }
 });
 onBeforeUnmount(() => treeController.abort());
 
@@ -253,7 +264,13 @@ watch(moveVisible, (visible, _previous, onCleanup) => {
   onCleanup(() => controller.abort());
   void listCanvasEntries(directory, "", true, controller.signal).then(loaded => {
     checkCanvasDirectory(directory, controller.signal);
-    folders.value = loaded.folders;
+    if (!moveVisible.value || editingId.value !== null || folderDraft.value !== null) return;
+    const unchanged = loaded.folders.length === folders.value.length
+      && loaded.folders.every((folder, index) => {
+        const current = folders.value[index];
+        return current && current.path === folder.path && current.name === folder.name && current.empty === folder.empty;
+      });
+    if (!unchanged) folders.value = loaded.folders;
   }).catch(error => { if (!controller.signal.aborted) renameError.value = errorMessage(error, "读取移动目录失败"); });
 });
 
@@ -578,12 +595,17 @@ async function handleAddCanvas() {
   }
 }
 
-async function editCanvas(canvas: { id: string; name: string }) {
+async function editCanvas(canvas: { id: string; name: string }, waitMenuClose = false) {
   if (busy.value || editingId.value !== null) return;
+  const directory = props.directory;
   editingId.value = canvas.id;
   canvasName.value = canvas.name;
   renameError.value = "";
+  failedRenameValue = null;
+  // ACT: el-dropdown 的 handleClose 经 setTimeout(0) 异步关闭并释放 focus-trap，等一轮宏任务后再聚焦，防止退场期间焦点被抢触发 blur 取消编辑。
+  if (waitMenuClose) await new Promise<void>(resolve => setTimeout(resolve, 0));
   await nextTick();
+  if (editingId.value !== canvas.id || props.directory !== directory || !canvasListVisible.value) return;
   nameInput.value?.focus();
   nameInput.value?.select();
 }
@@ -608,7 +630,7 @@ function normalizeFolderName(name: string) {
 }
 
 async function saveFolder(event?: Event) {
-  if (event instanceof KeyboardEvent && event.isComposing) return;
+  if (isImeComposing(event)) return;
   if (folderDraft.value === null || busy.value || !props.directory) return;
   if (!folderDraft.value.trim()) { cancelFolder(); return; }
   const directory = props.directory;
@@ -625,6 +647,12 @@ async function saveFolder(event?: Event) {
   } finally { if (directory === props.directory) busy.value = false; }
 }
 
+function closeItemMenu() {
+  moveVisible.value = false;
+  menuEntry.value = undefined;
+  itemMenu.value?.handleClose();
+}
+
 function openItemMenu(event: MouseEvent, entry: CanvasEntry) {
   event.preventDefault();
   if (pickerBusy.value || editingId.value !== null || folderDraft.value !== null || entry.draft) return;
@@ -637,8 +665,7 @@ function openItemMenu(event: MouseEvent, entry: CanvasEntry) {
   void nextTick(() => itemMenu.value?.handleOpen());
 }
 
-function destinationDisabled(path: string) {
-  const entry = menuEntry.value;
+function destinationDisabled(path: string, entry = menuEntry.value) {
   return !entry || path === parentPath(entry.path) || (entry.type === "directory" && (path === entry.path || path.startsWith(`${entry.path}/`)));
 }
 
@@ -647,14 +674,17 @@ async function relocateEntry(entry: CanvasEntry, target: string, directory: stri
   if (!performFileAction) throw new Error("工作区文件管理尚未就绪");
   await performFileAction(directory, "move", entry.path, target, entry.type === "directory" ? "directory" : "canvas");
   checkCanvasDirectory(directory);
+  if (entry.type === "directory") {
+    expandedFolders.value = expandedFolders.value.map(path =>
+      path === entry.path || path.startsWith(`${entry.path}/`) ? `${target}${path.slice(entry.path.length)}` : path);
+  }
   await refreshTree();
 }
 
-async function moveEntry(path: string, createFolder = false) {
-  const entry = menuEntry.value;
+async function moveEntry(path: string, createFolder = false, entry = menuEntry.value) {
   const directory = props.directory;
-  if (!entry || !directory || pickerBusy.value || destinationDisabled(path)) return;
-  itemMenu.value?.handleClose();
+  if (!entry || !directory || pickerBusy.value || destinationDisabled(path, entry)) return;
+  closeItemMenu();
   busy.value = true;
   renameError.value = "";
   try {
@@ -669,15 +699,17 @@ async function moveEntry(path: string, createFolder = false) {
 }
 
 async function createMoveFolder() {
+  const entry = menuEntry.value;
   const directory = props.directory;
-  itemMenu.value?.handleClose();
+  if (!entry || !directory) return;
+  closeItemMenu();
   try {
     const { value } = await ElMessageBox.prompt("新文件夹将创建在画布根目录", "新建文件夹", {
       inputValue: "新建文件夹", confirmButtonText: "创建并移动", cancelButtonText: "取消",
       inputValidator: name => { try { normalizeFolderName(name); return true; } catch (error) { return (error as Error).message; } },
     });
     if (directory !== props.directory) return;
-    await moveEntry(normalizeFolderName(value), true);
+    await moveEntry(normalizeFolderName(value), true, entry);
   } catch (error) { if (error !== "cancel" && error !== "close") ElMessage.error(errorMessage(error, "创建文件夹失败")); }
 }
 
@@ -686,11 +718,11 @@ async function handleItemCommand(command: string) {
   const directory = props.directory;
   if (!entry || !directory || pickerBusy.value) return;
   if (command === "move") { moveVisible.value = true; return; }
-  itemMenu.value?.handleClose();
+  closeItemMenu();
   if (entry.type === "file") {
     const canvas = canvases.value.find(canvas => canvas.id === entry.path);
     if (canvas) {
-      if (command === "rename") await editCanvas(canvas);
+      if (command === "rename") await editCanvas(canvas, true);
       else if (command === "delete") await removeCanvas(canvas);
     }
     return;
@@ -722,6 +754,7 @@ async function finishEdit() {
   if (busy.value) return;
   editingId.value = null;
   renameError.value = "";
+  failedRenameValue = null;
   const createdId = newCanvasId.value;
   newCanvasId.value = null;
   if (createdId) await handleSwitchCanvas(createdId);
@@ -780,9 +813,13 @@ async function renameCanvas(canvasId: string, name: string, signal?: AbortSignal
 }
 
 async function saveCanvas(event?: Event) {
-  if (event instanceof KeyboardEvent && event.isComposing) return;
+  if (isImeComposing(event)) return;
   const id = editingId.value;
   if (busy.value || !props.directory || id === null) return;
+  if (event?.type === "blur" && failedRenameValue !== null && canvasName.value === failedRenameValue) {
+    await finishEdit();
+    return;
+  }
   const directory = props.directory;
   const canvas = canvases.value.find(item => item.id === id);
   if (!canvasName.value.trim() || canvasName.value.trim() === canvas?.name) {
@@ -791,17 +828,26 @@ async function saveCanvas(event?: Event) {
   }
   busy.value = true;
   renameError.value = "";
+  let failed = false;
   try {
     await renameCanvasFile(id, canvasName.value, directory);
+    failedRenameValue = null;
     busy.value = false;
     await finishEdit();
   } catch (err) {
+    failed = true;
+    failedRenameValue = canvasName.value;
     if (props.directory === directory) {
       renameError.value = errorMessage(err, "重命名画布失败");
       canvasListVisible.value = true;
     }
   } finally {
     if (props.directory === directory) busy.value = false;
+  }
+  if (failed && props.directory === directory && editingId.value === id && canvasListVisible.value) {
+    await nextTick();
+    nameInput.value?.focus();
+    nameInput.value?.select();
   }
 }
 
@@ -907,6 +953,7 @@ defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, 
 }
 
 :global(.canvasActionMenu .deleteAction) { color: var(--el-color-danger); }
+:global(.canvasActionMenuClosing) { pointer-events: none; }
 
 .moveDestinations {
   .el-button {

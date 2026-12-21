@@ -974,11 +974,12 @@ export async function generateMedia(
   request: MediaGenerationRequest,
   signal?: AbortSignal,
   task?: MediaGenerationTask,
+  onProviderData?: (providerData: ProviderTaskData) => void,
 ): Promise<GeneratedMedia[]> {
   const checkpoint = task?.checkpoint;
   let submitted = task?.resume === true || !!checkpoint?.providerData || checkpoint?.assetCount !== undefined || !!checkpoint?.files?.length;
   try {
-    return await executeMedia(cwd, mediaType, request, signal, task, () => { submitted = true; });
+    return await executeMedia(cwd, mediaType, request, signal, task, () => { submitted = true; }, onProviderData);
   } catch (cause) {
     if (!task || submitted) throw cause;
     const failure = cause instanceof Error ? cause : new Error(String(cause));
@@ -994,7 +995,12 @@ async function executeMedia(
   signal: AbortSignal | undefined,
   task: MediaGenerationTask | undefined,
   markSubmitted: () => void,
+  onProviderData?: (providerData: ProviderTaskData) => void,
 ): Promise<GeneratedMedia[]> {
+  async function emitProviderData(providerData: ProviderTaskData) {
+    onProviderData?.(providerData);
+    await task?.save({ providerData });
+  }
   signal?.throwIfAborted();
   const rawOtherForPrompt = getOtherRecord(request);
   const isDraftUpgrade = mediaType === "video" && Boolean(resolveDraftTaskId(rawOtherForPrompt));
@@ -1047,18 +1053,16 @@ async function executeMedia(
           invalid("上次任务未在云端查到可恢复记录，请重新发起生成", 409);
         }
         remoteTaskId = recoveredId;
-        await task.save({ providerData: { remoteTaskId, clientTaskId } });
+        await emitProviderData({ remoteTaskId, clientTaskId });
       }
       const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task.onProgress);
       assets = polled.assets;
       if (polled.draft || polled.midjourney) {
-        await task.save({
-          providerData: {
-            remoteTaskId,
-            clientTaskId,
-            ...(polled.draft ? { draft: polled.draft } : {}),
-            ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
-          },
+        await emitProviderData({
+          remoteTaskId,
+          clientTaskId,
+          ...(polled.draft ? { draft: polled.draft } : {}),
+          ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
         });
       }
     } else {
@@ -1158,7 +1162,7 @@ async function executeMedia(
       }
       // 异步任务已创建并完成预扣费，立即失效本地余额缓存以便前端拉取最新可用余额与在途冻结额
       getNewYingzoChannel().invalidateSessionCache();
-      await task?.save({ providerData: { remoteTaskId, clientTaskId } });
+      await emitProviderData({ remoteTaskId, clientTaskId });
       const initialStatus = (submittedTask.status || "").trim().toLowerCase();
       if (initialStatus === "succeeded" || initialStatus === "completed") {
         task?.onProgress?.(100);
@@ -1166,13 +1170,11 @@ async function executeMedia(
         const submittedDraft = normalizeDraftMetaForProviderData(submittedTask.draft);
         const submittedMidjourney = normalizeMidjourneyMetaForProviderData(submittedTask.midjourney);
         if (submittedDraft || submittedMidjourney) {
-          await task?.save({
-            providerData: {
-              remoteTaskId,
-              clientTaskId,
-              ...(submittedDraft ? { draft: submittedDraft } : {}),
-              ...(submittedMidjourney ? { midjourney: submittedMidjourney } : {}),
-            },
+          await emitProviderData({
+            remoteTaskId,
+            clientTaskId,
+            ...(submittedDraft ? { draft: submittedDraft } : {}),
+            ...(submittedMidjourney ? { midjourney: submittedMidjourney } : {}),
           });
         }
       } else if (initialStatus === "failed" || initialStatus === "error") {
@@ -1191,13 +1193,11 @@ async function executeMedia(
         const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task?.onProgress);
         assets = polled.assets;
         if (polled.draft || polled.midjourney) {
-          await task?.save({
-            providerData: {
-              remoteTaskId,
-              clientTaskId,
-              ...(polled.draft ? { draft: polled.draft } : {}),
-              ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
-            },
+          await emitProviderData({
+            remoteTaskId,
+            clientTaskId,
+            ...(polled.draft ? { draft: polled.draft } : {}),
+            ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
           });
         }
       }

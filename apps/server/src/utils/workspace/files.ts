@@ -56,9 +56,14 @@ export async function copyWorkspaceFile(source: string, target: string) {
 
 export async function renameWorkspaceFile(source: string, target: string) {
   const info = await lstat(source);
-  if (source === target || (process.platform === "win32" && source.toLowerCase() === target.toLowerCase())) {
-    if (source !== target) await rename(source, target);
-    return;
+  if (source === target) return;
+  if (source.toLowerCase() === target.toLowerCase()) {
+    const targetInfo = await lstat(target).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return null; throw err; });
+    // ACT: Windows NTFS 与 macOS APFS（默认大小写不敏感）上纯大小写改名指向同一文件，直接 rename 避免 COPYFILE_EXCL 误报 EEXIST。
+    if (process.platform === "win32" || (targetInfo && targetInfo.dev === info.dev && targetInfo.ino === info.ino)) {
+      await rename(source, target);
+      return;
+    }
   }
   if (info.isDirectory()) {
     const exists = await lstat(target).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return null; throw err; });

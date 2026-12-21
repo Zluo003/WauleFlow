@@ -567,11 +567,12 @@ import { IconMountain, IconRipple, IconSun, IconDiamond, IconSnowflake, IconBrus
 import { IconPaperclip, IconPencil, IconCornerDownRight, IconListDetails, IconPlayerStopFilled } from "@tabler/icons-vue";
 import { IconMicrophone, IconPlayerStop, IconCheck, IconHeartbeat, IconRoute, IconMinimize, IconTarget, IconBuildingPavilion, IconBuildingSkyscraper, IconBuildingArch, IconWand, IconUserStar, IconReplace, IconMovie } from "@tabler/icons-vue";
 import { applySceneCoverage, extractSpeakers, findAxisCrossings, getRouteAxes, getScriptCast, routeAxis, splitScenes } from "./shotCoverage";
-import { stagePoseAt } from "./stageShots";
+import { applyShotCinematicOverrides, applyShotControls, describeShotControls, stagePoseAt } from "./stageShots";
 import { IconPhoto, IconLayoutGrid, IconFileText } from "@tabler/icons-vue";
 import { createYielder, createZip, exportEta, yieldToBrowser, type CanvasExportBundle, type ExportProgress } from "./exportBundle";
 import { getExportShots, getFullFilmFrameCount, getShotVideoName, previsFps, renderCameraVideos, renderLiveProgramVideo, renderShotVideos, type ExportShot, type DirectorOverlayOptions, type DirectorSubtitleCue } from "./exportRender";
-import { autoDirectLiveProgram, createLiveDirectorState, pickLiveCameraAtTime, recordManualLiveCut, type LiveDirectorState } from "./liveDirector";
+import { autoDirectLiveProgram, createLiveDirectorState, pickLiveCameraAtTime, recordManualLiveCut, type AutoDirectResult, type LiveDirectorOptions, type LiveDirectorState } from "./liveDirector";
+import { captureShotContactSheet } from "./sceneObservation";
 import { castInFrame, describeShotSize, type ShotListRow } from "./shotList";
 import { builtinAssets } from "./assetLibrary";
 import { getAssetSearchText, isCatalogDerivative, matchesSearchToken } from "./assetCatalog";
@@ -599,7 +600,7 @@ import cameraAnchorEditor from "./cameraAnchorEditor.vue";
 import cameraKeyEditor from "./cameraKeyEditor.vue";
 import type { CameraLabelItem } from "./sceneCameras";
 import { curveSteps, dragCameraHandle, getContinuousCameraShot, getPathCurve, getTakeHeight, sampleCameraTake } from "./cameraDocument";
-import { cameraTrackSchema, focalLimits, cutProgramToCamera, splitCameraShot, switchProgramSegmentCamera, type CameraShot, getShotKeyValues, toFraming, type ShotKeyValues, type CameraTake, type CameraTracking, getTopShotFront, toPathAnchors, trackingDefaults, type PathPoint, createSceneCamera, flyCamera, getCameraBasis, getCameraFocalLength, getCameraFov, getCameraGap, getCameraShot, getCameraShotAt, getCamerasDuration, getPathLength, getProgramCamera, getProgramSegments, numberProgramSegments, filmAspect, getFilmFrameHeight, getFilmSize, setFilmFormat, filmFormats, filmFormatNames, type FilmFormat, insertCameraShot, applyTakeMove, applyTakeSize, applyTakeAngle, cameraAngleKinds, describeCameraAngle, cameraMoveKinds, shotSizeKinds, lookCamera, maxFilmSeconds, minFilmSeconds, minShotSeconds, moveCamera, reframeCameraTake, removeCameraShot as withoutCameraShot, rollCamera, sampleSceneCamera, setCameraTakePath, updateCameraTake, zoomCamera, type CameraFraming, type SceneCamera } from "./cameraDocument";
+import { cameraFramingSchema, cameraTrackSchema, cameraTrackingSchema, focalLimits, cutProgramToCamera, shotKeySchema, simplifyPath, splitCameraShot, switchProgramSegmentCamera, type CameraShot, type ShotKey, getShotKeyValues, toFraming, type ShotKeyValues, type CameraTake, type CameraTracking, getTopShotFront, toPathAnchors, trackingDefaults, type PathPoint, createSceneCamera, flyCamera, getCameraBasis, getCameraFocalLength, getCameraFov, getCameraGap, getCameraShot, getCameraShotAt, getCamerasDuration, getPathLength, getProgramCamera, getProgramSegments, numberProgramSegments, filmAspect, getFilmFrameHeight, getFilmSize, setFilmFormat, filmFormats, filmFormatNames, type FilmFormat, insertCameraShot, applyTakeMove, applyTakeSize, applyTakeAngle, cameraAngleKinds, describeCameraAngle, cameraMoveKinds, shotSizeKinds, lookCamera, maxFilmSeconds, minFilmSeconds, minShotSeconds, moveCamera, reframeCameraTake, removeCameraShot as withoutCameraShot, rollCamera, sampleSceneCamera, setCameraTakePath, updateCameraTake, zoomCamera, type CameraFraming, type SceneCamera } from "./cameraDocument";
 import type { TimelineFolder } from "./sceneDocument";
 import { agentTouchedObjectIds, mergeSceneEdits } from "./sceneMerge";
 import performanceTimeline, { type TimelineItem } from "./performanceTimeline.vue";
@@ -763,17 +764,23 @@ function toggleAutoLive(enabled: boolean) {
     liveDirectorReason.value = "";
   }
 }
-function generateAutoLiveCut() {
-  if (cameraLocked.value) return;
+type AutoLiveCutOptions = Pick<LiveDirectorOptions, "pace" | "minHoldSeconds" | "maxHoldSeconds" | "enableReactionShots" | "enableActionCuts" | "duration">;
+function runAutoLiveCut(options: AutoLiveCutOptions = {}): AutoDirectResult | undefined {
+  if (cameraLocked.value) return undefined;
   if (!activeCameras.value.length) {
     notice.value = translate("请先添加或启用机位，再执行一键自动剪辑");
-    return;
+    return undefined;
   }
   try {
     const scene = latestScene();
     const probe = getLiveSightProbe(scene);
     const result = autoDirectLiveProgram(scene, {
-      duration: filmDuration.value,
+      duration: options.duration ?? filmDuration.value,
+      ...(options.pace !== undefined ? { pace: options.pace } : {}),
+      ...(options.minHoldSeconds !== undefined ? { minHoldSeconds: options.minHoldSeconds } : {}),
+      ...(options.maxHoldSeconds !== undefined ? { maxHoldSeconds: options.maxHoldSeconds } : {}),
+      ...(options.enableReactionShots !== undefined ? { enableReactionShots: options.enableReactionShots } : {}),
+      ...(options.enableActionCuts !== undefined ? { enableActionCuts: options.enableActionCuts } : {}),
       ...(probe ? { sight: probe.sight } : {}),
       createId: () => crypto.randomUUID(),
     });
@@ -786,7 +793,11 @@ function generateAutoLiveCut() {
     liveDirectorReason.value = result.summary.text;
     notice.value = result.summary.text;
     exportHint.value = true;
-  } catch (error) { fail(error); }
+    return result;
+  } catch (error) { fail(error); return undefined; }
+}
+function generateAutoLiveCut() {
+  runAutoLiveCut();
 }
 const showCamerasInScene = ref(true);
 const monitorWallOpen = ref(false);
@@ -1991,13 +2002,13 @@ function triggerCoverageMode(mode: "single" | "dialogue" | "group") {
   }
   addShotCoverage();
 }
-function cutPlayheadToCamera(cameraId: string) {
+function cutPlayheadToCamera(cameraId: string, at?: number) {
   if (cameraLocked.value) return;
   const target = getStoredCamera(cameraId);
   if (!target) return;
   try {
     const scene = latestScene();
-    const cutTime = roundTime(currentFilmTime());
+    const cutTime = at !== undefined && Number.isFinite(at) ? roundTime(Math.max(0, at)) : roundTime(currentFilmTime());
     const cameras = cutProgramToCamera(scene.cameras ?? [], cameraId, cutTime, filmDuration.value, () => crypto.randomUUID()).map(camera => cameraTrackSchema.parse(camera));
     commit({ ...scene, cameras });
     liveDirectorState = recordManualLiveCut(liveDirectorState, cameraId, cutTime);
@@ -6161,13 +6172,25 @@ function hostProgramShot(number: number, at?: number) {
   return { camera, shot, segments, start: cut.start, end };
 }
 function hostShotList() {
-  const list: { shot: number; camera: string; start: number; end: number; line?: string; crossesAxis?: true }[] = [];
+  const list: { shot: number; camera: string; shotId?: string; start: number; end: number; lensMm?: number; movePreset?: CameraShot["movePreset"]; controls?: string; line?: string; crossesAxis?: true }[] = [];
   for (const cut of programCuts.value) {
     const last = list.at(-1);
     if (last && last.shot === cut.number) { last.end = hostRound(cut.end); continue; }
     const camera = studioCameras.value.find(item => item.id === cut.cameraId);
-    const line = camera ? getCameraShotAt(camera, (cut.start + cut.end) / 2)?.note : undefined;
-    list.push({ shot: cut.number, camera: camera?.name ?? cut.cameraId, start: hostRound(cut.start), end: hostRound(cut.end), ...(line ? { line: line.slice(0, 120) } : {}), ...(cut.crossesAxis ? { crossesAxis: true as const } : {}) });
+    const shot = camera ? getCameraShotAt(camera, (cut.start + cut.end) / 2) : undefined;
+    const line = shot?.note;
+    const controls = shot ? describeShotControls(shot, camera?.track) : "";
+    list.push({
+      shot: cut.number,
+      camera: camera?.name ?? cut.cameraId,
+      ...(shot ? { shotId: shot.id, lensMm: hostRound(shot.frame.focalLength) } : {}),
+      ...(shot?.movePreset ? { movePreset: shot.movePreset } : {}),
+      ...(controls ? { controls } : {}),
+      start: hostRound(cut.start),
+      end: hostRound(cut.end),
+      ...(line ? { line: line.slice(0, 120) } : {}),
+      ...(cut.crossesAxis ? { crossesAxis: true as const } : {}),
+    });
   }
   return list.slice(0, 200);
 }
@@ -6241,7 +6264,12 @@ function hostState(options: { objects?: boolean; query?: string }) {
   return {
     ...(busy.value ? { busy: busy.value } : {}), ...(props.saving ? { saving: true } : {}), ...(notice.value ? { notice: notice.value } : {}), ...(stageError.value ? { error: stageError.value } : {}),
     ...(performanceDraft.value ? { drawingRoute: "正在画演绎路线，很多操作要先完成或取消它" } : {}),
-    panel: editorPanel.value || "none", ...(editorPanel.value === "view" ? { tab: worldTab.value } : {}), assetsOpen: assetsOpen.value, chatOpen: chatOpen.value, filmPreview: filmPreview.value,
+    panel: editorPanel.value || "none", ...(editorPanel.value === "view" ? { tab: worldTab.value } : {}), assetsOpen: assetsOpen.value, chatOpen: chatOpen.value, filmPreview: filmPreview.value, monitorWallOpen: monitorWallOpen.value,
+    liveDirector: {
+      autoLive: autoLiveEnabled.value,
+      ...(liveDirectorReason.value ? { reason: liveDirectorReason.value } : {}),
+      ...(programCamera.value ? { programCamera: programCamera.value.name, programCameraId: programCamera.value.id } : {}),
+    },
     selection: hostSelection(),
     ...summarizeScene(scene, options),
     world: { size: scene.terrain?.size ?? worldSizeLimits.default, hour: hostRound(time.hour), date: time.date, paused: time.paused, weather: scene.weather?.condition ?? "clear", layers, ...(scene.weather?.lighting ? { lighting: "手动" } : {}) },
@@ -6262,9 +6290,141 @@ function hostState(options: { objects?: boolean; query?: string }) {
     ...(props.upstreamText?.trim() ? { upstreamScript: props.upstreamText.trim().slice(0, 300) } : {}),
   };
 }
+async function hostCaptureMonitorWall(width: number, preferredColumns?: 2 | 3): Promise<HostResult> {
+  const view = viewport!;
+  const cameras = activeCameras.value.slice(0, 12);
+  if (!cameras.length) throw new Error("当前没有启用中的机位，无法截取多机位监看墙");
+  const columns = preferredColumns ?? (cameras.length > 4 ? 3 : 2);
+  const rows = Math.ceil(cameras.length / columns);
+  const ratio = Number.isFinite(filmAspectValue.value) && filmAspectValue.value > 0 ? filmAspectValue.value : 16 / 9;
+  const pad = 14;
+  const gap = 10;
+  const headerHeight = 34;
+  const innerWidth = Math.max(480, width - pad * 2 - gap * (columns - 1));
+  const rawCellWidth = Math.max(220, Math.floor(innerWidth / columns));
+  const rawCellHeight = Math.max(124, Math.round(rawCellWidth / ratio));
+  const totalHeight = headerHeight + pad * 2 + rows * rawCellHeight + gap * (rows - 1);
+  const scale = totalHeight > width ? width / totalHeight : 1;
+  const cellWidth = Math.max(160, Math.round(rawCellWidth * scale));
+  const cellHeight = Math.max(90, Math.round(rawCellHeight * scale));
+  const tileLongEdge = Math.max(cellWidth, cellHeight);
+  const boardWidth = pad * 2 + columns * cellWidth + gap * (columns - 1);
+  const boardHeight = headerHeight + pad * 2 + rows * cellHeight + gap * (rows - 1);
+  const at = roundTime(currentFilmTime());
+  const liveId = programCamera.value?.id ?? "";
+
+  const board = window.document.createElement("canvas");
+  board.width = boardWidth;
+  board.height = boardHeight;
+  const ctx = board.getContext("2d");
+  if (!ctx) throw new Error("无法创建多机位监看墙画布");
+  ctx.fillStyle = "#101318";
+  ctx.fillRect(0, 0, boardWidth, boardHeight);
+
+  // 顶栏状态条：机位数量、当前播放头时刻、Auto-Live 状态与理由。
+  ctx.fillStyle = "#eef2f7";
+  ctx.font = "600 13px sans-serif";
+  ctx.textBaseline = "middle";
+  const headerText = `多机位监看墙 · ${cameras.length} 机位 · ${at.toFixed(1)}s · ${autoLiveEnabled.value ? "Auto-Live 运行中" : "手动导播"}`;
+  ctx.fillText(headerText, pad, pad + headerHeight / 2 - 4);
+  if (liveDirectorReason.value.trim()) {
+    ctx.fillStyle = "#9aa7b8";
+    ctx.font = "11px sans-serif";
+    ctx.fillText(liveDirectorReason.value.trim().slice(0, 72), pad + Math.min(boardWidth * 0.48, 360), pad + headerHeight / 2 - 4);
+  }
+
+  const capturedCameras: { index: number; id: string; name: string; live?: true; lensMm: number }[] = [];
+  view.beginCaptureBatch();
+  try {
+    for (let index = 0; index < cameras.length; index++) {
+      const camera = cameras[index]!;
+      const pose = view.getExportCameraPose(camera, at);
+      const frame = await view.captureCanvas(pose, tileLongEdge);
+      const col = index % columns;
+      const row = Math.floor(index / columns);
+      const x = pad + col * (cellWidth + gap);
+      const y = headerHeight + pad + row * (cellHeight + gap);
+      const isLive = camera.id === liveId;
+
+      ctx.fillStyle = "#0b0d12";
+      ctx.fillRect(x, y, cellWidth, cellHeight);
+      ctx.drawImage(frame, x, y, cellWidth, cellHeight);
+
+      ctx.strokeStyle = isLive ? "#ef4444" : "#2f3747";
+      ctx.lineWidth = isLive ? 3 : 1.5;
+      ctx.strokeRect(x + 1, y + 1, cellWidth - 2, cellHeight - 2);
+
+      // 左上角标：快捷键号 + 机位名 + LIVE 徽标；右上角标：实时焦距。
+      ctx.fillStyle = "rgba(0, 0, 0, 0.68)";
+      ctx.fillRect(x + 6, y + 6, Math.min(cellWidth - 62, 180), 22);
+      ctx.fillStyle = isLive ? "#ef4444" : "#ffffff";
+      ctx.font = "700 11px sans-serif";
+      const tag = index < 9 ? `[${index + 1}] ` : "";
+      const liveMark = isLive ? " LIVE" : "";
+      ctx.fillText(`${tag}${camera.name}${liveMark}`.slice(0, 24), x + 11, y + 17);
+
+      const focalLabel = `${Math.round(pose.focalLength)}mm`;
+      ctx.fillStyle = "rgba(0, 0, 0, 0.68)";
+      ctx.fillRect(x + cellWidth - 52, y + 6, 46, 22);
+      ctx.fillStyle = "#e5ecf5";
+      ctx.font = "600 11px sans-serif";
+      ctx.fillText(focalLabel, x + cellWidth - 46, y + 17);
+
+      capturedCameras.push({
+        index: index + 1,
+        id: camera.id,
+        name: camera.name,
+        ...(isLive ? { live: true as const } : {}),
+        lensMm: Math.round(pose.focalLength),
+      });
+    }
+  } finally {
+    view.endCaptureBatch();
+  }
+
+  const base64 = board.toDataURL("image/jpeg", 0.88).split(",")[1] ?? "";
+  const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+  const label = `多机位监看墙（${cameras.length}机位 · ${at.toFixed(1)}s）`;
+  return {
+    view: "monitorWall",
+    label,
+    time: at,
+    columns,
+    monitorWallOpen: monitorWallOpen.value,
+    autoLive: autoLiveEnabled.value,
+    ...(liveDirectorReason.value ? { liveReason: liveDirectorReason.value } : {}),
+    cameras: capturedCameras,
+    files: [{ label, file: new File([bytes], "多机位监看墙.jpg", { type: "image/jpeg" }) }],
+  };
+}
 async function hostCapture(args: StudioEventInput<"editorCapture">): Promise<HostResult | void> {
   const view = viewport!;
   const width = args.width ?? 1280;
+  if (args.view === "monitorWall") return hostCaptureMonitorWall(width, args.columns);
+  if (args.view === "contactSheet") {
+    const plan = programShots();
+    if (!plan) return;
+    const sheet = await captureShotContactSheet(view, latestScene(), { maxShots: 24 });
+    const bytes = Uint8Array.from(atob(sheet.data), char => char.charCodeAt(0));
+    const label = `成片分镜审片联板（${sheet.audit.shotCount}镜）`;
+    return {
+      view: "contactSheet",
+      label,
+      width: sheet.width,
+      height: sheet.height,
+      audit: {
+        passed: sheet.audit.passed,
+        shotCount: sheet.audit.shotCount,
+        duration: sheet.audit.duration,
+        errorCount: sheet.audit.errorCount,
+        warningCount: sheet.audit.warningCount,
+        summary: sheet.audit.summary,
+        issues: sheet.audit.issues.slice(0, 24),
+      },
+      shots: sheet.shots,
+      files: [{ label, file: new File([bytes], "分镜联板.jpg", { type: sheet.mimeType }) }],
+    };
+  }
   if (args.shot !== undefined) {
     const plan = programShots();
     if (!plan) return;
@@ -6295,16 +6455,31 @@ async function hostHistory({ action, steps = 1 }: StudioEventInput<"editorHistor
   if (!done) throw new Error(action === "undo" ? "没有可撤销的步骤" : "没有可重做的步骤");
   return { done, history: { undo: history.value.length, redo: redoHistory.value.length } };
 }
-function hostPanel({ panel, tab }: StudioEventInput<"editorPanel">) {
-  if (panel === "closeAll") { closeInspector(); assetsOpen.value = false; chatOpen.value = false; }
-  else if (panel === "assets") { if (!assetsOpen.value) toggleAssets(); }
-  else if (panel === "chat") { if (!chatOpen.value) toggleChat(); }
-  else {
+function hostPanel({ panel, tab, open }: StudioEventInput<"editorPanel">) {
+  const shouldOpen = open ?? true;
+  if (panel === "closeAll") { closeInspector(); assetsOpen.value = false; chatOpen.value = false; monitorWallOpen.value = false; }
+  else if (panel === "monitorWall") {
+    monitorWallOpen.value = shouldOpen;
+    if (shouldOpen && filmPreview.value) setFilmPreview(false);
+  } else if (panel === "assets") {
+    if (shouldOpen !== assetsOpen.value) toggleAssets();
+  } else if (panel === "chat") {
+    if (shouldOpen !== chatOpen.value) toggleChat();
+  } else if (!shouldOpen) {
+    if (editorPanel.value === panel) closeInspector();
+  } else {
     if (panel === "object" && !selectedObject.value) throw new Error("先用editorSelect选中一个物体，再打开物体面板");
+    if (panel === "cameras") showCamerasInScene.value = true;
     openInspector(panel);
     if (panel === "view" && tab) selectWorldTab(tab);
   }
-  return { panel: editorPanel.value || "none", ...(editorPanel.value === "view" ? { tab: worldTab.value } : {}), assetsOpen: assetsOpen.value, chatOpen: chatOpen.value };
+  return {
+    panel: editorPanel.value || "none",
+    ...(editorPanel.value === "view" ? { tab: worldTab.value } : {}),
+    assetsOpen: assetsOpen.value,
+    chatOpen: chatOpen.value,
+    monitorWallOpen: monitorWallOpen.value,
+  };
 }
 async function hostSelect(args: StudioEventInput<"editorSelect">) {
   if (args.clear) { selectObject(""); clearCameraSelection(); }
@@ -6503,6 +6678,51 @@ async function hostPlayback({ action, seconds, shot }: StudioEventInput<"editorP
   await nextTick();
   return { playhead: hostRound(filmTime.value), duration: hostRound(filmDuration.value), running: timelineRunning.value, filmPreview: filmPreview.value };
 }
+function hostResolveCameraTarget(args: { action: string; camera?: string; shot?: number; shotId?: string }, requireShot: boolean): { camera: SceneCamera; shot?: CameraShot; shotNumber?: number } {
+  const cameras = latestScene().cameras ?? [];
+  if (args.shot !== undefined) {
+    const found = hostProgramShot(args.shot);
+    if (args.camera) {
+      const explicit = hostFindCamera(args.camera);
+      if (explicit.id !== found.camera.id) throw new Error(`第${args.shot}镜属于机位“${found.camera.name}”，与传入的 camera“${explicit.name}”不一致`);
+    }
+    if (args.shotId && found.shot.id !== args.shotId && !found.segments.some(item => item.id === args.shotId)) {
+      throw new Error(`第${args.shot}镜不包含镜头段 ${args.shotId}`);
+    }
+    const resolvedShot = args.shotId ? found.segments.find(item => item.id === args.shotId) ?? found.shot : found.shot;
+    return { camera: found.camera, shot: resolvedShot, shotNumber: args.shot };
+  }
+  if (args.shotId) {
+    const owner = args.camera ? hostFindCamera(args.camera) : cameras.find(item => item.shots?.some(entry => entry.id === args.shotId));
+    const foundShot = owner?.shots?.find(entry => entry.id === args.shotId);
+    if (!owner || !foundShot) throw new Error(`没有找到镜头段“${args.shotId}”，请用 editorState 查看 cameras[].shotDetails[].id 或 exportShots[].shotId`);
+    return { camera: owner, shot: foundShot };
+  }
+  if (requireShot) throw new Error(`${args.action} 要给 shot（第几镜）或 shotId（可用 editorState 查看）`);
+  if (!args.camera) throw new Error(`${args.action} 要给 camera（机位名或id）、shot（第几镜）或 shotId`);
+  return { camera: hostFindCamera(args.camera) };
+}
+function hostSummarizeFraming(frame: CameraFraming) {
+  return {
+    position: { x: hostRound(frame.position.x), y: hostRound(frame.position.y), z: hostRound(frame.position.z) },
+    target: { x: hostRound(frame.target.x), y: hostRound(frame.target.y), z: hostRound(frame.target.z) },
+    lensMm: hostRound(frame.focalLength),
+    ...(frame.roll ? { roll: hostRound(frame.roll) } : {}),
+  };
+}
+function hostSummarizeTrack(track: CameraTracking | undefined) {
+  if (!track) return null;
+  const objectName = track.objectId ? latestScene().objects.find(item => item.id === track.objectId)?.name : undefined;
+  return {
+    mode: track.mode,
+    ...(track.objectId ? { objectId: track.objectId, ...(objectName ? { target: objectName } : {}) } : {}),
+    ...(track.point ? { point: { x: hostRound(track.point.x), y: hostRound(track.point.y), z: hostRound(track.point.z) } } : {}),
+    ...(track.smooth !== undefined ? { smooth: hostRound(track.smooth) } : {}),
+    ...(track.deadzone !== undefined ? { deadzone: hostRound(track.deadzone) } : {}),
+    ...(track.limit !== undefined ? { limit: hostRound(track.limit) } : {}),
+    ...(track.stabilize !== undefined ? { stabilize: hostRound(track.stabilize) } : {}),
+  };
+}
 async function hostCameras(args: StudioEventInput<"editorCameras">): Promise<HostResult | void> {
   if (cameraLocked.value) throw new Error("编辑器里正在画演绎路线，先完成或取消");
   const camera = () => hostFindCamera(args.camera ?? (() => { throw new Error(`${args.action}要给camera（机位名或id）`); })());
@@ -6552,8 +6772,8 @@ async function hostCameras(args: StudioEventInput<"editorCameras">): Promise<Hos
         changeCameraShot(found.camera.id, last.id, start, args.end);
       }
       await nextTick();
-      const camera = getStoredCamera(found.camera.id);
-      return { camera: found.camera.name, segments: (camera?.shots ?? []).filter(item => found.segments.some(segment => segment.id === item.id)).map(item => ({ start: item.start, end: item.end })), shots: hostShotList(), note: "改的是这台机位的镜头段；和别的机位的镜头段重叠时，成片按前后层次取，shots是成片实际的镜头表" };
+      const updatedCamera = getStoredCamera(found.camera.id);
+      return { camera: found.camera.name, segments: (updatedCamera?.shots ?? []).filter(item => found.segments.some(segment => segment.id === item.id)).map(item => ({ start: item.start, end: item.end })), shots: hostShotList(), note: "改的是这台机位的镜头段；和别的机位的镜头段重叠时，成片按前后层次取，shots是成片实际的镜头表" };
     }
     case "removeShot": {
       const found = shot();
@@ -6573,6 +6793,424 @@ async function hostCameras(args: StudioEventInput<"editorCameras">): Promise<Hos
       splitCameraShotAt(found.camera.id, hostProgramShot(args.shot!, at).shot.id, at);
       await nextTick();
       return { shots: hostShotList() };
+    }
+    case "updateFrame": {
+      const { camera: targetCamera, shot: targetShot, shotNumber: resolvedShotNumber } = hostResolveCameraTarget(args, false);
+      const nextFocal = args.lensMm ?? args.focalLength;
+      const hasFrameEdit = !!(args.position || args.target || nextFocal !== undefined || args.roll !== undefined);
+      const hasHeightEdit = args.height !== undefined || args.heightDelta !== undefined || args.heightMode !== undefined || !!args.heightKeys?.length;
+      const hasNoteEdit = args.note !== undefined || args.clearNote === true;
+      if (!hasFrameEdit && !hasHeightEdit && !hasNoteEdit) {
+        throw new Error("updateFrame 至少提供一个修改字段（position/target/lensMm/roll/height/heightDelta/heightMode/heightKeys/note/clearNote）");
+      }
+      cancelCameraGesture();
+      if (targetShot) {
+        let nextCamera = updateCameraTake(targetCamera, targetShot.id, take => {
+          let next = take;
+          if (hasFrameEdit) {
+            const nextPosition = args.position ? { ...next.frame.position, ...hostDefined(args.position) } : next.frame.position;
+            const nextTarget = args.target ? { ...next.frame.target, ...hostDefined(args.target) } : next.frame.target;
+            const roll = args.roll !== undefined ? (Math.abs(args.roll) > 0.0001 ? args.roll : undefined) : next.frame.roll;
+            const candidate = cameraFramingSchema.parse({
+              position: nextPosition,
+              target: nextTarget,
+              focalLength: nextFocal ?? next.frame.focalLength,
+              ...(roll !== undefined ? { roll } : {}),
+            });
+            if (!sameFraming(next.frame, candidate)) {
+              const reframed = reframeCameraTake(next, next.frame, candidate);
+              if (reframed === next) throw new Error("调整后的机位位置与注视点重合，请调整 position 或 target");
+              next = reframed;
+            }
+          }
+          if (hasHeightEdit) {
+            next = applyShotControls(next, {
+              height: args.height,
+              heightDelta: args.heightDelta,
+              heightMode: args.heightMode,
+              heightKeys: args.heightKeys,
+            }, undefined, () => crypto.randomUUID(), targetCamera.track);
+          }
+          return next;
+        });
+        if (hasNoteEdit) {
+          nextCamera = {
+            ...nextCamera,
+            shots: nextCamera.shots?.map(item => {
+              if (item.id !== targetShot.id) return item;
+              const { note: _note, ...rest } = item;
+              return args.clearNote ? rest : { ...rest, note: args.note! };
+            }),
+          };
+        }
+        if (!changeCamera(nextCamera)) return;
+        await nextTick();
+        const savedCamera = getStoredCamera(targetCamera.id) ?? nextCamera;
+        const savedShot = getCameraShot(savedCamera, targetShot.id) ?? targetShot;
+        const controls = describeShotControls(savedShot, savedCamera.track);
+        return {
+          camera: { id: savedCamera.id, name: savedCamera.name },
+          ...(resolvedShotNumber !== undefined ? { shot: resolvedShotNumber } : {}),
+          shotId: savedShot.id,
+          frame: hostSummarizeFraming(savedShot.frame),
+          ...(savedShot.height !== undefined ? { height: hostRound(savedShot.height) } : {}),
+          ...(savedShot.heightMode ? { heightMode: savedShot.heightMode } : {}),
+          ...(savedShot.note ? { note: savedShot.note } : {}),
+          ...(controls ? { controls } : {}),
+        };
+      }
+      if (args.heightKeys?.length || hasNoteEdit) {
+        throw new Error("纯机位不支持 heightKeys/note/clearNote，请传入 shot（第几镜）或 shotId");
+      }
+      const baseFrame = targetCamera.frame;
+      const nextPosition = args.position ? { ...baseFrame.position, ...hostDefined(args.position) } : baseFrame.position;
+      const nextTarget = args.target ? { ...baseFrame.target, ...hostDefined(args.target) } : baseFrame.target;
+      const roll = args.roll !== undefined ? (Math.abs(args.roll) > 0.0001 ? args.roll : undefined) : baseFrame.roll;
+      let nextFrame: CameraFraming = cameraFramingSchema.parse({
+        position: nextPosition,
+        target: nextTarget,
+        focalLength: nextFocal ?? baseFrame.focalLength,
+        ...(roll !== undefined ? { roll } : {}),
+      });
+      if (args.height !== undefined) {
+        nextFrame = cameraFramingSchema.parse(withCameraHeight(nextFrame, roundHeight(args.height), args.heightMode ?? "target"));
+      } else if (args.heightDelta !== undefined) {
+        const mode = args.heightMode ?? "target";
+        const shiftedPos = { ...nextFrame.position, y: nextFrame.position.y + args.heightDelta };
+        const shiftedTarget = mode === "direction" ? { ...nextFrame.target, y: nextFrame.target.y + args.heightDelta } : nextFrame.target;
+        nextFrame = cameraFramingSchema.parse({ ...nextFrame, position: shiftedPos, target: shiftedTarget });
+      }
+      if (!changeCamera({ ...targetCamera, frame: nextFrame })) return;
+      await nextTick();
+      const savedCamera = getStoredCamera(targetCamera.id) ?? targetCamera;
+      return {
+        camera: { id: savedCamera.id, name: savedCamera.name },
+        frame: hostSummarizeFraming(savedCamera.frame),
+        ...(savedCamera.shots?.length ? { note: "仅更新了机位默认 frame；若要微调具体镜头段请传入 shot（第几镜）或 shotId" } : {}),
+      };
+    }
+    case "setShotMove": {
+      const { camera: targetCamera, shot: targetShot, shotNumber: resolvedShotNumber } = hostResolveCameraTarget(args, true);
+      const hasAny = !!(
+        args.movePreset
+        || args.move
+        || args.size
+        || args.angle
+        || args.style
+        || args.damping !== undefined
+        || args.shake !== undefined
+        || args.shakeRate !== undefined
+        || args.shakeStyle
+        || args.easing
+        || args.composition
+        || args.height !== undefined
+        || args.heightDelta !== undefined
+        || args.heightMode
+        || args.heightKeys?.length
+      );
+      if (!hasAny) {
+        throw new Error("setShotMove 至少提供一个运镜、景别、角度、风格、构图、阻尼、抖动、缓动或机高参数");
+      }
+      let subject: SceneObject | undefined;
+      if (args.who) {
+        const matched = hostFindObjects([args.who]);
+        if (matched.length !== 1) throw new Error(`“${args.who}”对上了${matched.length}个物体，请指定唯一跟拍主体`);
+        subject = matched[0]!;
+      } else {
+        const trackedId = (targetShot!.track ?? targetCamera.track)?.objectId;
+        subject = trackedId ? latestScene().objects.find(object => object.id === trackedId) : undefined;
+      }
+      const subjectHeight = subject ? (measureAssetFootprint(subject.asset)?.height ?? 1.75) * subject.scale.y : 1.75;
+      const resolvedMove = (args.movePreset ?? (args.move === "whipPan" ? "whipPanRight" : args.move)) as Parameters<typeof applyShotControls>[2];
+      cancelCameraGesture();
+      const nextCamera = updateCameraTake(targetCamera, targetShot!.id, take => {
+        let next = args.size ? applyTakeSize(take, args.size, subjectHeight) : take;
+        if (args.angle) next = applyTakeAngle(next, args.angle);
+        if (args.who && subject && !next.recording?.length) {
+          next = { ...next, track: { objectId: subject.id, point: { x: 0, y: hostRound(subjectHeight * 0.85), z: 0 }, mode: "follow" } };
+        }
+        next = applyShotControls(next, {
+          height: args.height,
+          heightDelta: args.heightDelta,
+          heightMode: args.heightMode,
+          heightKeys: args.heightKeys,
+          style: args.style,
+        }, resolvedMove, () => crypto.randomUUID(), targetCamera.track);
+        next = applyShotCinematicOverrides(next, {
+          composition: args.composition,
+          damping: args.damping,
+          shake: args.shake,
+          shakeRate: args.shakeRate,
+          shakeStyle: args.shakeStyle,
+          easing: args.easing,
+        });
+        if (args.style === "standard" && args.shake === undefined) delete next.shake;
+        if (args.easing === "smooth") delete next.easing;
+        return next;
+      });
+      if (!changeCamera(nextCamera)) return;
+      await nextTick();
+      const savedCamera = getStoredCamera(targetCamera.id) ?? nextCamera;
+      const savedShot = getCameraShot(savedCamera, targetShot!.id) ?? targetShot!;
+      const controls = describeShotControls(savedShot, savedCamera.track);
+      return {
+        camera: { id: savedCamera.id, name: savedCamera.name },
+        ...(resolvedShotNumber !== undefined ? { shot: resolvedShotNumber } : {}),
+        shotId: savedShot.id,
+        frame: hostSummarizeFraming(savedShot.frame),
+        ...(savedShot.movePreset ? { movePreset: savedShot.movePreset } : {}),
+        ...(savedShot.style ? { style: savedShot.style } : {}),
+        ...(savedShot.easing ? { easing: savedShot.easing } : {}),
+        ...(savedShot.damping !== undefined ? { damping: hostRound(savedShot.damping) } : {}),
+        ...(savedShot.shake !== undefined && savedShot.shake > 0 ? { shake: hostRound(savedShot.shake) } : {}),
+        ...(savedShot.shakeRate !== undefined ? { shakeRate: hostRound(savedShot.shakeRate) } : {}),
+        ...(savedShot.shakeStyle ? { shakeStyle: savedShot.shakeStyle } : {}),
+        ...(savedShot.composition ? { composition: savedShot.composition } : {}),
+        ...(savedShot.path?.length ? { pathPoints: savedShot.path.length } : {}),
+        ...(savedShot.keys?.length ? { keys: savedShot.keys.length } : {}),
+        ...(controls ? { controls } : {}),
+      };
+    }
+    case "setShotKeys": {
+      const { camera: targetCamera, shot: targetShot, shotNumber: resolvedShotNumber } = hostResolveCameraTarget(args, true);
+      if (targetShot!.recording?.length) throw new Error("手拍镜头已有完整轨迹，不能编辑关键点");
+      const mode = args.clearKeys ? "clear" : (args.keyMode ?? "replace");
+      const normalizeAt = (at: number) => Math.min(1, Math.max(0, Math.round(at * 10000) / 10000));
+      const buildKey = (item: NonNullable<typeof args.keys>[number], existing?: ShotKey): ShotKey => {
+        const at = normalizeAt(item.at);
+        const defaults = existing ?? roundKey(getShotKeyValues(targetShot!, at));
+        const height = item.clearHeight ? undefined : (item.height !== undefined ? roundHeight(item.height) : existing?.height);
+        return shotKeySchema.parse({
+          id: item.id ?? existing?.id ?? crypto.randomUUID(),
+          at,
+          ...roundKey({
+            focal: item.focal ?? defaults.focal,
+            pan: item.pan ?? defaults.pan,
+            tilt: item.tilt ?? defaults.tilt,
+            roll: item.roll ?? defaults.roll,
+          }),
+          ...(height !== undefined ? { height } : {}),
+        });
+      };
+      let nextKeys: ShotKey[];
+      if (mode === "clear") {
+        nextKeys = [];
+      } else if (mode === "replace") {
+        if (args.keys === undefined) throw new Error("setShotKeys（replace）需要传入 keys 数组（传 [] 或 clearKeys:true 清空）");
+        nextKeys = args.keys.map(item => buildKey(item)).sort((a, b) => a.at - b.at);
+      } else if (mode === "upsert") {
+        if (!args.keys?.length) throw new Error("setShotKeys（upsert）需要传入非空 keys 数组");
+        const list = [...(targetShot!.keys ?? [])];
+        for (const item of args.keys) {
+          const time = normalizeAt(item.at);
+          const matchIndex = list.findIndex(existing => (item.id && existing.id === item.id) || Math.abs(existing.at - time) < 0.0001);
+          if (matchIndex >= 0) list[matchIndex] = buildKey(item, list[matchIndex]);
+          else list.push(buildKey(item));
+        }
+        nextKeys = list.sort((a, b) => a.at - b.at);
+      } else {
+        const idSet = new Set([...(args.keyIds ?? []), ...(args.keys ?? []).map(item => item.id).filter((id): id is string => !!id)]);
+        const ats = (args.keys ?? []).filter(item => !item.id).map(item => normalizeAt(item.at));
+        if (!idSet.size && !ats.length) throw new Error("setShotKeys（remove）需要提供 keyIds 或带 id/at 的 keys");
+        const before = targetShot!.keys ?? [];
+        nextKeys = before.filter(existing => !idSet.has(existing.id) && !ats.some(at => Math.abs(existing.at - at) < 0.0001));
+        if (nextKeys.length === before.length) {
+          throw new Error(`没有匹配到要删除的关键点（当前共${before.length}个：${before.slice(0, 8).map(item => `${item.id}@${item.at}`).join("、")}）`);
+        }
+      }
+      if (nextKeys.length > 64) throw new Error("一段镜头最多64个关键点");
+      if (new Set(nextKeys.map(item => item.id)).size !== nextKeys.length) throw new Error("镜头关键点 id 不能重复");
+      for (let index = 1; index < nextKeys.length; index++) {
+        if (Math.abs(nextKeys[index]!.at - nextKeys[index - 1]!.at) < 0.0001) {
+          throw new Error(`镜头关键点在进度 ${nextKeys[index]!.at} 处重复，请合并或错开 at`);
+        }
+      }
+      cancelCameraGesture();
+      if (!writeShotKeys(targetCamera.id, targetShot!.id, () => nextKeys)) return;
+      if (selectedShotKey.value && selectedShotKey.value.cameraId === targetCamera.id && selectedShotKey.value.shotId === targetShot!.id && !nextKeys.some(item => item.id === selectedShotKey.value?.keyId)) {
+        closeShotKey();
+      }
+      await nextTick();
+      const savedCamera = getStoredCamera(targetCamera.id) ?? targetCamera;
+      const savedShot = getCameraShot(savedCamera, targetShot!.id) ?? targetShot!;
+      return {
+        camera: { id: savedCamera.id, name: savedCamera.name },
+        ...(resolvedShotNumber !== undefined ? { shot: resolvedShotNumber } : {}),
+        shotId: savedShot.id,
+        keys: (savedShot.keys ?? []).map(item => ({
+          id: item.id,
+          at: item.at,
+          focal: item.focal,
+          pan: item.pan,
+          tilt: item.tilt,
+          roll: item.roll,
+          ...(item.height !== undefined ? { height: item.height } : {}),
+        })),
+      };
+    }
+    case "setShotPath": {
+      const { camera: targetCamera, shot: targetShot, shotNumber: resolvedShotNumber } = hostResolveCameraTarget(args, true);
+      if (targetShot!.recording?.length) throw new Error("手拍镜头已有完整轨迹，不能编辑路径");
+      const shouldClearPath = args.clearPath === true || (args.path !== undefined && args.path.length === 0);
+      const hasPath = !shouldClearPath && !!args.path?.length;
+      const hasAimEdit = args.aimEnd !== undefined || args.clearAimEnd === true;
+      const hasEasing = args.easing !== undefined;
+      if (!shouldClearPath && !hasPath && !hasAimEdit && !hasEasing) {
+        throw new Error("setShotPath 至少提供 path、clearPath、aimEnd、clearAimEnd 或 easing 之一");
+      }
+      if (hasPath) {
+        const simplified = simplifyPath(args.path!);
+        if (simplified.length < 2 || getPathLength(simplified) < 0.05) {
+          throw new Error("运镜路径总长度不能短于 0.05 米");
+        }
+        const first = simplified[0]!;
+        const aim = targetShot!.frame.target;
+        if (Math.hypot(first.x - aim.x, first.y - aim.y, first.z - aim.z) <= 0.000001) {
+          throw new Error("运镜路径起点不能与镜头注视点重合");
+        }
+      }
+      cancelCameraGesture();
+      const nextCamera = updateCameraTake(targetCamera, targetShot!.id, take => {
+        let next = take;
+        if (shouldClearPath) {
+          const { path: _path, ...rest } = next;
+          next = rest;
+        } else if (hasPath) {
+          next = setCameraTakePath(next, args.path!);
+        }
+        if (args.clearAimEnd) {
+          const { aimEnd: _aimEnd, ...rest } = next;
+          next = rest;
+        } else if (args.aimEnd) {
+          next = { ...next, aimEnd: { ...args.aimEnd } };
+        }
+        if (args.easing) {
+          if (args.easing === "smooth") { const { easing: _easing, ...rest } = next; next = rest; }
+          else next = { ...next, easing: args.easing };
+        }
+        return next;
+      });
+      if (!changeCamera(nextCamera)) return;
+      await nextTick();
+      const savedCamera = getStoredCamera(targetCamera.id) ?? nextCamera;
+      const savedShot = getCameraShot(savedCamera, targetShot!.id) ?? targetShot!;
+      return {
+        camera: { id: savedCamera.id, name: savedCamera.name },
+        ...(resolvedShotNumber !== undefined ? { shot: resolvedShotNumber } : {}),
+        shotId: savedShot.id,
+        pathPoints: savedShot.path?.length ?? 0,
+        ...(savedShot.path?.length ? {
+          pathLength: hostRound(getPathLength(savedShot.path)),
+          startPoint: savedShot.path[0],
+          endPoint: savedShot.path.at(-1),
+        } : {}),
+        ...(savedShot.aimEnd ? { aimEnd: savedShot.aimEnd } : {}),
+        ...(savedShot.easing ? { easing: savedShot.easing } : {}),
+      };
+    }
+    case "setShotTrack": {
+      const { camera: targetCamera, shot: targetShot, shotNumber: resolvedShotNumber } = hostResolveCameraTarget(args, false);
+      if (targetShot?.recording?.length) throw new Error("手拍镜头已有完整轨迹，不叠加跟踪");
+      const clear = args.clearTrack === true || args.track === null;
+      if (!clear && !args.track) {
+        throw new Error("setShotTrack 需要提供 track 参数，或传 track:null / clearTrack:true 清除跟踪");
+      }
+      const existingTrack = targetShot ? (targetShot.track ?? targetCamera.track) : targetCamera.track;
+      let resolvedTrack: CameraTracking | undefined;
+      if (!clear && args.track) {
+        let objectId = args.track.objectId;
+        if (args.track.target) {
+          const matched = hostFindObjects([args.track.target]);
+          if (matched.length !== 1) throw new Error(`“${args.track.target}”对上了${matched.length}个物体，请指定唯一跟踪主体`);
+          if (objectId && objectId !== matched[0]!.id) throw new Error(`track.target“${args.track.target}”与 track.objectId“${objectId}”指向不同物体`);
+          objectId = matched[0]!.id;
+        }
+        if (objectId && !latestScene().objects.some(item => item.id === objectId)) {
+          throw new Error(`跟踪的物体不存在：${objectId}`);
+        }
+        const raw: Record<string, unknown> = {
+          mode: args.track.mode ?? existingTrack?.mode ?? "aim",
+          ...(objectId ? { objectId } : {}),
+          ...(args.track.point ? { point: args.track.point } : {}),
+          ...(args.track.smooth !== undefined ? { smooth: args.track.smooth } : existingTrack?.smooth !== undefined ? { smooth: existingTrack.smooth } : {}),
+          ...(args.track.deadzone !== undefined ? (args.track.deadzone > 0 ? { deadzone: args.track.deadzone } : {}) : existingTrack?.deadzone !== undefined ? { deadzone: existingTrack.deadzone } : {}),
+          ...(args.track.limit !== undefined ? (args.track.limit < 180 ? { limit: args.track.limit } : {}) : existingTrack?.limit !== undefined ? { limit: existingTrack.limit } : {}),
+          ...(args.track.stabilize !== undefined ? { stabilize: args.track.stabilize } : existingTrack?.stabilize !== undefined ? { stabilize: existingTrack.stabilize } : {}),
+        };
+        resolvedTrack = cameraTrackingSchema.parse(raw);
+      }
+      cancelCameraGesture();
+      if (!targetShot) {
+        const { track: _track, ...rest } = targetCamera;
+        if (!changeCamera(resolvedTrack ? { ...rest, track: resolvedTrack } : rest)) return;
+      } else {
+        // 与 UI writeTracking 同源：首次按镜头段修改时把机位继承的跟踪下沉到其他镜头段，保证只改本段。
+        const { track: inherited, ...base } = targetCamera;
+        const shots = (targetCamera.shots ?? []).map(item => {
+          const own = item.track ?? inherited;
+          const nextTrack = item.id === targetShot.id ? resolvedTrack : own;
+          const { track: _track, ...rest } = item;
+          return nextTrack ? { ...rest, track: nextTrack } : rest;
+        });
+        if (!changeCamera({ ...base, shots })) return;
+      }
+      await nextTick();
+      const savedCamera = getStoredCamera(targetCamera.id) ?? targetCamera;
+      const savedShot = targetShot ? getCameraShot(savedCamera, targetShot.id) : undefined;
+      return {
+        camera: { id: savedCamera.id, name: savedCamera.name },
+        ...(resolvedShotNumber !== undefined ? { shot: resolvedShotNumber } : {}),
+        ...(savedShot ? { shotId: savedShot.id } : {}),
+        track: hostSummarizeTrack(savedShot ? (savedShot.track ?? savedCamera.track) : savedCamera.track),
+      };
+    }
+    case "cutPlayheadToCamera": {
+      const found = camera();
+      const cutTime = args.at !== undefined ? roundTime(args.at) : roundTime(currentFilmTime());
+      if (maxFilmSeconds - cutTime < minShotSeconds - 1e-6) {
+        throw new Error(`切镜时刻 ${cutTime}s 过于接近成片上限（${maxFilmSeconds}s），剩余不足 ${minShotSeconds}s`);
+      }
+      cutPlayheadToCamera(found.id, cutTime);
+      if (args.at !== undefined && filmRange.value) seekFilm(cutTime);
+      await nextTick();
+      return {
+        cutAt: cutTime,
+        camera: { id: found.id, name: found.name },
+        autoLive: autoLiveEnabled.value,
+        ...(liveDirectorReason.value ? { liveReason: liveDirectorReason.value } : {}),
+        shots: hostShotList(),
+      };
+    }
+    case "autoDirect": {
+      if (!activeCameras.value.length) throw new Error("请先添加或启用机位，再执行一键自动导播");
+      const result = runAutoLiveCut({
+        pace: args.pace,
+        minHoldSeconds: args.minHoldSeconds,
+        maxHoldSeconds: args.maxHoldSeconds,
+        enableReactionShots: args.enableReactionShots,
+        enableActionCuts: args.enableActionCuts,
+        duration: args.duration,
+      });
+      await nextTick();
+      if (!result) return;
+      return {
+        summary: result.summary,
+        decisions: result.decisions,
+        shots: hostShotList(),
+      };
+    }
+    case "toggleAutoLive": {
+      const nextEnabled = args.enabled ?? !autoLiveEnabled.value;
+      if (nextEnabled && !activeCameras.value.length) {
+        throw new Error("请先添加或启用机位，再开启 Auto-Live 自动导播");
+      }
+      toggleAutoLive(nextEnabled);
+      await nextTick();
+      return {
+        autoLive: autoLiveEnabled.value,
+        ...(liveDirectorReason.value ? { liveReason: liveDirectorReason.value } : {}),
+        running: timelineRunning.value,
+      };
     }
   }
 }

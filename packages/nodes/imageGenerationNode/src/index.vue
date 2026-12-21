@@ -684,7 +684,7 @@ async function startGeneration() {
   return { status: "generating" };
 }
 
-async function upscaleMidjourneyQuadrant(index: 1 | 2 | 3 | 4) {
+function startMidjourneyUpscale(index: 1 | 2 | 3 | 4) {
   if (toolDialog.value?.busy) throw new Error("图片处理中，请稍后重试");
   if (cancelling.value) throw new Error("任务正在取消，请稍后重试");
   if (generating.value) throw new Error("图片正在生成，请等待完成");
@@ -717,20 +717,47 @@ async function upscaleMidjourneyQuadrant(index: 1 | 2 | 3 | 4) {
     sourceTaskId: grid.taskId,
     upscaleIndex: index,
   };
-  generation = generationState.run(async directory => {
+  let succeeded = false;
+  let upscaledOutput: { url: string; mimeType: string } | undefined;
+  let failure: unknown;
+  const taskPromise = generationState.run(async directory => {
     const [result] = await generationState.generate("image", { ...upscaleInput, directory }, controller.signal, recovery);
     controller.signal.throwIfAborted();
     if (!result) throw new Error("供应商未返回 4K 放大图片");
-    outputs.value.image = { dataType: "IMAGE", value: { url: result.path, mimeType: result.mimeType } };
+    upscaledOutput = { url: result.path, mimeType: result.mimeType };
+    outputs.value.image = { dataType: "IMAGE", value: upscaledOutput };
     const savedTask = Array.isArray(data.value.mediaTask) ? data.value.mediaTask[0] : data.value.mediaTask;
     syncMidjourneyGridStateFromTask(savedTask, result.path, grid.providerId, grid.modelId, { sourceTaskId: grid.taskId, upscaleIndex: index });
+    succeeded = true;
   })
-    .catch((error) => showNodeError(error, "选图放大 4K 失败"))
+    .catch((error) => {
+      failure = error;
+      showNodeError(error, "选图放大 4K 失败");
+    })
     .finally(() => {
       generationController = undefined;
       activeUpscaleIndex.value = undefined;
     });
-  return { status: "generating", sourceTaskId: grid.taskId, upscaleIndex: index };
+  generation = taskPromise;
+  const waitDone = () => taskPromise.then(() => {
+    if (failure !== undefined) throw failure;
+    if (!succeeded) return { status: "cancelled" as const, sourceTaskId: grid.taskId, upscaleIndex: index };
+    return {
+      status: "succeeded" as const,
+      sourceTaskId: grid.taskId,
+      upscaleIndex: index,
+      output: upscaledOutput ?? outputFile.value ?? null,
+      midjourneyGrid: getMidjourneyGridSummary(),
+    };
+  });
+  return {
+    started: { status: "generating" as const, sourceTaskId: grid.taskId, upscaleIndex: index },
+    waitDone,
+  };
+}
+
+async function upscaleMidjourneyQuadrant(index: 1 | 2 | 3 | 4) {
+  return startMidjourneyUpscale(index).started;
 }
 
 nodeEvent.on("copy", () => ({ midjourneyGrid: undefined }));
@@ -793,7 +820,25 @@ function startEditor(mode: "inpaint" | "mark") {
   editor.value?.start(mode);
 }
 
+function getMidjourneyGridSummary() {
+  const grid = data.value.midjourneyGrid;
+  if (!grid || !grid.taskId || !grid.fileUrl) return undefined;
+  const exp = grid.expiresAt ? Date.parse(grid.expiresAt) : Number.NaN;
+  const expired = Number.isFinite(exp) && Date.now() > exp;
+  return {
+    canUpscale: Boolean(activeMidjourneyGrid.value && !pendingRecovery.value),
+    taskId: grid.taskId,
+    providerId: grid.providerId,
+    modelId: grid.modelId,
+    fileUrl: grid.fileUrl,
+    ...(grid.expiresAt ? { expiresAt: grid.expiresAt } : {}),
+    upscaledIndices: normalizeUpscaledIndices(grid.upscaledIndices),
+    ...(expired ? { expired: true } : {}),
+  };
+}
+
 function getConfig() {
+  const midjourneyGrid = getMidjourneyGridSummary();
   return {
     config: {
       providerId: selectedModel.value?.providerId ?? "",
@@ -803,12 +848,13 @@ function getConfig() {
       other: { ...data.value.other },
     },
     models: models.value,
+    ...(midjourneyGrid ? { midjourneyGrid } : {}),
   };
 }
 
 nodeTools.register({
   name: "getConfig",
-  description: "读取此图片生成节点的当前模型、分辨率、比例、自定义配置 other 及可选图片模型能力，models 中的 rules 声明自定义字段，不含密钥；未声明分辨率或比例时分别使用 2K、16:9",
+  description: "读取此图片生成节点的当前模型、分辨率、比例、自定义配置 other、可选图片模型能力及 Midjourney 四宫格状态 midjourneyGrid（含 canUpscale/taskId/expiresAt/upscaledIndices/fileUrl），models 中的 rules 声明自定义字段，不含密钥；未声明分辨率或比例时分别使用 2K、16:9",
   parameters: z.strictObject({}),
   async execute(_args, { signal }) {
     signal?.throwIfAborted();
@@ -869,6 +915,36 @@ nodeTools.register({
   execute(_args, { signal }) {
     signal?.throwIfAborted();
     return startGeneration();
+  },
+});
+
+nodeTools.register({
+  name: "upscaleMidjourney",
+  description: "对当前节点输出的 Midjourney 四宫格选定象限（1=左上、2=右上、3=左下、4=右下）发起二阶段一步 4K 放大并自动更新输出流向下游；要求当前输出为未过期的四宫格（可先用 getConfig 查看 midjourneyGrid，若已切到放大图可先用 selectHistory 切回 midjourneyGrid.fileUrl）。默认立即返回已开始状态，传 wait: true 可等待放大完成后返回最终输出",
+  parameters: z.strictObject({
+    index: z.number().int().min(1).max(4).describe("四宫格象限序号：1=左上，2=右上，3=左下，4=右下"),
+    wait: z.boolean().optional().describe("是否等待 4K 放大完成后再返回；默认 false 立即返回已开始，可用 getGenerationStatus 查询进度与输出"),
+  }),
+  async execute({ index, wait }, { signal }) {
+    signal?.throwIfAborted();
+    const { started, waitDone } = startMidjourneyUpscale(index as 1 | 2 | 3 | 4);
+    if (!wait) return started;
+    const done = waitDone();
+    if (!signal) return done;
+    // ACT: 信号提前中止脱离 race 后，后台任务仍可能失败，抑制已脱离分支的未捕获 rejection，不影响 race 正常透传错误。
+    void done.catch(() => {});
+    let onAbort = () => {};
+    try {
+      return await Promise.race([
+        done,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(signal.reason ?? new DOMException("等待已取消", "AbortError"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   },
 });
 

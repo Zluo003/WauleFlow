@@ -38,6 +38,41 @@ export type ConfirmMediaCost = (
   signal: AbortSignal,
 ) => Promise<boolean>;
 
+function isSafePublicValue(value: unknown): boolean {
+  if (value === null || typeof value === "boolean" || typeof value === "number") return true;
+  if (typeof value === "string") {
+    if (/^data:/i.test(value)) return false;
+    if (/^https?:\/\//i.test(value)) {
+      try {
+        const url = new URL(value);
+        return !url.search && !url.username && !url.password;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (Array.isArray(value)) return value.every(isSafePublicValue);
+  if (typeof value === "object") return Object.values(value).every(isSafePublicValue);
+  return false;
+}
+
+function sanitizeProviderData(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const safe: Record<string, unknown> = {};
+  if (typeof record.remoteTaskId === "string" && record.remoteTaskId.trim()) {
+    safe.remoteTaskId = record.remoteTaskId.trim();
+  }
+  if (record.midjourney && typeof record.midjourney === "object" && !Array.isArray(record.midjourney) && isSafePublicValue(record.midjourney)) {
+    safe.midjourney = record.midjourney;
+  }
+  if (record.draft && typeof record.draft === "object" && !Array.isArray(record.draft) && isSafePublicValue(record.draft)) {
+    safe.draft = record.draft;
+  }
+  return Object.keys(safe).length ? safe : undefined;
+}
+
 export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: () => void, options?: GenerationOptions) {
   const { id, node } = useNode();
   const { findNode } = useVueFlow();
@@ -61,7 +96,15 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
   const generating = computed(() => status.value === "preparing" || running.value);
   const pendingRecovery = computed(() => !generating.value && needsRecovery());
   const costBlocked = computed(() => status.value === "preparing" || (!generating.value && !pendingRecovery.value && options?.quote?.blocked.value === true));
-  const taskStatus = (task: NodeGenerationTask) => ({ taskId: task.taskId, state: task.state, resumable: task.resumable });
+  const taskStatus = (task: NodeGenerationTask) => {
+    const providerData = sanitizeProviderData(task.providerData);
+    return {
+      taskId: task.taskId,
+      state: task.state,
+      resumable: task.resumable,
+      ...(providerData ? { providerData } : {}),
+    };
+  };
   const getStatus = () => {
     const tasks = savedTasks();
     return { status: generating.value ? "running" : status.value, ...(generating.value && progress.value !== undefined ? { progress: progress.value } : {}), outputs: outputs.value, ...(error.value ? { error: error.value } : {}),
@@ -70,7 +113,7 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
 
   nodeTools.register({
     name: "getGenerationStatus",
-    description: "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出和最近一次错误。生成或恢复失败即结束任务，可直接重新生成；仅画布关闭时中断的任务会在重新打开后自动复查",
+    description: "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出、最近一次错误及任务脱敏 providerData（如 remoteTaskId、midjourney、draft）。生成或恢复失败即结束任务，可直接重新生成；仅画布关闭时中断的任务会在重新打开后自动复查",
     parameters: z.strictObject({}),
     execute: getStatus,
   });
