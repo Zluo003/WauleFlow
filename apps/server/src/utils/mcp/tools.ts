@@ -217,7 +217,6 @@ const mediaRequestBaseFields = {
   size: z.string().trim().min(1).max(64).optional().describe("图片尺寸档位（如 1K/2K/4K 或具体宽高，依模型而定）"),
   resolution: z.string().trim().min(1).max(64).optional().describe("视频分辨率（如 720p/1080p）"),
   duration: z.number().finite().positive().max(3600).optional().describe("视频时长（秒），具体支持范围以 listModels 返回的 durationResolutionMap 为准（如 muse-video-2.0 支持 4～30 秒整数）"),
-  generateAudio: z.boolean().optional().describe("视频是否同时生成音频"),
   mode: z.union([z.string(), z.array(z.string()).min(1).max(3)]).optional().describe("视频参考模式"),
   images: z.array(mediaRefImage).max(64).optional().describe("工作区参考图数组（图片生成、视频生成及音频 seed-audio-1.5 多模态配音均支持；muse-video-2.0 最多 20 张且与首尾帧互斥；seed-audio-1.5 最多 1 张且与音视频互斥）"),
   videos: z.array(mediaRefVideo).max(64).optional().describe("工作区参考视频数组（视频生成及音频 seed-audio-1.5 多模态视频配音均支持；muse-video-2.0 最多 5 段且与首尾帧互斥；seed-audio-1.5 最多 1 条且与参考图互斥）"),

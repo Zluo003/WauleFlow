@@ -195,6 +195,7 @@ const seedAudioModelId = "seed-audio-1.5";
 const kling45ModelId = "kling-4.5-preview";
 const kling45Ratios = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"]);
 const museVideo20Ratios = new Set(["16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"]);
+const videoDisallowedParamKeys = new Set(["seed", "generate_audio", "generateaudio", "audio", "sound"]);
 
 function isSeedAudioModel(modelId: string): boolean {
   return modelId.trim().toLowerCase() === seedAudioModelId;
@@ -538,15 +539,12 @@ function buildParamsPayload(
     const taskType = resolveVideoTaskType(other);
     delete other.task_type;
     delete other.taskType;
-    const generateAudio = request.generateAudio !== undefined
-      ? request.generateAudio
-      : typeof other.generate_audio === "boolean"
-        ? other.generate_audio
-        : typeof other.generateAudio === "boolean"
-          ? other.generateAudio
-          : undefined;
-    delete other.generate_audio;
-    delete other.generateAudio;
+    // 所有视频模型默认不传随机种子与是否生成音频的参数，完全交由上游模型按默认值处理。
+    for (const key of Object.keys(other)) {
+      if (videoDisallowedParamKeys.has(key.trim().toLowerCase())) {
+        delete other[key];
+      }
+    }
     const omitRatio = Boolean(
       (options?.frameModeOmitsRatio || isMuseVideo20Model(request.modelId))
       && (request.firstFrame || request.lastFrame),
@@ -560,7 +558,6 @@ function buildParamsPayload(
       ...(!omitRatio && request.ratio ? { ratio: request.ratio } : {}),
       ...(request.resolution ? { resolution: request.resolution } : {}),
       ...(request.duration !== undefined ? { duration: request.duration } : {}),
-      ...(generateAudio !== undefined ? { generate_audio: generateAudio } : {}),
       ...(request.mode !== undefined ? { mode: request.mode } : {}),
     };
   }

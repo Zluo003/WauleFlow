@@ -824,6 +824,7 @@ defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, 
   align-items: center;
   gap: 12px;
   max-width: calc(50% - 90px);
+  pointer-events: none;
 }
 
 .balanceMenuPanel.vue-flow__panel {
@@ -929,11 +930,13 @@ defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, 
   position: absolute;
   top: calc(100% + 8px);
   left: 0;
+  pointer-events: auto;
 }
 
 .canvasMenu {
-  margin-left: 76px;
+  margin-left: calc(var(--workspaceMenuWidth, 0px) + 8px);
   min-width: 0;
+  pointer-events: auto;
 
   .menuContent {
     display: flex;
@@ -947,6 +950,7 @@ defineExpose({ getCanvases, peekCanvases, initialized, addCanvas, switchCanvas, 
       height: 28px;
       min-width: 2em;
       max-width: 180px;
+      overflow: hidden;
       font-size: 13px;
 
       &::after {

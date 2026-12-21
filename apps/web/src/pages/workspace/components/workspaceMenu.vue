@@ -1,5 +1,5 @@
 <template>
-  <div class="workspaceMenu">
+  <div ref="menuElement" class="workspaceMenu">
     <el-card shadow="never" :bodyStyle="{ padding: '2px 4px' }">
       <div class="menuContent">
         <el-button class="toolButton" text aria-label="退出项目" title="退出项目" @click="exitVisible = true">
@@ -29,7 +29,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { IconInbox, IconLogout, IconSettings } from "@tabler/icons-vue";
 import { translate } from "@wauleflow/i18n/vue";
@@ -38,10 +38,33 @@ import { unreadInboxCount } from "@/stores/collaboration";
 import { hasDesktopUpdate } from "@/stores/desktopUpdate";
 import collabUsersPopover from "@/components/collaboration/collabUsersPopover.vue";
 
-const emit = defineEmits<{ openSettings: []; openInbox: []; openCollaboration: [] }>();
+const emit = defineEmits<{ openSettings: []; openInbox: []; openCollaboration: []; resize: [width: number] }>();
 const router = useRouter();
+const menuElement = ref<HTMLElement>();
 const exitVisible = ref(false);
 const leaving = ref(false);
+let resizeObserver: ResizeObserver | undefined;
+let lastWidth = -1;
+
+function syncMenuWidth() {
+  const width = Math.ceil(menuElement.value?.getBoundingClientRect().width ?? 0);
+  if (width === lastWidth) return;
+  lastWidth = width;
+  emit("resize", width);
+}
+
+onMounted(() => {
+  syncMenuWidth();
+  if (typeof ResizeObserver !== "undefined" && menuElement.value) {
+    resizeObserver = new ResizeObserver(syncMenuWidth);
+    resizeObserver.observe(menuElement.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = undefined;
+});
 
 const settingsAriaLabel = computed(() => {
   if (pendingInvitationsCount.value > 0) return translate("设置，有待处理的团队邀请");

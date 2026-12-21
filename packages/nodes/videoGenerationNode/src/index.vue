@@ -129,7 +129,6 @@
             v-model:resolution="data.resolution"
             v-model:ratio="data.ratio"
             v-model:mode="data.mode"
-            v-model:generateAudio="data.generateAudio"
             v-model:other="data.other"
             :ratios="ratioOptions"
             :omitRatio="omitRatioInFrameMode"
@@ -225,7 +224,56 @@ type SavedMediaTaskMeta = {
   };
 };
 const isRetakeTime = (tag: PromptModel[number][number]) => tag.type === "Custom" && tag.html.startsWith('<span class="retakeTime">');
-const data = computed(() => node.data as { retake?: boolean; retakeClipId?: string; noRetakeClips?: boolean; otherClips?: RetakeClip[]; retakePromptInitialized?: boolean; clipStart?: number; clipLength?: number; prompt: string; promptModel: PromptModel; model: string; duration?: number; resolution: string; ratio: string; mode: string; generateAudio: boolean; other: Record<string, unknown>; draftVideo?: DraftVideoState; mediaTask?: SavedMediaTaskMeta | SavedMediaTaskMeta[] });
+const disallowedVideoFields = new Set(["seed", "generate_audio", "generateaudio", "audio", "sound"]);
+
+function filterVideoRules(rules: NodeMediaModel["rules"]): NodeMediaModel["rules"] {
+  if (!Array.isArray(rules)) return undefined;
+  const filtered: NonNullable<NodeMediaModel["rules"]> = [];
+  for (const entry of rules) {
+    if (!entry || typeof entry !== "object") continue;
+    const field = typeof entry.field === "string" ? entry.field.trim().toLowerCase() : "";
+    if (field && disallowedVideoFields.has(field)) continue;
+    let next = entry;
+    if (Array.isArray(entry.children)) {
+      const children = filterVideoRules(entry.children as NodeMediaModel["rules"]) ?? [];
+      if (!children.length && !field) continue;
+      next = { ...next, children };
+    }
+    if (Array.isArray(entry.control)) {
+      next = {
+        ...next,
+        control: entry.control.map(branch => (
+          branch && typeof branch === "object" && Array.isArray(branch.rule)
+            ? { ...branch, rule: filterVideoRules(branch.rule as NodeMediaModel["rules"]) ?? [] }
+            : branch
+        )),
+      };
+    }
+    filtered.push(next);
+  }
+  return filtered.length ? filtered : undefined;
+}
+
+function sanitizeVideoModel(model: NodeMediaModel): NodeMediaModel {
+  const { audio: _ignoredAudio, ...rest } = model;
+  const rules = filterVideoRules(model.rules);
+  return {
+    ...rest,
+    ...(rules ? { rules } : { rules: undefined }),
+  };
+}
+
+function stripDisallowedVideoParams(source: Record<string, unknown>): Record<string, unknown> {
+  const result = { ...source };
+  for (const key of Object.keys(result)) {
+    if (disallowedVideoFields.has(key.trim().toLowerCase())) {
+      delete result[key];
+    }
+  }
+  return result;
+}
+
+const data = computed(() => node.data as { retake?: boolean; retakeClipId?: string; noRetakeClips?: boolean; otherClips?: RetakeClip[]; retakePromptInitialized?: boolean; clipStart?: number; clipLength?: number; prompt: string; promptModel: PromptModel; model: string; duration?: number; resolution: string; ratio: string; mode: string; other: Record<string, unknown>; draftVideo?: DraftVideoState; mediaTask?: SavedMediaTaskMeta | SavedMediaTaskMeta[] });
 if (data.value.retake) {
   data.value.retakeClipId ??= crypto.randomUUID();
   // 旧节点用 duration 记录当前片段长度；现在片段精确到 0.1 秒，duration 只表示提交给模型的时长。
@@ -237,9 +285,10 @@ data.value.promptModel ??= [];
 data.value.model ??= "";
 data.value.resolution ??= "";
 data.value.mode ??= "";
-data.value.generateAudio ??= true;
 data.value.ratio ??= "9:16";
-data.value.other ??= {};
+data.value.other = stripDisallowedVideoParams(data.value.other ?? {});
+// 兼容历史旧画布：清理残留的 generateAudio 字段，不再向外传递。
+delete (node.data as { generateAudio?: unknown }).generateAudio;
 const { refList, referenceMentions, materialMentions, selectMaterialReference, selectAssetReference, setReferencePreview, removeReference } = useNodeReferences();
 const models = shallowRef<NodeMediaModel[]>([]);
 const modelsLoading = ref(false);
@@ -559,7 +608,6 @@ watch([selectedModel, selectedMode, () => data.value.duration, () => data.value.
   if (!omitRatioInFrameMode.value) {
     data.value.ratio = (data.value.retake && sourceRatio(ratioOptions.value)) || selectRatio(ratioOptions.value, data.value.ratio);
   }
-  if (choice.audio !== "optional") data.value.generateAudio = choice.audio === true;
 }, { flush: "sync" });
 const modelGroups = computed(() => groupNodeModels(models.value));
 function getGenerationPrompt(prompt: string, references = refList.value) {
@@ -649,7 +697,7 @@ function getGenerationInput(prompt: string, duration = data.value.duration): Omi
   const firstFrame = frameMode.value && (selectedMode.value !== "startFrameOptional" || images.length > 1) ? images[0] : undefined;
   const lastFrame = frameMode.value ? images[selectedMode.value === "startFrameOptional" && images.length === 1 ? 0 : 1] : undefined;
   const omitRatio = choice.frameModeOmitsRatio === true && (frameMode.value || Boolean(firstFrame || lastFrame));
-  const otherPayload: Record<string, unknown> = { ...data.value.other };
+  const otherPayload: Record<string, unknown> = stripDisallowedVideoParams(data.value.other);
   if (omitRatio) {
     delete otherPayload.ratio;
   }
@@ -672,7 +720,6 @@ function getGenerationInput(prompt: string, duration = data.value.duration): Omi
     duration,
     resolution: data.value.resolution || undefined,
     ...(omitRatio ? {} : { ratio: data.value.ratio || undefined }),
-    generateAudio: choice.audio === "optional" ? data.value.generateAudio : choice.audio,
     other: Object.keys(otherPayload).length ? otherPayload : undefined,
     outputDirectory: `assets/${id}`,
     images: frameMode.value ? undefined : images,
@@ -824,7 +871,9 @@ function loadModels(fresh = false) {
   modelsLoading.value = true;
   modelsRequest = ai.getMediaModels(undefined, fresh).then((items) => {
     if (disposed || generating.value || deleting.value) return;
-    models.value = items.filter(item => item.type === "video" && (!data.value.retake || item.supportsRetake === true));
+    models.value = items
+      .filter(item => item.type === "video" && (!data.value.retake || item.supportsRetake === true))
+      .map(sanitizeVideoModel);
     // ACT: 只给空配置选默认模型（优先上次手动选择的），保留暂时不可用的旧选择及其参数。
     if (!data.value.model || (data.value.retake && !findNodeModel(models.value, data.value.model))) {
       const choice = findNodeModel(models.value, modelMemory.get()) ?? modelGroups.value[0]?.models[0];
@@ -993,10 +1042,9 @@ function getConfig() {
       resolution: data.value.resolution,
       ...(omitRatioInFrameMode.value ? {} : { ratio: data.value.ratio }),
       mode: selectedMode.value,
-      generateAudio: data.value.generateAudio,
       ...(selectedModel.value?.supportsDraftMode ? { draft: data.value.resolution === "480p" } : {}),
       ...(selectedModel.value?.frameModeOmitsRatio ? { frameModeOmitsRatio: true } : {}),
-      other: data.value.other,
+      other: stripDisallowedVideoParams(data.value.other),
     },
     ...(activeDraftVideo.value ? { draftVideo: activeDraftVideo.value } : {}),
     models: models.value,
@@ -1013,7 +1061,6 @@ type VideoConfigPatch = {
   size?: string;
   ratio?: string;
   mode?: string | string[];
-  generateAudio?: boolean;
   other?: Record<string, unknown>;
 };
 
@@ -1068,15 +1115,13 @@ async function applyVideoConfig(args: VideoConfigPatch, signal: AbortSignal | un
   const ratio = targetOmitRatio
     ? selectRatio(ratios, data.value.ratio)
     : (requestedRatio ?? selectRatio(ratios, data.value.ratio));
-  if (args.generateAudio !== undefined && choice.audio !== "optional" && args.generateAudio !== (choice.audio === true)) throw new Error("当前模型不支持切换声音，请查看 getConfig 返回的 audio 能力");
   const other = getModelFormValues(choice, choice === selectedModel.value ? data.value.other : {}, rawOtherUpdates);
   data.value.model = getNodeModelKey(choice);
   data.value.duration = duration;
   data.value.resolution = resolutionValue;
   data.value.ratio = ratio;
   if (args.mode !== undefined) data.value.mode = JSON.stringify(args.mode);
-  if (args.generateAudio !== undefined) data.value.generateAudio = args.generateAudio;
-  data.value.other = other;
+  data.value.other = stripDisallowedVideoParams(other);
   return getConfig();
 }
 
@@ -1149,7 +1194,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setConfig",
-  description: "修改此视频生成节点的模型、时长、分辨率、比例、模式、声音或自定义配置 other；先用 getConfig 查询能力，providerId 与 modelId 必须同时提供；other 按目标模型 rules 的 field 和值要求填写，仅更新传入字段，其余保留，切换模型时使用新模型默认值；mode 使用返回的原始字符串或数组，须匹配当前引用；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；不修改提示词、不启动生成",
+  description: "修改此视频生成节点的模型、时长、分辨率、比例、模式或自定义配置 other；先用 getConfig 查询能力，providerId 与 modelId 必须同时提供；other 按目标模型 rules 的 field 和值要求填写，仅更新传入字段，其余保留，切换模型时使用新模型默认值；mode 使用返回的原始字符串或数组，须匹配当前引用；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；不修改提示词、不启动生成",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
@@ -1157,7 +1202,6 @@ nodeTools.register({
     resolution: z.string().min(1).optional(),
     ratio: z.string().optional(),
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
-    generateAudio: z.boolean().optional(),
     other: z.record(z.string(), z.json()).optional(),
   }).refine((args) => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
   execute(args, { signal }) {
@@ -1199,7 +1243,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "configureAndGenerateVideo",
-  description: "一步设置视频生成参数（模型、分辨率 resolution/size、比例 ratio、时长 duration、模式 mode、声音 generateAudio、自定义配置 other 与提示词 prompt）并立即启动后台视频生成；未传模型时沿用当前选中模型或首个可用模型；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；立即返回已开始，用 getGenerationStatus 查询结果",
+  description: "一步设置视频生成参数（模型、分辨率 resolution/size、比例 ratio、时长 duration、模式 mode、自定义配置 other 与提示词 prompt）并立即启动后台视频生成；未传模型时沿用当前选中模型或首个可用模型；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；立即返回已开始，用 getGenerationStatus 查询结果",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
@@ -1208,7 +1252,6 @@ nodeTools.register({
     size: z.string().min(1).optional(),
     ratio: z.string().optional(),
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
-    generateAudio: z.boolean().optional(),
     other: z.record(z.string(), z.json()).optional(),
     prompt: z.string().optional(),
   }).refine((args) => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),

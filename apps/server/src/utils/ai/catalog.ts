@@ -176,6 +176,42 @@ function normalizeDurationResolutionMap(raw: unknown): MediaModel["durationResol
 }
 
 const audioScenarioSet = new Set<AudioScenario>(["text-reading", "omni-dubbing"]);
+const videoDisallowedRuleFields = new Set(["seed", "generate_audio", "generateaudio", "audio", "sound"]);
+
+function isDisallowedVideoRuleField(field: unknown): boolean {
+  return typeof field === "string" && videoDisallowedRuleFields.has(field.trim().toLowerCase());
+}
+
+function stripVideoDisallowedRules(rules: unknown): unknown[] | undefined {
+  if (!Array.isArray(rules)) return undefined;
+  const filtered: unknown[] = [];
+  for (const entry of rules) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      filtered.push(entry);
+      continue;
+    }
+    const item = entry as Record<string, unknown>;
+    if (isDisallowedVideoRuleField(item.field)) continue;
+    let next = item;
+    if (Array.isArray(item.children)) {
+      const children = stripVideoDisallowedRules(item.children) ?? [];
+      if (!children.length && typeof item.field !== "string") continue;
+      next = { ...next, children };
+    }
+    if (Array.isArray(item.control)) {
+      const control = item.control.map(branch => {
+        if (!branch || typeof branch !== "object" || Array.isArray(branch)) return branch;
+        const record = branch as Record<string, unknown>;
+        return Array.isArray(record.rule)
+          ? { ...record, rule: stripVideoDisallowedRules(record.rule) ?? [] }
+          : record;
+      });
+      next = { ...next, control };
+    }
+    filtered.push(next);
+  }
+  return filtered.length ? filtered : undefined;
+}
 
 function cleanVoiceMeta(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -287,7 +323,8 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     : rawDurationResolutionMap;
   const durationResolutionMap = filteredDurationResolutionMap?.length ? filteredDurationResolutionMap : undefined;
   const mode = (item.mode ?? capabilities.mode) as MediaModel["mode"];
-  const audio = (item.audio ?? capabilities.audio) as MediaModel["audio"];
+  // 所有视频模型默认由上游模型决定是否生成音频，不向客户端暴露视频音频开关。
+  const audio = type === "video" ? undefined : (item.audio ?? capabilities.audio) as MediaModel["audio"];
   const voices = type === "audio" ? normalizeAudioVoices(item.voices ?? capabilities.voices) : undefined;
   const scenarios = type === "audio" ? normalizeAudioScenarios(item.scenarios ?? capabilities.scenarios, mode) : undefined;
   const scenarioLimits = type === "audio"
@@ -297,7 +334,8 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     ?? capabilities.supports_voice_design ?? capabilities.supportsVoiceDesign;
   const supportsVoiceDesign = type === "audio" && typeof rawSupportsVoiceDesign === "boolean" ? rawSupportsVoiceDesign : undefined;
   const rawRules = Array.isArray(item.rules) ? item.rules : Array.isArray(capabilities.rules) ? capabilities.rules : undefined;
-  const rules = rawRules?.length ? rawRules as MediaModel["rules"] : undefined;
+  const filteredRules = type === "video" ? stripVideoDisallowedRules(rawRules) : rawRules;
+  const rules = filteredRules?.length ? filteredRules as MediaModel["rules"] : undefined;
   const supportsReferenceOrder = Boolean(
     item.supports_reference_order ?? item.supportsReferenceOrder
     ?? capabilities.supports_reference_order ?? capabilities.supportsReferenceOrder,

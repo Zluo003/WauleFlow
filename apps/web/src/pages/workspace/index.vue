@@ -2,7 +2,8 @@
   <main class="workspacePage" :class="{ sideToolbar: activePanel === 'canvas' && canvasLayout.side }"
     :data-canvas-layout="activePanel === 'canvas' ? generalSettings.canvasLayoutMode : undefined"
     :data-agent-position="activePanel === 'canvas' ? canvasLayout.agent : undefined"
-    :inert="workspaceStore.projectLoadingVisible" :style="{ '--agentWidth': `${agentVisible ? agentWidth : 0}px` }">
+    :inert="workspaceStore.projectLoadingVisible"
+    :style="{ '--agentWidth': `${agentVisible ? agentWidth : 0}px`, '--workspaceMenuWidth': `${workspaceMenuWidth}px` }">
     <canvasPanel
       :key="workspaceStore.project?.directory"
       v-model:selectedTool="selectedTool"
@@ -30,6 +31,7 @@
     </keep-alive>
     <workspaceMenu
       class="workspaceMenu"
+      @resize="workspaceMenuWidth = $event"
       @openSettings="settingsVisible = true"
       @openInbox="inboxVisible = true"
       @openCollaboration="settingsDialog?.openPanel('collaboration')" />
@@ -132,6 +134,7 @@ const panelOptions = [
 ];
 const agentVisible = ref(true);
 const agentWidth = ref(0);
+const workspaceMenuWidth = ref(0);
 const settingsVisible = ref(false);
 const inboxVisible = ref(false);
 const settingsDialog = ref<InstanceType<typeof settings>>();

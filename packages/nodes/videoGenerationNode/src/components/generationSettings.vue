@@ -50,11 +50,7 @@
         </div>
         <el-switch :modelValue="draftEnabled" :disabled="disabled" aria-label="样片模式" @update:modelValue="toggleDraftMode" />
       </div>
-      <div v-if="model?.audio === 'optional'" class="audioOption">
-        <span class="sectionLabel">生成音频</span>
-        <el-switch v-model="generateAudio" :disabled="disabled" aria-label="生成音频" />
-      </div>
-      <modelForm v-model="other" :rules="model?.rules" :disabled="disabled" />
+      <modelForm v-model="other" :rules="filteredRules" :disabled="disabled" />
     </div>
   </el-popover>
 </template>
@@ -73,8 +69,38 @@ const duration = defineModel<number | undefined>("duration", { required: true })
 const resolution = defineModel<string>("resolution", { required: true });
 const ratio = defineModel<string>("ratio", { required: true });
 const mode = defineModel<string>("mode", { required: true });
-const generateAudio = defineModel<boolean>("generateAudio", { required: true });
 const other = defineModel<Record<string, unknown>>("other", { required: true });
+const disallowedRuleFields = new Set(["seed", "generate_audio", "generateaudio", "audio", "sound"]);
+
+function filterVideoRules(rules: NodeMediaModel["rules"]): NodeMediaModel["rules"] {
+  if (!Array.isArray(rules)) return undefined;
+  const filtered: NonNullable<NodeMediaModel["rules"]> = [];
+  for (const entry of rules) {
+    if (!entry || typeof entry !== "object") continue;
+    const field = typeof entry.field === "string" ? entry.field.trim().toLowerCase() : "";
+    if (field && disallowedRuleFields.has(field)) continue;
+    let next = entry;
+    if (Array.isArray(entry.children)) {
+      const children = filterVideoRules(entry.children as NodeMediaModel["rules"]) ?? [];
+      if (!children.length && !field) continue;
+      next = { ...next, children };
+    }
+    if (Array.isArray(entry.control)) {
+      next = {
+        ...next,
+        control: entry.control.map(branch => (
+          branch && typeof branch === "object" && Array.isArray(branch.rule)
+            ? { ...branch, rule: filterVideoRules(branch.rule as NodeMediaModel["rules"]) ?? [] }
+            : branch
+        )),
+      };
+    }
+    filtered.push(next);
+  }
+  return filtered.length ? filtered : undefined;
+}
+
+const filteredRules = computed(() => filterVideoRules(props.model?.rules));
 const modeLabels: Record<string, string> = {
   text: "文生视频", singleImage: "单图参考", startEndRequired: "首尾帧必填", endFrameOptional: "首尾帧", startFrameOptional: "首帧可选",
 };
@@ -231,14 +257,6 @@ function ratioStyle(value: string) {
         line-height: 1.35;
       }
     }
-  }
-
-  .audioOption {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 14px;
-    .sectionLabel { margin: 0; }
   }
 }
 </style>
