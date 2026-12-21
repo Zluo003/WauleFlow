@@ -25,6 +25,7 @@ export type CloudMediaModel = MediaModel & {
   supportsReferenceOrder?: boolean;
   supportsRetake?: boolean;
   supportsDraftMode?: boolean;
+  supportsGridUpscale?: boolean;
   frameModeOmitsRatio?: boolean;
   description?: string;
   pricingSummary?: string;
@@ -309,6 +310,10 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     item.supports_draft_mode ?? item.supportsDraftMode
     ?? capabilities.supports_draft_mode ?? capabilities.supportsDraftMode,
   );
+  const supportsGridUpscale = type === "image" && Boolean(
+    item.supports_grid_upscale ?? item.supportsGridUpscale ?? item.grid_upscale ?? item.gridUpscale
+    ?? capabilities.supports_grid_upscale ?? capabilities.supportsGridUpscale ?? capabilities.grid_upscale ?? capabilities.gridUpscale,
+  );
   const rawFrameModeOmitsRatio = item.frame_mode_omits_ratio ?? item.frameModeOmitsRatio
     ?? capabilities.frame_mode_omits_ratio ?? capabilities.frameModeOmitsRatio;
   const frameModeOmitsRatio = type === "video" && (
@@ -338,6 +343,7 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     supportsReferenceOrder,
     supportsRetake,
     ...(supportsDraftMode ? { supportsDraftMode } : {}),
+    ...(supportsGridUpscale ? { supportsGridUpscale } : {}),
     ...(frameModeOmitsRatio ? { frameModeOmitsRatio } : {}),
     ...(typeof item.description === "string" ? { description: item.description } : {}),
     ...(pricingSummary ? { pricingSummary } : {}),

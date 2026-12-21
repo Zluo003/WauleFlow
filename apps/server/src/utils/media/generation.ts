@@ -138,6 +138,16 @@ type CloudMediaDraftMeta = {
   source_draft_task_id?: string;
 };
 
+type CloudMediaMidjourneyMeta = {
+  stage?: string;
+  can_upscale?: boolean;
+  grid_count?: number;
+  upscaled_indices?: number[];
+  expires_at?: string;
+  source_task_id?: string;
+  upscale_index?: number;
+};
+
 type CloudMediaTaskResponse = {
   id?: string;
   task_id?: string;
@@ -151,6 +161,7 @@ type CloudMediaTaskResponse = {
   last_frame_url?: string;
   audio_url?: string;
   draft?: CloudMediaDraftMeta | boolean;
+  midjourney?: CloudMediaMidjourneyMeta;
   outputs?: CloudMediaTaskOutput[];
   images?: CloudMediaImageItem[];
   audios?: CloudMediaAudioItem[];
@@ -197,6 +208,49 @@ function isKling45Model(modelId: string): boolean {
 function resolveDraftTaskId(rawOther: Record<string, unknown> | undefined): string {
   const raw = rawOther?.draft_task_id ?? rawOther?.draftTaskId;
   return typeof raw === "string" ? raw.trim() : "";
+}
+
+function isImageUpscaleRequest(mediaType: "image" | "video" | "audio", rawOther: Record<string, unknown> | undefined): boolean {
+  return mediaType === "image" && typeof rawOther?.action === "string" && rawOther.action.trim().toLowerCase() === "upscale";
+}
+
+function resolveMidjourneyUpscaleParams(rawOther: Record<string, unknown> | undefined): { sourceTaskId: string; upscaleIndex: number } {
+  const rawTaskId = rawOther?.source_task_id ?? rawOther?.sourceTaskId;
+  const sourceTaskId = typeof rawTaskId === "string" ? rawTaskId.trim() : "";
+  const rawIndex = rawOther?.upscale_index ?? rawOther?.upscaleIndex;
+  const upscaleIndex = typeof rawIndex === "number" ? rawIndex : Number.NaN;
+  return { sourceTaskId, upscaleIndex };
+}
+
+function validateImageUpscaleRequest(request: MediaGenerationRequest): void {
+  const rawOther = getOtherRecord(request);
+  if (!isImageUpscaleRequest("image", rawOther)) return;
+  const { sourceTaskId, upscaleIndex } = resolveMidjourneyUpscaleParams(rawOther);
+  if (!sourceTaskId) {
+    invalid("选图放大缺少源任务 ID（source_task_id）");
+  }
+  if (!Number.isInteger(upscaleIndex) || upscaleIndex < 1 || upscaleIndex > 4) {
+    invalid("选图放大索引（upscale_index）必须为 1 至 4 的整数");
+  }
+}
+
+function normalizeMidjourneyMetaForProviderData(raw: CloudMediaTaskResponse["midjourney"]): ProviderTaskData | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: ProviderTaskData = {};
+  if (typeof raw.stage === "string" && raw.stage.trim()) out.stage = raw.stage.trim();
+  if (typeof raw.can_upscale === "boolean") out.can_upscale = raw.can_upscale;
+  if (typeof raw.grid_count === "number" && Number.isInteger(raw.grid_count) && raw.grid_count > 0) out.grid_count = raw.grid_count;
+  if (Array.isArray(raw.upscaled_indices)) {
+    const indices = [...new Set(raw.upscaled_indices.filter(item => typeof item === "number" && Number.isInteger(item) && item >= 1 && item <= 4))]
+      .sort((left, right) => left - right);
+    out.upscaled_indices = indices;
+  }
+  if (typeof raw.expires_at === "string" && raw.expires_at.trim()) out.expires_at = raw.expires_at.trim();
+  if (typeof raw.source_task_id === "string" && raw.source_task_id.trim()) out.source_task_id = raw.source_task_id.trim();
+  if (typeof raw.upscale_index === "number" && Number.isInteger(raw.upscale_index) && raw.upscale_index >= 1 && raw.upscale_index <= 4) {
+    out.upscale_index = raw.upscale_index;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 function normalizeDraftMetaForProviderData(raw: CloudMediaTaskResponse["draft"]): ProviderTaskData | undefined {
@@ -377,6 +431,9 @@ export function validateMediaGenerationRequest(
   mediaType: "image" | "video" | "audio",
   request: MediaGenerationRequest,
 ): void {
+  if (mediaType === "image") {
+    validateImageUpscaleRequest(request);
+  }
   if (mediaType === "audio" && isSeedAudioModel(request.modelId)) {
     validateSeedAudioRequest(request);
   }
@@ -448,6 +505,13 @@ function buildParamsPayload(
   delete other.mask;
   delete other.negativePrompt;
   if (mediaType === "image") {
+    if (isImageUpscaleRequest(mediaType, other)) {
+      const { sourceTaskId, upscaleIndex } = resolveMidjourneyUpscaleParams(other);
+      return {
+        ...(sourceTaskId ? { source_task_id: sourceTaskId } : {}),
+        ...(Number.isInteger(upscaleIndex) ? { upscale_index: upscaleIndex } : {}),
+      };
+    }
     if (other.layer !== true) {
       delete other.layer_max_count;
     }
@@ -538,7 +602,9 @@ export async function getMediaPrice(
   videoDurations?: number[],
 ): Promise<ProviderPrice | null> {
   signal?.throwIfAborted();
-  const taskType = mediaType === "video" ? resolveVideoTaskType(getOtherRecord(request)) : undefined;
+  const rawOther = getOtherRecord(request);
+  const isImageUpscale = isImageUpscaleRequest(mediaType, rawOther);
+  const taskType = mediaType === "video" ? resolveVideoTaskType(rawOther) : undefined;
   const resolvedVideoDurations = (mediaType === "video" || mediaType === "audio") && request.videos?.length
     ? (videoDurations?.length ? videoDurations : await probeVideoDurations(directory, request.videos, signal))
     : undefined;
@@ -552,6 +618,7 @@ export async function getMediaPrice(
       body: {
         modality: mediaType,
         model: request.modelId,
+        ...(isImageUpscale ? { action: "upscale" } : {}),
         ...(taskType ? { task_type: taskType } : {}),
         params: buildParamsPayload(mediaType, request, { frameModeOmitsRatio }),
         input_meta: buildInputMeta(request, resolvedVideoDurations),
@@ -810,7 +877,7 @@ async function pollCloudTaskUntilDone(
   mediaType: "image" | "video" | "audio",
   signal?: AbortSignal,
   onProgress?: (progress: number) => void,
-): Promise<{ assets: NonNullable<MediaGenerationCheckpoint["assets"]>; draft?: ProviderTaskData }> {
+): Promise<{ assets: NonNullable<MediaGenerationCheckpoint["assets"]>; draft?: ProviderTaskData; midjourney?: ProviderTaskData }> {
   let delayMs = 1500;
   let invalidStatusCount = 0;
   let transientFailureStartedAt: number | undefined;
@@ -864,6 +931,7 @@ async function pollCloudTaskUntilDone(
       return {
         assets: normalizeCloudOutputs(detail, mediaType),
         draft: normalizeDraftMetaForProviderData(detail.draft),
+        midjourney: normalizeMidjourneyMetaForProviderData(detail.midjourney),
       };
     }
     if (status === "failed" || status === "error") {
@@ -933,7 +1001,9 @@ async function executeMedia(
   signal?.throwIfAborted();
   const rawOtherForPrompt = getOtherRecord(request);
   const isDraftUpgrade = mediaType === "video" && Boolean(resolveDraftTaskId(rawOtherForPrompt));
-  const allowEmptyPrompt = (mediaType === "image" && rawOtherForPrompt?.layer === true) || isDraftUpgrade;
+  const isImageUpscale = isImageUpscaleRequest(mediaType, rawOtherForPrompt);
+  const skipMediaUpload = isDraftUpgrade || isImageUpscale;
+  const allowEmptyPrompt = (mediaType === "image" && rawOtherForPrompt?.layer === true) || isDraftUpgrade || isImageUpscale;
   if (!allowEmptyPrompt && !request.prompt.trim()) invalid("请输入生成提示词");
   const directory = await realpath(cwd);
   const outputDirectory = request.outputDirectory ?? "assets/generated";
@@ -984,13 +1054,20 @@ async function executeMedia(
       }
       const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task.onProgress);
       assets = polled.assets;
-      if (polled.draft) {
-        await task.save({ providerData: { remoteTaskId, clientTaskId, draft: polled.draft } });
+      if (polled.draft || polled.midjourney) {
+        await task.save({
+          providerData: {
+            remoteTaskId,
+            clientTaskId,
+            ...(polled.draft ? { draft: polled.draft } : {}),
+            ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
+          },
+        });
       }
     } else {
       validateMediaGenerationRequest(mediaType, request);
       // 校验视频引用顺序（完全不依赖第三方供应商白名单，直接透传）
-      const referenceOrder = mediaType === "video" && !isDraftUpgrade ? request.referenceOrder : undefined;
+      const referenceOrder = mediaType === "video" && !skipMediaUpload ? request.referenceOrder : undefined;
       if (referenceOrder) {
         const media = { image: request.images, video: request.videos, audio: request.audios };
         for (const [index, reference] of referenceOrder.entries()) {
@@ -1005,29 +1082,29 @@ async function executeMedia(
       }
 
       // 轻量探测参考视频时长（与 /v1/media/quote 保持一致，异常或无 ffprobe 时优雅跳过不阻断）
-      const videoDurations = !isDraftUpgrade && (mediaType === "video" || mediaType === "audio") && request.videos?.length
+      const videoDurations = !skipMediaUpload && (mediaType === "video" || mediaType === "audio") && request.videos?.length
         ? await probeVideoDurations(directory, request.videos, signal)
         : undefined;
 
       // 100% 本地流式直传 OSS transit/inputs/，零媒体流过网关
-      const inputObjectKeys = isDraftUpgrade ? undefined : await uploadReferences(directory, request.images, signal);
-      const videosKeys = isDraftUpgrade ? undefined : await uploadReferences(directory, request.videos, signal);
-      const audiosKeys = isDraftUpgrade ? undefined : await uploadReferences(directory, request.audios, signal);
-      const firstFrameKey = !isDraftUpgrade && request.firstFrame
+      const inputObjectKeys = skipMediaUpload ? undefined : await uploadReferences(directory, request.images, signal);
+      const videosKeys = skipMediaUpload ? undefined : await uploadReferences(directory, request.videos, signal);
+      const audiosKeys = skipMediaUpload ? undefined : await uploadReferences(directory, request.audios, signal);
+      const firstFrameKey = !skipMediaUpload && request.firstFrame
         ? await uploadWorkspaceMediaReference(directory, request.firstFrame, signal)
         : undefined;
-      const lastFrameKey = !isDraftUpgrade && request.lastFrame
+      const lastFrameKey = !skipMediaUpload && request.lastFrame
         ? await uploadWorkspaceMediaReference(directory, request.lastFrame, signal)
         : undefined;
       const rawOther = getOtherRecord(request);
-      const maskPath = !isDraftUpgrade && typeof rawOther?.maskPath === "string" ? rawOther.maskPath : undefined;
+      const maskPath = !skipMediaUpload && typeof rawOther?.maskPath === "string" ? rawOther.maskPath : undefined;
       const maskKey = maskPath
         ? await uploadWorkspaceMediaReference(directory, { path: maskPath, mimeType: "image/png" }, signal)
         : undefined;
-      const negativePrompt = !isDraftUpgrade && typeof rawOther?.negativePrompt === "string" ? rawOther.negativePrompt : undefined;
-      const action = rawOther?.retake === true ? "retake" : "generate";
-      const taskType = mediaType === "video" && !isDraftUpgrade ? resolveVideoTaskType(rawOther) : undefined;
-      const frameModeOmitsRatio = mediaType === "video" && !isDraftUpgrade && Boolean(request.firstFrame || request.lastFrame)
+      const negativePrompt = !skipMediaUpload && typeof rawOther?.negativePrompt === "string" ? rawOther.negativePrompt : undefined;
+      const action = isImageUpscale ? "upscale" : rawOther?.retake === true ? "retake" : "generate";
+      const taskType = mediaType === "video" && !skipMediaUpload ? resolveVideoTaskType(rawOther) : undefined;
+      const frameModeOmitsRatio = mediaType === "video" && !skipMediaUpload && Boolean(request.firstFrame || request.lastFrame)
         ? await shouldOmitRatioInFrameMode(request.modelId, signal)
         : false;
 
@@ -1045,19 +1122,21 @@ async function executeMedia(
             action,
             ...(taskType ? { task_type: taskType } : {}),
             model: request.modelId,
-            input: isDraftUpgrade
-              ? { prompt: "" }
-              : {
-                  prompt: request.prompt,
-                  ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-                  ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
-                  ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
-                  ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
-                  ...(maskKey ? { mask_key: maskKey } : {}),
-                  ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
-                  ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
-                  ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
-                },
+            input: isImageUpscale
+              ? {}
+              : isDraftUpgrade
+                ? { prompt: "" }
+                : {
+                    prompt: request.prompt,
+                    ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
+                    ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
+                    ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
+                    ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
+                    ...(maskKey ? { mask_key: maskKey } : {}),
+                    ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
+                    ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
+                    ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
+                  },
             input_meta: buildInputMeta(request, videoDurations),
             params: buildParamsPayload(mediaType, request, { frameModeOmitsRatio }),
           },
@@ -1088,8 +1167,16 @@ async function executeMedia(
         task?.onProgress?.(100);
         assets = normalizeCloudOutputs(submittedTask, mediaType);
         const submittedDraft = normalizeDraftMetaForProviderData(submittedTask.draft);
-        if (submittedDraft) {
-          await task?.save({ providerData: { remoteTaskId, clientTaskId, draft: submittedDraft } });
+        const submittedMidjourney = normalizeMidjourneyMetaForProviderData(submittedTask.midjourney);
+        if (submittedDraft || submittedMidjourney) {
+          await task?.save({
+            providerData: {
+              remoteTaskId,
+              clientTaskId,
+              ...(submittedDraft ? { draft: submittedDraft } : {}),
+              ...(submittedMidjourney ? { midjourney: submittedMidjourney } : {}),
+            },
+          });
         }
       } else if (initialStatus === "failed" || initialStatus === "error") {
         throw Object.assign(new Error(extractCloudTaskError(submittedTask)), { status: 502, code: "MEDIA_TASK_FAILED" });
@@ -1106,8 +1193,15 @@ async function executeMedia(
         }
         const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task?.onProgress);
         assets = polled.assets;
-        if (polled.draft) {
-          await task?.save({ providerData: { remoteTaskId, clientTaskId, draft: polled.draft } });
+        if (polled.draft || polled.midjourney) {
+          await task?.save({
+            providerData: {
+              remoteTaskId,
+              clientTaskId,
+              ...(polled.draft ? { draft: polled.draft } : {}),
+              ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
+            },
+          });
         }
       }
     }

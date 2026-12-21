@@ -8,7 +8,10 @@ const relativePath = z.string().min(1).max(2048).refine(
 const imageReference = z.strictObject({ path: relativePath, mimeType: z.string().regex(/^image\/[a-z0-9.+-]+$/i) });
 const videoReference = z.strictObject({ path: relativePath, mimeType: z.string().regex(/^video\/[a-z0-9.+-]+$/i) });
 const audioReference = z.strictObject({ path: relativePath, mimeType: z.string().regex(/^audio\/[a-z0-9.+-]+$/i) });
-export const imageRatioSchema = z.string().regex(aspectRatioPattern);
+export const imageRatioSchema = z.string().refine(
+  value => value.trim().toLowerCase() === "auto" || aspectRatioPattern.test(value),
+  "比例格式须为 宽:高（如 16:9）或 auto",
+);
 const sharedFields = {
   providerId: z.string().regex(/^[a-z][a-zA-Z0-9]{0,95}$/),
   modelId: z.string().trim().min(1).max(256),
@@ -28,6 +31,18 @@ const imageGenerationBaseSchema = z.strictObject({
 });
 export const imagePriceSchema = imageGenerationBaseSchema;
 export const imageGenerationSchema = imageGenerationBaseSchema.superRefine((data, context) => {
+  const isUpscale = typeof data.other?.action === "string" && data.other.action.trim().toLowerCase() === "upscale";
+  if (isUpscale) {
+    const rawTaskId = data.other?.source_task_id ?? data.other?.sourceTaskId;
+    if (typeof rawTaskId !== "string" || !rawTaskId.trim()) {
+      context.addIssue({ code: "custom", path: ["other", "source_task_id"], message: "选图放大缺少源任务 ID" });
+    }
+    const rawIndex = data.other?.upscale_index ?? data.other?.upscaleIndex;
+    if (typeof rawIndex !== "number" || !Number.isInteger(rawIndex) || rawIndex < 1 || rawIndex > 4) {
+      context.addIssue({ code: "custom", path: ["other", "upscale_index"], message: "选图放大索引必须为 1 至 4 的整数" });
+    }
+    return;
+  }
   if (data.other?.layer !== true && !data.prompt.length) {
     context.addIssue({ code: "custom", path: ["prompt"], message: "请输入生成提示词" });
   }

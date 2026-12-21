@@ -52,7 +52,9 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
   let recoveryController: AbortController | undefined;
   let recovering: Promise<void> | undefined;
   let attemptedTaskId = "";
+  const taskProgress = new Map<string, number>();
   const status = ref<"idle" | "preparing" | "running" | "succeeded" | "failed">("idle");
+  const progress = ref<number | undefined>(undefined);
   const error = ref("");
   const cancelling = ref(false);
   const running = computed(() => status.value === "running");
@@ -62,7 +64,7 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
   const taskStatus = (task: NodeGenerationTask) => ({ taskId: task.taskId, state: task.state, resumable: task.resumable });
   const getStatus = () => {
     const tasks = savedTasks();
-    return { status: generating.value ? "running" : status.value, outputs: outputs.value, ...(error.value ? { error: error.value } : {}),
+    return { status: generating.value ? "running" : status.value, ...(generating.value && progress.value !== undefined ? { progress: progress.value } : {}), outputs: outputs.value, ...(error.value ? { error: error.value } : {}),
       ...(tasks.length === 1 ? { task: taskStatus(tasks[0]!) } : tasks.length ? { tasks: tasks.map(taskStatus) } : {}) };
   };
 
@@ -120,6 +122,16 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     }
   }
 
+  function updateTaskProgress(taskId: string, value: number | undefined) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return;
+    taskProgress.set(taskId, Math.max(0, Math.min(100, Math.round(value))));
+    const tasks = savedTasks();
+    const values = tasks.map(item => taskProgress.get(item.taskId)).filter((item): item is number => item !== undefined);
+    if (values.length) {
+      progress.value = Math.round(values.reduce((sum, item) => sum + item, 0) / values.length);
+    }
+  }
+
   function taskOptions(task: NodeGenerationTask, context: NodePersistenceContext, signal: AbortSignal) {
     return {
       taskId: task.taskId, nodeId: id, canvasPath: task.canvasPath,
@@ -128,6 +140,7 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
         checkTask(task, context);
         if (value.nodeId && value.nodeId !== id) throw new Error("生成任务不属于当前节点");
         if (value.canvasPath && value.canvasPath !== task.canvasPath) throw new Error("生成任务的原画布归属不一致");
+        updateTaskProgress(task.taskId, value.progress);
         const before = JSON.stringify([task.state, task.resumable, task.providerData]);
         if (value.state) task.state = value.state;
         if (value.resumable !== undefined) task.resumable = value.resumable;
@@ -241,6 +254,8 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
     if (cancelling.value) throw new Error("任务正在取消，请稍后重试");
     if (generating.value) throw new Error("节点正在生成，请等待完成");
     const active = execution = { controller: new AbortController(), context: getPersistence?.(), taskId: needsRecovery() ? savedTasks()[0]?.taskId : undefined };
+    taskProgress.clear();
+    progress.value = undefined;
     status.value = active.taskId || !options?.quote ? "running" : "preparing";
     error.value = "";
     try {
@@ -259,7 +274,11 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
         : message || (failure instanceof Error ? failure.message : "生成失败");
       throw failure;
     } finally {
-      if (execution === active) execution = undefined;
+      if (execution === active) {
+        execution = undefined;
+        taskProgress.clear();
+        progress.value = undefined;
+      }
     }
   }
 
@@ -340,5 +359,5 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
   }, { deep: true, flush: "sync" });
   onScopeDispose(() => lifetime.abort());
 
-  return { generating, running, costBlocked, pendingRecovery, cancelling, run, generate, generateBatch, resume, cancel: cancelGeneration };
+  return { generating, running, progress, costBlocked, pendingRecovery, cancelling, run, generate, generateBatch, resume, cancel: cancelGeneration };
 }

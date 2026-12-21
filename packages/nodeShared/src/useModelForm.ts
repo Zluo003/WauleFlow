@@ -27,9 +27,14 @@ export function getModelFormValues(model: NodeMediaModel, values: Record<string,
   return Object.fromEntries([...fields].map(([field, value]) => [field, Object.hasOwn(nextValues, field) ? nextValues[field] : value]));
 }
 
+export function getImageSizeOptions(model?: NodeMediaModel) {
+  if (model?.imageSizes?.length) return model.imageSizes;
+  return model?.supportsGridUpscale ? ["1K"] : ["2K"];
+}
+
 export function useImageModelForm(data: Ref<{ model: string; other: Record<string, unknown>; size: string; ratio: string }>, model: Ref<NodeMediaModel | undefined>) {
   useModelForm(data, model);
-  const sizeOptions = computed(() => model.value?.imageSizes?.length ? model.value.imageSizes : ["2K"]);
+  const sizeOptions = computed(() => getImageSizeOptions(model.value));
   const ratioOptions = computed(() => model.value?.imageRatios?.length ? model.value.imageRatios : ["16:9"]);
   watch(model, choice => {
     if (!choice) return;

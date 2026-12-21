@@ -2,7 +2,7 @@
   <nodeSkeleton
     v-bind="nodeProps"
     :titleDetail="resolution"
-    :processing="running || uploading"
+    :processing="nodeProcessing"
     v-model:bottomVisible="node.selected"
     :topVisible="node.selected"
     topWidth="max-content"
@@ -23,15 +23,41 @@
       <mediaToolMenu ref="toolMenu" :tools="imageTools" :source="outputFile" sourceKind="image" :importSource="setImageFile" :disabled="toolsDisabled || toolDialog?.busy" @select="openTool($event)" />
     </template>
     <mediaNodePreview v-model:resolution="resolution" :src="previewUrl || inpaintGuideUrl" class="imageContent nopan">
-      <imageEditor
-        v-if="previewUrl"
-        ref="editor"
-        :src="previewUrl"
-        :toolbarTarget="paintToolbar"
-        :disabled="generating || deleting || uploading || lighting?.generating || multiAngle?.generating || panorama?.busy"
-        alt="生成图片"
-        @load="resizeImage"
-        @error="showNodeError('无法预览该图片', '图片预览失败')" />
+      <template v-if="previewUrl">
+        <imageEditor
+          ref="editor"
+          :src="previewUrl"
+          :toolbarTarget="paintToolbar"
+          :disabled="generating || deleting || uploading || lighting?.generating || multiAngle?.generating || panorama?.busy"
+          alt="生成图片"
+          @load="resizeImage"
+          @error="showNodeError('无法预览该图片', '图片预览失败')" />
+        <div
+          v-if="showMidjourneyGridOverlay"
+          class="midjourneyGridOverlay"
+          role="group"
+          aria-label="四宫格选图放大">
+          <div
+            v-for="quadrant in midjourneyQuadrants"
+            :key="quadrant"
+            class="gridQuadrant"
+            :class="{ upscaled: isQuadrantUpscaled(quadrant) }">
+            <span class="quadrantIndex" aria-hidden="true">{{ quadrant }}</span>
+            <span v-if="isQuadrantUpscaled(quadrant)" class="quadrantUpscaledTag">已放大</span>
+            <button
+              type="button"
+              class="quadrantButton nodrag nopan"
+              :aria-label="`选图放大第 ${quadrant} 张至 4K${isQuadrantUpscaled(quadrant) ? '（已放大）' : ''}`"
+              @pointerdown.stop
+              @mousedown.stop
+              @dblclick.stop
+              @click.stop="upscaleMidjourneyQuadrant(quadrant).catch(error => showNodeError(error, '选图放大 4K 失败'))">
+              <icon-sparkles :size="13" aria-hidden="true" />
+              <span>选图放大 4K</span>
+            </button>
+          </div>
+        </div>
+      </template>
       <div v-else-if="inpaintGuideUrl" class="inpaintGuide">
         <img :src="inpaintGuideUrl" alt="局部重绘标注图" draggable="false" @load="resizeImage" @error="showNodeError('无法读取重绘标注图', '重绘标注读取失败')" />
         <span>红色标注为重绘区域</span>
@@ -44,6 +70,28 @@
       <div v-if="lightingVisible" ref="lightingTarget" />
       <div v-else-if="multiAngleVisible" ref="multiAngleTarget" />
       <el-card v-else class="promptCard" shadow="never" :bodyStyle="{ padding: '14px 16px 12px' }">
+        <div v-if="activeMidjourneyGrid && !editor?.mode" class="midjourneyUpscaleBar nodrag nopan" @pointerdown.stop @mousedown.stop>
+          <div class="upscaleInfo">
+            <span class="gridBadge">四宫格 1K</span>
+            <span class="upscaleLabel">选图放大 (4K)：</span>
+            <span v-if="activeGridExpiresLabel" class="gridExpires">有效期至 {{ activeGridExpiresLabel }}</span>
+          </div>
+          <div class="upscaleButtons" role="group" aria-label="选择象限放大至 4K">
+            <el-button
+              v-for="quadrant in midjourneyQuadrants"
+              :key="quadrant"
+              class="upscaleIndexButton"
+              :type="isQuadrantUpscaled(quadrant) ? 'success' : 'primary'"
+              :plain="isQuadrantUpscaled(quadrant)"
+              size="small"
+              :disabled="generating || pendingRecovery || deleting || uploading || toolDialog?.busy || lighting?.generating || multiAngle?.generating || panorama?.busy || gridSplit?.splitting"
+              :title="isQuadrantUpscaled(quadrant) ? `重新放大第 ${quadrant} 张至 4K` : `选图放大第 ${quadrant} 张至 4K`"
+              :aria-label="`选图放大第 ${quadrant} 张至 4K${isQuadrantUpscaled(quadrant) ? '（已放大）' : ''}`"
+              @click="upscaleMidjourneyQuadrant(quadrant).catch(error => showNodeError(error, '选图放大 4K 失败'))">
+              {{ quadrant }}
+            </el-button>
+          </div>
+        </div>
         <el-button v-if="inpaintGuideUrl && editor?.mode !== 'inpaint'" class="inpaintInfo" text :icon="IconBrush" @click="inpaintPreviewVisible = true">查看重绘标注</el-button>
         <referenceItem
           v-if="refList.length"
@@ -134,7 +182,7 @@ import modelSelect from "@wauleflow/node-shared/modelSelect";
 import { showNodeError } from "@wauleflow/node-shared/showNodeError";
 import { useNodeGeneration } from "@wauleflow/node-shared/useNodeGeneration";
 import { useNodeReferences } from "@wauleflow/node-shared/useNodeReferences";
-import { getModelFormValues, useImageModelForm } from "@wauleflow/node-shared/useModelForm";
+import { getImageSizeOptions, getModelFormValues, useImageModelForm } from "@wauleflow/node-shared/useModelForm";
 import promptInput from "@wauleflow/node-shared/promptInput";
 import referenceItem from "@wauleflow/node-shared/referenceItem";
 import mediaHistory from "@wauleflow/node-shared/mediaHistory";
@@ -164,7 +212,40 @@ const { id, node, nodeProps, nodeEvent, outputs, files, ai, updateNodeInternals 
 const { addNodes, findNode, getNodes, nodeTypes } = useVueFlow();
 const batchHistory = inject<(action: () => Promise<void>) => Promise<void>>("batchCanvasHistory", action => action());
 type PromptModel = NonNullable<InstanceType<typeof promptInput>["$props"]["modelValue"]>;
-const data = computed(() => node.data as { prompt: string; promptModel: PromptModel; inpaintPrompt: string; inpaintPromptModel: PromptModel; model: string; size: string; ratio: string; other: Record<string, unknown>; inpaint?: ImageInpaint });
+type MidjourneyGridState = {
+  fileUrl: string;
+  taskId: string;
+  providerId: string;
+  modelId: string;
+  expiresAt?: string;
+  upscaledIndices: number[];
+};
+type MidjourneyUpscaleRecovery = {
+  kind: "midjourneyUpscale";
+  sourceTaskId: string;
+  upscaleIndex: number;
+};
+type SavedMediaTaskMeta = {
+  providerId?: string;
+  modelId?: string;
+  state?: string;
+  applied?: boolean;
+  recoveryData?: unknown;
+  providerData?: {
+    remoteTaskId?: string;
+    midjourney?: {
+      stage?: string;
+      can_upscale?: boolean;
+      grid_count?: number;
+      upscaled_indices?: number[];
+      expires_at?: string;
+      source_task_id?: string;
+      upscale_index?: number;
+    };
+  };
+};
+const midjourneyQuadrants = [1, 2, 3, 4] as const;
+const data = computed(() => node.data as { prompt: string; promptModel: PromptModel; inpaintPrompt: string; inpaintPromptModel: PromptModel; model: string; size: string; ratio: string; other: Record<string, unknown>; inpaint?: ImageInpaint; midjourneyGrid?: MidjourneyGridState; mediaTask?: SavedMediaTaskMeta | SavedMediaTaskMeta[] });
 data.value.prompt ??= "";
 data.value.promptModel ??= [];
 data.value.inpaintPrompt ??= "";
@@ -248,21 +329,69 @@ const generationState = useNodeGeneration(outputs, () => generationController?.a
   models,
   quote: mediaQuote,
   async recover([results = []], [task], signal) {
-    if (!task?.recoveryData) {
+    const rawRecovery = task?.recoveryData as (MidjourneyUpscaleRecovery | { input: NodeImageRequest; inpaint: ImageInpaint } | undefined);
+    if (!rawRecovery || ("kind" in rawRecovery && rawRecovery.kind === "midjourneyUpscale")) {
       const imageResults = results.filter(result => result.mediaType === "image");
+      if (imageResults[0]) {
+        const fallbackUpscale = rawRecovery && "kind" in rawRecovery
+          ? { sourceTaskId: rawRecovery.sourceTaskId, upscaleIndex: rawRecovery.upscaleIndex }
+          : undefined;
+        syncMidjourneyGridStateFromTask(task as SavedMediaTaskMeta | undefined, imageResults[0].path, task?.providerId, task?.modelId, fallbackUpscale);
+      }
       if (imageResults.length > 1) {
         await spawnExtraImageNodes(imageResults.slice(1), data.value.other?.layer === true, signal);
       }
       return results;
     }
-    const recovery = task.recoveryData as { input: NodeImageRequest; inpaint: ImageInpaint };
+    const recovery = rawRecovery as { input: NodeImageRequest; inpaint: ImageInpaint };
     if (!recovery.input || !recovery.inpaint) throw new Error("局部重绘任务缺少恢复素材");
     return generateInpaint(recovery.input, recovery.inpaint, signal, results.filter(result => result.mediaType === "image"));
   },
 });
-const { generating, running, costBlocked, pendingRecovery, cancelling } = generationState;
+const { generating, running, progress, costBlocked, pendingRecovery, cancelling } = generationState;
+const activeUpscaleIndex = ref<number>();
+watch(generating, value => { if (!value) activeUpscaleIndex.value = undefined; });
+const activeMidjourneyUpscaleIndex = computed(() => {
+  if (activeUpscaleIndex.value !== undefined) return activeUpscaleIndex.value;
+  const savedTask = Array.isArray(data.value.mediaTask) ? data.value.mediaTask[0] : data.value.mediaTask;
+  if (!savedTask || savedTask.applied || savedTask.state === "failed" || savedTask.state === "cancelled") return undefined;
+  const recovery = savedTask.recoveryData as Partial<MidjourneyUpscaleRecovery> | undefined;
+  return recovery?.kind === "midjourneyUpscale" && typeof recovery.upscaleIndex === "number" ? recovery.upscaleIndex : undefined;
+});
+const nodeProcessing = computed(() => {
+  if (running.value) {
+    const percent = progress.value !== undefined && progress.value > 0 ? ` ${progress.value}%` : "";
+    const text = activeMidjourneyUpscaleIndex.value !== undefined
+      ? (percent ? `正在选图放大至 4K${percent}` : "正在选图放大至 4K…")
+      : (percent ? `生成中${percent}` : "生成中…");
+    return {
+      text,
+      cancelling: cancelling.value,
+      cancel: () => void generationState.cancel().catch(error => showNodeError(error, "停止生成失败")),
+    };
+  }
+  return uploading.value;
+});
 watch(generating, value => { if (!value && !disposed && !deleting.value && !models.value.length) void loadModels().catch(error => showNodeError(error, "模型读取失败")); });
 const outputFile = computed(() => outputs.value.image?.dataType === "IMAGE" ? outputs.value.image.value : undefined);
+const activeMidjourneyGrid = computed(() => {
+  const grid = data.value.midjourneyGrid;
+  if (!grid || !grid.taskId || !grid.fileUrl) return undefined;
+  if (outputFile.value?.url !== grid.fileUrl) return undefined;
+  if (grid.expiresAt) {
+    const exp = Date.parse(grid.expiresAt);
+    if (Number.isFinite(exp) && Date.now() > exp) return undefined;
+  }
+  return grid;
+});
+const activeGridExpiresLabel = computed(() => {
+  const raw = activeMidjourneyGrid.value?.expiresAt;
+  if (!raw) return "";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+});
 const inpaintGuideUrl = files.useFileUrl(
   () => data.value.inpaint?.guide ? { url: data.value.inpaint.guide, mimeType: "image/png" } : undefined,
   error => showNodeError(error, "重绘标注读取失败")
@@ -272,6 +401,73 @@ const previewUrl = files.useFileUrl(
   (error) => showNodeError(error, "图片读取失败")
 );
 const imagePreviewUrl = computed(() => editor.value?.previewSrc || previewUrl.value);
+const showMidjourneyGridOverlay = computed(() =>
+  Boolean(
+    activeMidjourneyGrid.value
+    && previewUrl.value
+    && !editor.value?.mode
+    && !editor.value?.preparingPreview
+    && !editor.value?.previewError
+    && !generating.value
+    && !pendingRecovery.value
+    && !uploading.value
+    && !deleting.value
+    && !toolDialog.value?.busy
+    && !lightingVisible.value
+    && !multiAngleVisible.value
+    && !panorama.value?.visible
+    && !gridSplit.value?.splitting
+  ),
+);
+
+function normalizeUpscaledIndices(indices?: readonly number[]): number[] {
+  if (!Array.isArray(indices)) return [];
+  return [...new Set(indices.filter(item => Number.isInteger(item) && item >= 1 && item <= 4))].sort((left, right) => left - right);
+}
+
+function isQuadrantUpscaled(index: number) {
+  return Boolean(activeMidjourneyGrid.value?.upscaledIndices?.includes(index));
+}
+
+function markGridQuadrantUpscaled(sourceTaskId: string, upscaleIndex: number) {
+  const current = data.value.midjourneyGrid;
+  if (!current || current.taskId !== sourceTaskId) return;
+  if (!Number.isInteger(upscaleIndex) || upscaleIndex < 1 || upscaleIndex > 4) return;
+  data.value.midjourneyGrid = {
+    ...current,
+    upscaledIndices: normalizeUpscaledIndices([...(current.upscaledIndices ?? []), upscaleIndex]),
+  };
+}
+
+function syncMidjourneyGridStateFromTask(
+  savedTask: SavedMediaTaskMeta | undefined,
+  fileUrl: string,
+  fallbackProviderId?: string,
+  fallbackModelId?: string,
+  fallbackUpscale?: { sourceTaskId: string; upscaleIndex: number },
+) {
+  const providerData = savedTask?.providerData;
+  const mjMeta = providerData?.midjourney;
+  const remoteTaskId = typeof providerData?.remoteTaskId === "string" ? providerData.remoteTaskId.trim() : "";
+  if (mjMeta?.stage === "upscaled" || fallbackUpscale) {
+    const sourceTaskId = mjMeta?.source_task_id?.trim() || fallbackUpscale?.sourceTaskId || "";
+    const upscaleIndex = typeof mjMeta?.upscale_index === "number" ? mjMeta.upscale_index : (fallbackUpscale?.upscaleIndex ?? 0);
+    if (sourceTaskId && upscaleIndex >= 1 && upscaleIndex <= 4) {
+      markGridQuadrantUpscaled(sourceTaskId, upscaleIndex);
+    }
+    return;
+  }
+  if (mjMeta?.stage === "grid" && mjMeta.can_upscale !== false && remoteTaskId) {
+    data.value.midjourneyGrid = {
+      fileUrl,
+      taskId: remoteTaskId,
+      providerId: fallbackProviderId || savedTask?.providerId || selectedModel.value?.providerId || "newYingzo",
+      modelId: fallbackModelId || savedTask?.modelId || selectedModel.value?.modelId || "midjourney-v9",
+      expiresAt: mjMeta.expires_at || undefined,
+      upscaledIndices: normalizeUpscaledIndices(mjMeta.upscaled_indices),
+    };
+  }
+}
 
 onMounted(() => {
   window.addEventListener("wauleflow:plugin-installed", refreshProviderModels);
@@ -475,6 +671,8 @@ async function startGeneration() {
     const [result, ...extraResults] = results;
     if (!result) throw new Error("供应商未返回图片");
     outputs.value.image = { dataType: "IMAGE", value: { url: result.path, mimeType: result.mimeType } };
+    const savedTask = Array.isArray(data.value.mediaTask) ? data.value.mediaTask[0] : data.value.mediaTask;
+    syncMidjourneyGridStateFromTask(savedTask, result.path, input.providerId, input.modelId);
     if (extraResults.length) {
       await spawnExtraImageNodes(extraResults, layerDecompose, controller.signal);
     }
@@ -485,6 +683,57 @@ async function startGeneration() {
     });
   return { status: "generating" };
 }
+
+async function upscaleMidjourneyQuadrant(index: 1 | 2 | 3 | 4) {
+  if (toolDialog.value?.busy) throw new Error("图片处理中，请稍后重试");
+  if (cancelling.value) throw new Error("任务正在取消，请稍后重试");
+  if (generating.value) throw new Error("图片正在生成，请等待完成");
+  if (pendingRecovery.value) throw new Error("当前节点有待复查的生成任务，请先完成复查或取消");
+  if (panorama.value?.visible) throw new Error("请先关闭全景图，再进行选图放大");
+  if (uploading.value) throw new Error("图片正在替换，请等待完成");
+  if (deleting.value) throw new Error("节点正在删除");
+  if (lightingVisible.value) throw new Error("请先退出打光，再进行选图放大");
+  if (multiAngleVisible.value) throw new Error("请先退出多角度，再进行选图放大");
+  if (editor.value?.busy || editor.value?.mode) throw new Error("请先退出图片编辑，再进行选图放大");
+  if (gridSplit.value?.splitting) throw new Error("分格切图进行中，请稍后重试");
+  const grid = activeMidjourneyGrid.value;
+  if (!grid) throw new Error("当前图片不是可放大的四宫格，或已超过放大有效期");
+  const controller = new AbortController();
+  generationController = controller;
+  activeUpscaleIndex.value = index;
+  const upscaleInput: Omit<NodeImageRequest, "directory"> = {
+    providerId: grid.providerId,
+    modelId: grid.modelId,
+    prompt: "",
+    other: {
+      action: "upscale",
+      source_task_id: grid.taskId,
+      upscale_index: index,
+    },
+    outputDirectory: `assets/${id}`,
+  };
+  const recovery: MidjourneyUpscaleRecovery = {
+    kind: "midjourneyUpscale",
+    sourceTaskId: grid.taskId,
+    upscaleIndex: index,
+  };
+  generation = generationState.run(async directory => {
+    const [result] = await generationState.generate("image", { ...upscaleInput, directory }, controller.signal, recovery);
+    controller.signal.throwIfAborted();
+    if (!result) throw new Error("供应商未返回 4K 放大图片");
+    outputs.value.image = { dataType: "IMAGE", value: { url: result.path, mimeType: result.mimeType } };
+    const savedTask = Array.isArray(data.value.mediaTask) ? data.value.mediaTask[0] : data.value.mediaTask;
+    syncMidjourneyGridStateFromTask(savedTask, result.path, grid.providerId, grid.modelId, { sourceTaskId: grid.taskId, upscaleIndex: index });
+  })
+    .catch((error) => showNodeError(error, "选图放大 4K 失败"))
+    .finally(() => {
+      generationController = undefined;
+      activeUpscaleIndex.value = undefined;
+    });
+  return { status: "generating", sourceTaskId: grid.taskId, upscaleIndex: index };
+}
+
+nodeEvent.on("copy", () => ({ midjourneyGrid: undefined }));
 
 nodeEvent.on("save", (reason) => {
   if (reason === "reload" && (generating.value || uploading.value || deleting.value || editor.value?.busy || lighting.value?.generating || multiAngle.value?.generating || panorama.value?.busy)) throw new Error("图片处理中，请完成后再刷新节点");
@@ -588,7 +837,7 @@ nodeTools.register({
     const choice = args.modelId === undefined ? selectedModel.value
       : findNodeModel(models.value, { providerId: args.providerId ?? "", modelId: args.modelId });
     if (!choice) throw new Error("请选择 getConfig 返回的有效图片模型");
-    const sizes = choice.imageSizes?.length ? choice.imageSizes : ["2K"];
+    const sizes = getImageSizeOptions(choice);
     const ratios = choice.imageRatios?.length ? choice.imageRatios : ["16:9"];
     if (args.size !== undefined && !sizes.includes(args.size)) throw new Error(`当前模型不支持分辨率 ${args.size}，可选：${sizes.join("、")}`);
     if (args.ratio !== undefined && !ratios.includes(args.ratio)) throw new Error(`当前模型不支持比例 ${args.ratio}，可选：${ratios.join("、")}`);
@@ -644,7 +893,7 @@ nodeTools.register({
       ? findNodeModel(models.value, { providerId: args.providerId ?? "", modelId: args.modelId })
       : (selectedModel.value ?? models.value[0]);
     if (!choice) throw new Error("当前没有可用的图片模型，请先登录账号同步云端模型");
-    const sizes = choice.imageSizes?.length ? choice.imageSizes : ["2K"];
+    const sizes = getImageSizeOptions(choice);
     const ratios = choice.imageRatios?.length ? choice.imageRatios : ["16:9"];
     if (args.size !== undefined && !sizes.includes(args.size)) throw new Error(`当前模型不支持分辨率 ${args.size}，可选：${sizes.join("、")}`);
     if (args.ratio !== undefined && !ratios.includes(args.ratio)) throw new Error(`当前模型不支持比例 ${args.ratio}，可选：${ratios.join("、")}`);
@@ -798,9 +1047,161 @@ registerImageNodeTools({
     color: var(--el-text-color-placeholder);
   }
 
+  .midjourneyGridOverlay {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+
+    .gridQuadrant {
+      position: relative;
+      display: grid;
+      place-items: center;
+      box-sizing: border-box;
+      transition: background-color 0.16s ease, box-shadow 0.16s ease;
+
+      .quadrantIndex {
+        position: absolute;
+        top: 6px;
+        left: 6px;
+        display: inline-grid;
+        place-items: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 4px;
+        border-radius: 4px;
+        background: rgb(0 0 0 / 56%);
+        color: #fff;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.16s ease;
+      }
+
+      .quadrantUpscaledTag {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: color-mix(in srgb, var(--el-color-success) 82%, #000);
+        color: #fff;
+        font-size: 10px;
+        font-weight: 600;
+        line-height: 1.2;
+        pointer-events: none;
+      }
+
+      .quadrantButton {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 5px 10px;
+        border: 1px solid rgb(255 255 255 / 24%);
+        border-radius: 999px;
+        background: rgb(16 18 24 / 78%);
+        color: #fff;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.2;
+        white-space: nowrap;
+        cursor: pointer;
+        opacity: 0;
+        transform: scale(0.96);
+        pointer-events: none;
+        transition: opacity 0.16s ease, transform 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+
+        &:hover {
+          background: var(--el-color-primary);
+          border-color: var(--el-color-primary);
+        }
+
+        &:focus-visible {
+          outline: 2px solid #fff;
+          outline-offset: 2px;
+        }
+      }
+
+      &:hover,
+      &:focus-within {
+        background: rgb(0 0 0 / 24%);
+        box-shadow: inset 0 0 0 2px var(--el-color-primary);
+
+        .quadrantIndex { opacity: 1; }
+
+        .quadrantButton {
+          opacity: 1;
+          transform: scale(1);
+          pointer-events: auto;
+        }
+      }
+    }
+  }
+
 }
 
 .promptCard {
+  .midjourneyUpscaleBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--el-color-primary) 28%, var(--el-border-color-light));
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--el-color-primary) 8%, var(--el-fill-color-light));
+
+    .upscaleInfo {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+
+      .gridBadge {
+        flex-shrink: 0;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: color-mix(in srgb, var(--el-color-primary) 16%, transparent);
+        color: var(--el-color-primary);
+        font-size: 11px;
+        font-weight: 600;
+      }
+
+      .upscaleLabel {
+        flex-shrink: 0;
+        color: var(--el-text-color-primary);
+        font-size: 12px;
+        font-weight: 500;
+      }
+
+      .gridExpires {
+        overflow: hidden;
+        color: var(--el-text-color-secondary);
+        font-size: 12px;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+
+    .upscaleButtons {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+
+      .upscaleIndexButton {
+        min-width: 30px;
+        margin: 0;
+        padding: 4px 10px;
+      }
+    }
+  }
+
   .inpaintInfo { margin-bottom: 8px; }
   .promptFooter {
     display: flex;

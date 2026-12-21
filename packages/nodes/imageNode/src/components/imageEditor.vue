@@ -670,7 +670,7 @@ async function inpaintProgrammatic(options: {
     if (options.modelId && !chosen) throw new Error("指定的图片模型不可用");
     if (chosen) {
       modelKey = getNodeModelKey(chosen);
-      const sizes = chosen.imageSizes?.length ? chosen.imageSizes : ["2K"];
+      const sizes = chosen.imageSizes?.length ? chosen.imageSizes : (chosen.supportsGridUpscale ? ["1K"] : ["2K"]);
       const ratios = chosen.imageRatios?.length ? chosen.imageRatios : ["16:9"];
       if (!size || !sizes.includes(size)) size = sizes[0]!;
       if (!ratio || !ratios.includes(ratio)) {

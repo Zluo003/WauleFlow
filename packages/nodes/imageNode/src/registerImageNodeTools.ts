@@ -89,7 +89,7 @@ export function registerImageNodeTools(options: {
       : (findNodeModel(models, fallbackKey) ?? models[0]);
     if (input.modelId && !chosen) throw new Error("指定的图片模型不可用");
     if (!chosen) throw new Error("当前没有可用的图片模型，请先登录账号同步云端模型");
-    const sizes = chosen.imageSizes?.length ? chosen.imageSizes : ["2K"];
+    const sizes = chosen.imageSizes?.length ? chosen.imageSizes : (chosen.supportsGridUpscale ? ["1K"] : ["2K"]);
     const ratios = chosen.imageRatios?.length ? chosen.imageRatios : ["16:9"];
     let size = input.size ?? input.savedSize ?? (typeof node.data.size === "string" ? node.data.size : "");
     if (!size || !sizes.includes(size)) size = sizes.toSorted((left, right) => (Number.parseFloat(left) || Infinity) - (Number.parseFloat(right) || Infinity))[0]!;

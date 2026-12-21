@@ -101,7 +101,7 @@ async function generateProgrammatic(options?: {
     if (options?.modelId && !chosen) throw new Error("指定的图片模型不可用");
     if (chosen) {
       modelKey = getNodeModelKey(chosen);
-      const sizes = chosen.imageSizes?.length ? chosen.imageSizes : ["2K"];
+      const sizes = chosen.imageSizes?.length ? chosen.imageSizes : (chosen.supportsGridUpscale ? ["1K"] : ["2K"]);
       if (!size || !sizes.includes(size)) size = sizes[0]!;
     }
     const { nodeId, edgeId } = await createVariation({

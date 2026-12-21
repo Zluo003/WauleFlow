@@ -989,6 +989,7 @@ export class NewYingzoChannel extends LegacyChannel {
             ...(m.supportsReferenceOrder ? ["referenceOrder"] : []),
             ...(m.supportsRetake ? ["retake"] : []),
             ...(type === "video" && m.supportsDraftMode ? ["draftMode"] : []),
+            ...(type === "image" && m.supportsGridUpscale ? ["gridUpscale"] : []),
             ...(type === "audio" && m.scenarios?.length ? m.scenarios : []),
             ...(type === "audio" && m.supportsVoiceDesign ? ["voiceDesign"] : []),
           ],

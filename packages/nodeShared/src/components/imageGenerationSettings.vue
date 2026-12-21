@@ -8,10 +8,12 @@
       </el-button>
     </template>
     <div class="generationSettings nodrag nopan nowheel" @pointerdown.stop @mousedown.stop @dblclick.stop @keydown.stop @wheel.stop>
-      <div class="sectionLabel">分辨率</div>
-      <el-radio-group v-model="size" class="sizeOptions" :disabled="disabled" aria-label="图片分辨率">
-        <el-radio-button v-for="item in sizes" :key="item" :value="item">{{ item }}</el-radio-button>
-      </el-radio-group>
+      <template v-if="showSizeOptions">
+        <div class="sectionLabel">分辨率</div>
+        <el-radio-group v-model="size" class="sizeOptions" :disabled="disabled" aria-label="图片分辨率">
+          <el-radio-button v-for="item in sizes" :key="item" :value="item">{{ item }}</el-radio-button>
+        </el-radio-group>
+      </template>
       <div class="sectionLabel">比例</div>
       <div class="ratioOptions" role="group" aria-label="图片比例">
         <el-button
@@ -41,20 +43,30 @@ import { t } from "@wauleflow/i18n/vue";
 import type { NodeMediaModel } from "@wauleflow/nodes-scaffold/runtime";
 import modelForm from "./modelForm.vue";
 
-defineProps<{ sizes: string[]; ratios: string[]; model?: NodeMediaModel; disabled?: boolean }>();
+const props = defineProps<{ sizes: string[]; ratios: string[]; model?: NodeMediaModel; disabled?: boolean }>();
 const settingsVisible = ref(false);
 const size = defineModel<string>("size", { required: true });
 const ratio = defineModel<string>("ratio", { required: true });
 const other = defineModel<Record<string, unknown>>("other", { required: true });
 
+const showSizeOptions = computed(() => !props.model?.supportsGridUpscale && props.sizes.length > 1);
+
 const outputBadge = computed(() => {
+  if (props.model?.supportsGridUpscale) return "";
   if (other.value?.layer === true) return t`图层拆解`;
   const rawCount = Number(other.value?.n ?? other.value?.count);
   const count = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 1;
   return t`${count}张`;
 });
 
-const summaryLabel = computed(() => [formatRatio(ratio.value), size.value, outputBadge.value].filter(Boolean).join(" · "));
+const summaryLabel = computed(() => {
+  const sizeLabel = props.model?.supportsGridUpscale
+    ? ""
+    : showSizeOptions.value
+      ? size.value
+      : (props.sizes[0] ?? "");
+  return [formatRatio(ratio.value), sizeLabel, outputBadge.value].filter(Boolean).join(" · ");
+});
 
 function formatRatio(value: string) {
   const normalized = value.trim().toLowerCase();
