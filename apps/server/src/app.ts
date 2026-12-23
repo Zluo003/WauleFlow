@@ -13,6 +13,7 @@ import { languageRequest, setLocaleFallback, translateError, translateMessage } 
 import { detectLocale, normalizeLocale } from "@wauleflow/i18n";
 import type { ResolveModelRunner } from "@/types/localModels";
 import { configureModelRunners } from "@/utils/localModel/runners";
+import { setClientAppVersion } from "@/utils/auth/clientAttestation";
 
 export async function createApp({
   webRoot,
@@ -55,6 +56,7 @@ export async function createApp({
   if (dataDirectory && agentsRoot) await initializePlugins(resolve(dataDirectory, "agents"), agentsRoot);
   const app = express();
   app.locals.appVersion = appVersion;
+  setClientAppVersion(appVersion);
   // ACT: 内置身份取自当前发行包的目录，不依赖作者或安装记录；更新后的同名插件仍属于内置插件。
   app.locals.builtinPlugins = Object.fromEntries(await Promise.all(
     Object.entries({ tool: toolsRoot, node: nodesRoot, ext: extRoot, skill: skillsRoot, agent: agentsRoot }).map(async ([type, root]) => {

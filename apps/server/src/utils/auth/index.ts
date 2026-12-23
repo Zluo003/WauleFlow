@@ -3,6 +3,7 @@ import type { Request as ExpressRequest, Response as ExpressResponse } from "exp
 import conf from "@/utils/conf";
 import { getLocale } from "@/lib/i18n";
 import { loadEncryptedSession, saveEncryptedSession, type StoredAuthSession } from "./sessionCrypto";
+import { createClientAuthHeaders } from "./clientAttestation";
 
 export type { StoredAuthSession } from "./sessionCrypto";
 
@@ -234,6 +235,7 @@ export type CloudRequestOptions = {
   signal?: AbortSignal;
   timeoutMs?: number;
   authenticated?: boolean;
+  clientSigned?: boolean;
   query?: Record<string, string | number | boolean | undefined | null>;
 };
 
@@ -268,13 +270,34 @@ export async function fetchCloudRaw(path: string, options: CloudRequestOptions =
       headers.Authorization = `Bearer ${token}`;
     }
     let body: RequestInit["body"];
+    let signableBody: string | Uint8Array = "";
     if (options.body !== undefined) {
-      if (typeof options.body === "string" || options.body instanceof Uint8Array || options.body instanceof ArrayBuffer) {
+      if (typeof options.body === "string") {
+        body = options.body;
+        signableBody = options.body;
+      } else if (options.body instanceof Uint8Array) {
         body = options.body as RequestInit["body"];
+        signableBody = options.body;
+      } else if (options.body instanceof ArrayBuffer) {
+        body = options.body;
+        signableBody = new Uint8Array(options.body);
       } else {
         headers["Content-Type"] = headers["Content-Type"] || "application/json";
-        body = JSON.stringify(options.body);
+        const serialized = JSON.stringify(options.body);
+        body = serialized;
+        signableBody = serialized;
       }
+    }
+    if (options.clientSigned) {
+      const parsedUrl = new URL(url);
+      const clientHeaders = await createClientAuthHeaders(
+        getCloudApiBaseUrl(),
+        method,
+        parsedUrl.pathname,
+        signableBody,
+        options.signal,
+      );
+      Object.assign(headers, clientHeaders);
     }
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;

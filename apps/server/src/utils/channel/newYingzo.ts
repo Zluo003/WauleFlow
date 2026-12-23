@@ -448,6 +448,7 @@ export class NewYingzoChannel extends LegacyChannel {
     const raw = await fetchCloudJson<RawRecord>("/api/v1/auth/send-verify-code", {
       method: "POST",
       authenticated: false,
+      clientSigned: true,
       body: {
         email: params.email.trim(),
         scene: params.scene ?? "register",
@@ -465,6 +466,7 @@ export class NewYingzoChannel extends LegacyChannel {
     const raw = await fetchCloudJson<RawRecord>("/api/v1/auth/register", {
       method: "POST",
       authenticated: false,
+      clientSigned: true,
       body: {
         email: params.email.trim(),
         password: params.password,
@@ -487,6 +489,7 @@ export class NewYingzoChannel extends LegacyChannel {
     const raw = await fetchCloudJson<RawRecord>("/api/v1/auth/login", {
       method: "POST",
       authenticated: false,
+      clientSigned: true,
       body: {
         email: params.email.trim(),
         password: params.password,
@@ -509,6 +512,7 @@ export class NewYingzoChannel extends LegacyChannel {
     const raw = await fetchCloudJson<RawRecord>("/api/v1/auth/login/2fa", {
       method: "POST",
       authenticated: false,
+      clientSigned: true,
       body: {
         temp_token: params.tempToken,
         totp_code: params.totpCode.trim(),
@@ -541,6 +545,7 @@ export class NewYingzoChannel extends LegacyChannel {
     const raw = await fetchCloudJson<RawRecord>("/api/v1/auth/forgot-password", {
       method: "POST",
       authenticated: false,
+      clientSigned: true,
       body: {
         email: params.email.trim(),
         ...buildCaptchaBody(params),
@@ -555,6 +560,7 @@ export class NewYingzoChannel extends LegacyChannel {
       const raw = await fetchCloudJson<RawRecord>("/api/v1/auth/reset-password-by-code", {
         method: "POST",
         authenticated: false,
+        clientSigned: true,
         body: {
           email: params.email.trim(),
           verify_code: params.verifyCode.trim(),
@@ -567,6 +573,7 @@ export class NewYingzoChannel extends LegacyChannel {
     const raw = await fetchCloudJson<RawRecord>("/api/v1/auth/reset-password", {
       method: "POST",
       authenticated: false,
+      clientSigned: true,
       body: {
         email: params.email.trim(),
         token: params.token?.trim() || "",
