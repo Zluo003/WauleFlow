@@ -216,7 +216,7 @@ const mediaRequestBaseFields = {
   prompt: z.string().trim().max(100000).optional().describe("生成提示词（midjourney-v9 首轮提示词中的 --* 命令行参数会被云端网关自动过滤；二阶段选图 4K 放大 other.action='upscale' 时允许留空）"),
   ratio: z.string().optional().describe("画面比例，例如 16:9、9:16、1:1、adaptive（muse-image-2.0 支持 7 种常用比例且不含 21:9；当视频模型 frameModeOmitsRatio 为 true 如 muse-video-2.0 且传入首尾帧时无需传递，发往网关时自动省略）"),
   size: z.string().trim().min(1).max(64).optional().describe("图片尺寸档位（如 1K/2K/4K 或具体宽高，依模型而定；midjourney-v9 首轮为 1K 四宫格，muse-image-2.0 仅支持 2K）"),
-  resolution: z.string().trim().min(1).max(64).optional().describe("视频分辨率（如 720p/1080p）"),
+  resolution: z.string().trim().min(1).max(64).optional().describe("视频分辨率（如 480p/720p/1080p/4k，具体支持档位以 listModels 返回的 durationResolutionMap 为准）"),
   duration: z.number().finite().positive().max(3600).optional().describe("视频时长（秒），具体支持范围以 listModels 返回的 durationResolutionMap 为准（如 muse-video-2.0 支持 4～30 秒整数）"),
   mode: z.union([z.string(), z.array(z.string()).min(1).max(3)]).optional().describe("视频参考模式"),
   images: z.array(mediaRefImage).max(64).optional().describe("工作区参考图数组（图片生成、视频生成及音频 seed-audio-1.5 多模态配音均支持；muse-video-2.0 最多 20 张且与首尾帧互斥；seed-audio-1.5 最多 1 张且与音视频互斥）"),

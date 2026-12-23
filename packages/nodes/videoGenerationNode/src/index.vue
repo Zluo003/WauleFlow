@@ -564,6 +564,12 @@ function getResolutions(choice: NodeMediaModel, duration?: number) {
     .sort((left, right) => resolutionRank(left) - resolutionRank(right));
 }
 
+function matchResolutionOption(resolutions: string[], value: string | undefined) {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return resolutions.find(item => item.toLowerCase() === normalized);
+}
+
 function selectRatio(ratios: string[], current: string) {
   if (ratios.includes(current)) return current;
   return ratios.includes("9:16") ? "9:16" : ratios[0] ?? "";
@@ -602,7 +608,10 @@ watch([selectedModel, selectedMode, () => data.value.duration, () => data.value.
   if (data.value.retake) data.value.duration = requestDuration(clipLength.value, choice) ?? durations[0];
   else if (!durations.includes(data.value.duration!)) data.value.duration = durations.includes(5) ? 5 : durations[0];
   const resolutions = getResolutions(choice, data.value.duration);
-  if (!resolutions.includes(data.value.resolution)) {
+  const currentResolution = matchResolutionOption(resolutions, data.value.resolution);
+  if (currentResolution) {
+    if (data.value.resolution !== currentResolution) data.value.resolution = currentResolution;
+  } else {
     data.value.resolution = choice.supportsDraftMode && resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? "";
   }
   if (!omitRatioInFrameMode.value) {
@@ -1070,10 +1079,12 @@ async function applyVideoConfig(args: VideoConfigPatch, signal: AbortSignal | un
   await loadModels();
   signal?.throwIfAborted();
   if (generating.value || deleting.value) throw new Error("节点正在生成或删除，请稍后修改配置");
-  if (args.resolution !== undefined && args.size !== undefined && args.resolution !== args.size) {
+  const rawResolution = args.resolution?.trim();
+  const rawSize = args.size?.trim();
+  if (rawResolution !== undefined && rawSize !== undefined && rawResolution.toLowerCase() !== rawSize.toLowerCase()) {
     throw new Error("resolution 与 size 均为分辨率参数，同时传入时值必须一致");
   }
-  const targetResolution = args.resolution ?? args.size;
+  const requestedResolution = rawResolution ?? rawSize;
   const choice = args.modelId === undefined
     ? (selectedModel.value ?? (allowFallbackModel ? (modelGroups.value[0]?.models[0] ?? models.value[0]) : undefined))
     : findNodeModel(models.value, { providerId: args.providerId ?? "", modelId: args.modelId });
@@ -1088,17 +1099,18 @@ async function applyVideoConfig(args: VideoConfigPatch, signal: AbortSignal | un
     if (!choice.supportsDraftMode) throw new Error("当前模型不支持样片模式（draft）");
     delete rawOtherUpdates.draft;
   }
-  if (targetResolution !== undefined && !resolutions.includes(targetResolution)) throw new Error(`当前时长不支持分辨率 ${targetResolution}，可选：${resolutions.join("、")}`);
+  const matchedResolution = requestedResolution === undefined ? undefined : matchResolutionOption(resolutions, requestedResolution);
+  if (requestedResolution !== undefined && !matchedResolution) throw new Error(`当前时长不支持分辨率 ${requestedResolution}，可选：${resolutions.join("、")}`);
+  const currentResolution = matchResolutionOption(resolutions, data.value.resolution);
   const fallbackResolution = choice.supportsDraftMode
     ? (requestedDraft === true && resolutions.includes("480p")
       ? "480p"
       : requestedDraft === false && resolutions.includes("1080p")
         ? "1080p"
-        : resolutions.includes(data.value.resolution)
-          ? data.value.resolution
-          : resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? "")
-    : (resolutions.includes(data.value.resolution) ? data.value.resolution : resolutions[0] ?? "");
-  const resolutionValue = targetResolution ?? fallbackResolution;
+        : currentResolution
+          ?? (resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? ""))
+    : (currentResolution ?? resolutions[0] ?? "");
+  const resolutionValue = matchedResolution ?? fallbackResolution;
   if (choice.supportsDraftMode && requestedDraft === true && resolutionValue !== "480p") {
     throw new Error("样片模式（draft=true）仅支持 480p 分辨率");
   }
@@ -1199,7 +1211,7 @@ nodeTools.register({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     duration: z.number().positive().optional(),
-    resolution: z.string().min(1).optional(),
+    resolution: z.string().trim().min(1).optional(),
     ratio: z.string().optional(),
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
     other: z.record(z.string(), z.json()).optional(),
@@ -1248,8 +1260,8 @@ nodeTools.register({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     duration: z.number().positive().optional(),
-    resolution: z.string().min(1).optional(),
-    size: z.string().min(1).optional(),
+    resolution: z.string().trim().min(1).optional(),
+    size: z.string().trim().min(1).optional(),
     ratio: z.string().optional(),
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
     other: z.record(z.string(), z.json()).optional(),

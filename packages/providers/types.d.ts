@@ -166,7 +166,7 @@ interface VideoRequest extends MediaRequest {
   duration?: number;
   /** 本次所选的比例字符串，如 "21:9"，取值来自模型在当前时长和分辨率下支持的选项。 */
   ratio?: string;
-  /** 分辨率档位，如 720p、1080p。 */
+  /** 分辨率档位，如 480p、720p、1080p、4k。 */
   resolution?: string;
   generateAudio?: boolean;
   watermark?: boolean;
