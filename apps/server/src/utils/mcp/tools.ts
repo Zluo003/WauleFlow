@@ -2,10 +2,9 @@ import { resolveRequestLocale, runWithLocale, t } from "@/lib/i18n";
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
-import { mkdir, readdir, readFile, realpath, rmdir, stat } from "@wauleflow/file";
+import { mkdir, readdir, readFile, realpath, stat } from "@wauleflow/file";
 import { z } from "zod";
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { ProviderTaskData } from "@wauleflow/providers";
 import type { CanvasContext } from "@wauleflow/tools-scaffold/runtime";
 import { canvasOperations } from "@wauleflow/tool-canvas/runtime";
 import type { McpTool, McpToolContext } from "@wauleflow/mcp";
@@ -13,20 +12,12 @@ import { createAgentToolContext, createAgentTools, sanitizeToolArguments, unwrap
 import { createSkillContext } from "@/agent/skills";
 import { run as runAgent } from "@/agent";
 import conf from "@/utils/conf";
-import { listAiModels } from "@/utils/ai";
-import { fetchCloudJson, getValidAccessToken } from "@/utils/auth";
 import { browserRuntime } from "@/utils/browser";
-import { processWorkspaceAudio } from "@/utils/localModel/audio/separation";
-import { processWorkspaceImage } from "@/utils/localModel/image/upscale";
-import { processWorkspaceVideo } from "@/utils/localModel/video/processing";
-import { generateMedia, getMediaPrice, listMediaModels } from "@/utils/media/generation";
-import { audioGenerationSchema, audioPriceSchema, imageGenerationSchema, imagePriceSchema, videoGenerationSchema } from "@/utils/media/schemas";
-import { cancel as cancelMediaTasks, start as startMediaTask, status as getMediaTasksStatus } from "@/utils/media/tasks";
+import { sharedMediaToolSpecs } from "@/utils/media/agentTools";
 import { callControl, getConnection, listConnections } from "@/utils/mcp/control";
 import { appOperations, runAppOperation } from "@/utils/mcp/operations";
 import { listNodeServerTools, loadNodeServerTool } from "@/utils/plugins/nodes";
 import { listTools, loadTool, validateToolConfig } from "@/utils/plugins/tools";
-import { uploadFileToOss } from "@/utils/storage/ossDirect";
 import { isWithin, lockWorkspaceFiles, mkdirWorkspaceDirectory, protectWorkspaceRoot, removeWorkspaceFile, renameWorkspaceFile, resolveWorkspacePath, writeWorkspaceFile } from "@/utils/workspace/files";
 import { getRuntimePlatform } from "@/lib/platform";
 import { thinkingLevels } from "@/lib/modelReasoning";
@@ -201,114 +192,6 @@ const uiDescriptions: Record<keyof typeof uiSchemas, string> = {
   updateSettings: "合并保存指定顶层设置项，同时更新页面；不修改 mcp 凭证与 stores 项目列表，嵌套设置应先读取再合并。",
 };
 
-const mediaRefImage = z.strictObject({ path: z.string().min(1).max(2048), mimeType: z.string().regex(/^image\/[a-z0-9.+-]+$/i) });
-const mediaRefVideo = z.strictObject({ path: z.string().min(1).max(2048), mimeType: z.string().regex(/^video\/[a-z0-9.+-]+$/i) });
-const mediaRefAudio = z.strictObject({ path: z.string().min(1).max(2048), mimeType: z.string().regex(/^audio\/[a-z0-9.+-]+$/i) });
-const mediaReferenceOrder = z.array(z.union([
-  z.strictObject({ type: z.enum(["image", "video", "audio"]), index: z.number().int().min(0).max(63) }),
-  z.strictObject({ type: z.enum(["firstFrame", "lastFrame", "text"]) }),
-])).max(256);
-
-const mediaRequestBaseFields = {
-  mediaType: z.enum(["image", "video", "audio"]).describe("媒体类型：image、video 或 audio"),
-  providerId: z.string().regex(/^[a-z][a-zA-Z0-9]{0,95}$/).describe("模型所属 providerId，来自 listModels"),
-  modelId: z.string().trim().min(1).max(256).describe("模型 ID，来自 listModels"),
-  prompt: z.string().trim().max(100000).optional().describe("生成提示词（midjourney-v9 首轮 --* 参数自动过滤、二阶段选图 4K 放大允许留空；suno-v6/suno-v6.1 灵感模式为音乐描述≤3000字，自定义歌曲模式为歌词≤5000字，自定义纯音乐 custom=true 且 instrumental=true 时允许留空）"),
-  ratio: z.string().optional().describe("画面比例，例如 16:9、9:16、1:1、adaptive（muse-image-2.0 支持 7 种常用比例且不含 21:9；当视频模型 frameModeOmitsRatio 为 true 如 muse-video-2.0 且传入首尾帧时无需传递，发往网关时自动省略）"),
-  size: z.string().trim().min(1).max(64).optional().describe("图片尺寸档位（如 1K/2K/4K 或具体宽高，依模型而定；midjourney-v9 首轮为 1K 四宫格，muse-image-2.0 仅支持 2K）"),
-  resolution: z.string().trim().min(1).max(64).optional().describe("视频分辨率（如 480p/720p/1080p/4k，具体支持档位以 listModels 返回的 durationResolutionMap 为准）"),
-  duration: z.number().finite().positive().max(3600).optional().describe("视频时长（秒），具体支持范围以 listModels 返回的 durationResolutionMap 为准（如 muse-video-2.0 支持 4～30 秒整数）"),
-  mode: z.union([z.string(), z.array(z.string()).min(1).max(3)]).optional().describe("视频参考模式"),
-  images: z.array(mediaRefImage).max(64).optional().describe("工作区参考图数组（图片生成、视频生成及音频 seed-audio-1.5 多模态配音均支持；muse-video-2.0 最多 20 张且与首尾帧互斥；seed-audio-1.5 最多 1 张且与音视频互斥）"),
-  videos: z.array(mediaRefVideo).max(64).optional().describe("工作区参考视频数组（视频生成及音频 seed-audio-1.5 多模态视频配音均支持；muse-video-2.0 最多 5 段且与首尾帧互斥；seed-audio-1.5 最多 1 条且与参考图互斥）"),
-  audios: z.array(mediaRefAudio).max(64).optional().describe("工作区参考音频数组（视频生成及音频 seed-audio-1.5 多模态配音/音色设计均支持；muse-video-2.0 最多 5 段且与首尾帧互斥；seed-audio-1.5 最多 6 条且与参考图互斥）"),
-  firstFrame: mediaRefImage.optional().describe("视频首帧参考图（muse-video-2.0 传入首尾帧时与参考素材互斥，且自动省略 ratio）"),
-  lastFrame: mediaRefImage.optional().describe("视频尾帧参考图（使用尾帧须同时传入首帧；muse-video-2.0 传入首尾帧时与参考素材互斥，且自动省略 ratio）"),
-  referenceOrder: mediaReferenceOrder.optional().describe("提示词引用标记与素材的对应顺序"),
-  voice: z.string().trim().min(1).max(256).optional().describe("音频音色 ID（可从 listModels(kind='audio') 的 voices[].voice 选取；seed-audio-1.5 的 text-reading 必填，omni-dubbing 可选）"),
-  speed: z.number().finite().positive().optional().describe("音频语速"),
-  volume: z.number().finite().optional().describe("音频音量"),
-  pitch: z.number().finite().optional().describe("音频音调"),
-  language: z.string().trim().min(1).max(64).optional().describe("音频语种"),
-  format: z.string().trim().min(1).max(64).optional().describe("音频输出格式"),
-  sampleRate: z.number().int().positive().optional().describe("音频采样率"),
-  other: z.record(z.string(), z.json()).optional().describe("模型扩展参数（midjourney-v9 选图放大：{ action: 'upscale', source_task_id, upscale_index: 1..4 }；seed-audio-1.5：scenario / voiceDesign；suno-v6/suno-v6.1：{ custom?, instrumental?, style?, title?, negative_tags?, vocal_gender?: 'Male'|'Female', duration?: 10..360 }，仅支持 V6/V6.1，不传 max_mode/persona_id/custom_model_id）"),
-};
-
-const listModelsSchema = z.strictObject({
-  kind: z.enum(["all", "text", "media", "image", "video", "audio"]).default("all").describe("查询的模型类别，默认 all"),
-  fresh: z.boolean().default(false).describe("是否强制跳过缓存向云端刷新模型目录"),
-});
-
-const mediaPriceSchema = z.strictObject({
-  ...mediaRequestBaseFields,
-  videoDurations: z.array(z.number().finite().positive().max(3600)).max(64).optional().describe("参考视频时长列表（秒），与 videos 一一对应"),
-  fresh: z.boolean().default(false).describe("是否强制刷新云端报价"),
-});
-
-const generateMediaSchema = z.strictObject({
-  ...mediaRequestBaseFields,
-  outputDirectory: z.string().min(1).max(2048).optional().describe("工作区内输出目录相对路径，默认 assets/generated"),
-  async: z.boolean().default(false).describe("设为 true 时启动持久化异步任务并立即返回 taskId，随后通过 mediaTask 查询进度或取消"),
-  taskId: z.uuid().optional().describe("可选自定义任务 UUID；提供后以异步任务模式启动"),
-});
-
-const mediaTaskSchema = z.strictObject({
-  action: z.enum(["status", "cancel"]).describe("status 查询/恢复任务状态；cancel 取消任务"),
-  taskIds: z.array(z.uuid()).min(1).max(100).describe("要查询或取消的任务 UUID 列表"),
-  resume: z.boolean().default(false).describe("仅 status 时有效：是否自动恢复因重启中断的任务"),
-});
-
-const transcribeAudioSchema = z.strictObject({
-  path: z.string().min(1).max(2048).describe("工作区音频文件相对路径"),
-  mimeType: z.string().max(128).optional().describe("音频 MIME 类型，默认 audio/mpeg"),
-  model: z.string().trim().min(1).max(256).optional().describe("可选指定转写模型"),
-  language: z.string().max(64).optional().describe("可选语言提示（如 zh、en）"),
-  prompt: z.string().max(4000).optional().describe("可选词表或上下文提示词"),
-  responseFormat: z.enum(["json", "text", "srt", "vtt", "verbose_json"]).optional().describe("输出格式，默认由服务端决定"),
-});
-
-const percentAreaFields = {
-  x: z.number().min(0).lt(100),
-  y: z.number().min(0).lt(100),
-  width: z.number().min(0.01).max(100),
-  height: z.number().min(0.01).max(100),
-};
-const localImageOptionsSchema = z.discriminatedUnion("operation", [
-  z.strictObject({ operation: z.literal("upscale"), scale: z.union([z.literal(2), z.literal(3), z.literal(4)]) }),
-  z.strictObject({ operation: z.literal("normalMap"), convention: z.enum(["openGl", "directX"]), strength: z.number().min(0.1).max(2) }),
-  z.strictObject({ operation: z.literal("lineArt"), ink: z.enum(["black", "white"]) }),
-  z.strictObject({ operation: z.literal("animeMask"), part: z.int().min(0).max(6) }),
-  z.strictObject({ operation: z.literal("handPose") }),
-]);
-const localVideoOptionsSchema = z.discriminatedUnion("operation", [
-  z.strictObject({ operation: z.literal("portraitMatting"), outputMode: z.enum(["transparent", "mask"]) }),
-  z.strictObject({ operation: z.literal("restoreSubtitles"), ...percentAreaFields }),
-  z.strictObject({ operation: z.literal("readSubtitles"), ...percentAreaFields }),
-  z.strictObject({ operation: z.literal("trackTarget"), ...percentAreaFields }),
-  z.strictObject({ operation: z.literal("repairBadFrame"), time: z.number().min(0).max(86400) }),
-  z.strictObject({ operation: z.literal("upscale"), scale: z.union([z.literal(2), z.literal(3), z.literal(4)]) }),
-  z.strictObject({ operation: z.literal("interpolate"), factor: z.union([z.literal(2), z.literal(4)]) }),
-  z.strictObject({ operation: z.literal("reframe"), aspect: z.enum(["portrait", "square", "fourFive"]), smooth: z.int().min(0).max(100) }),
-  z.strictObject({ operation: z.literal("blurBackground"), radius: z.int().min(2).max(48) }),
-]);
-const localAudioPcmSchema = z.strictObject({
-  sampleRate: z.int().min(1).max(384000),
-  channels: z.int().min(1).max(32),
-  format: z.enum(["u8", "s16le", "s24le", "s32le", "f32le", "s16be", "s24be", "s32be", "f32be"]),
-}).optional();
-const localAudioOptionsSchema = z.discriminatedUnion("operation", [
-  z.strictObject({ operation: z.literal("separateVocals"), pcm: localAudioPcmSchema }),
-  z.strictObject({ operation: z.literal("denoiseSpeech"), pcm: localAudioPcmSchema }),
-  z.strictObject({ operation: z.literal("tightenSpeech"), pauseMs: z.int().min(200).max(2500), pcm: localAudioPcmSchema }),
-  z.strictObject({ operation: z.literal("transcribe"), language: z.enum(["auto", "zh", "en", "ja", "ko"]), pcm: localAudioPcmSchema }),
-]);
-const processLocalMediaSchema = z.discriminatedUnion("mediaType", [
-  z.strictObject({ mediaType: z.literal("image"), source: z.string().min(1).max(2048), options: localImageOptionsSchema }),
-  z.strictObject({ mediaType: z.literal("video"), source: z.string().min(1).max(2048), options: localVideoOptionsSchema }),
-  z.strictObject({ mediaType: z.literal("audio"), source: z.string().min(1).max(2048), options: localAudioOptionsSchema }),
-]);
-
 export function redactSecrets(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactSecrets);
   if (!value || typeof value !== "object") return value;
@@ -421,37 +304,6 @@ function buildExtensionContext(directory: string | undefined, signal: AbortSigna
   }) as unknown as ExtensionContext;
 }
 
-function isEmptyCrossMediaPlaceholder(value: unknown): boolean {
-  if (value === undefined || value === null || value === false || value === 0) return true;
-  if (typeof value === "string") return !value.trim();
-  if (Array.isArray(value)) return value.every(isEmptyCrossMediaPlaceholder);
-  if (isPlainObject(value)) return Object.values(value).every(isEmptyCrossMediaPlaceholder);
-  return false;
-}
-
-function prepareMediaRequest(rawRequest: Record<string, unknown>, targetSchema: z.ZodType) {
-  const jsonSchema = z.toJSONSchema(targetSchema, { io: "input" }) as { properties?: Record<string, unknown> };
-  const allowedKeys = new Set(Object.keys(jsonSchema.properties ?? {}));
-  const cleaned: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(rawRequest)) {
-    if (!allowedKeys.has(key)) {
-      if (isEmptyCrossMediaPlaceholder(value)) continue;
-      // 非空实质跨媒体参数必须保留，交由严格 schema 明确拒绝。
-      cleaned[key] = value;
-      continue;
-    }
-    if (key !== "prompt") {
-      if (value === undefined || value === null) continue;
-      if (typeof value === "string" && !value.trim()) continue;
-      if (Array.isArray(value) && value.length === 0) continue;
-      if (isPlainObject(value) && Object.keys(value).length === 0) continue;
-    }
-    cleaned[key] = value;
-  }
-  if (cleaned.prompt === undefined) cleaned.prompt = "";
-  return sanitizeToolArguments(cleaned, jsonSchema);
-}
-
 export async function getMcpTools(): Promise<McpTool[]> {
   const authorizationSignal = authorizationController.signal;
   let pluginError: string | undefined;
@@ -503,8 +355,8 @@ export async function getMcpTools(): Promise<McpTool[]> {
   }
 
   const canvasStub: CanvasContext = { id: "mcp", tools: [], async call() { throw new Error("尚未绑定画布"); } };
-  // ACT: 插件损坏时仍保留应用管理工具，允许读取错误并修复插件。
-  const definitions = await createAgentTools(dirname(conf.path), canvasStub, undefined, false).catch(error => {
+  // ACT: 插件损坏时仍保留应用管理工具，允许读取错误并修复插件；内置全局媒体工具由下方 sharedMediaToolSpecs 统一通过 wrapTool 暴露，避免重名。
+  const definitions = await createAgentTools(dirname(conf.path), canvasStub, undefined, false, false).catch(error => {
     pluginError = error instanceof Error ? error.message : String(error);
     return [];
   });
@@ -573,7 +425,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
           tools: connection.state.tools,
           call: (request, callSignal) => callControl(connection.id, request.name, request.args, callSignal ?? signal, directory, canvasId),
         } : undefined;
-        const current = (await createAgentTools(directory!, canvas, undefined, false)).find(tool => tool.name === definition.name);
+        const current = (await createAgentTools(directory!, canvas, undefined, false, false)).find(tool => tool.name === definition.name);
         if (!current) throw new Error("工具已禁用，或所需 WauleFlow 页面未连接，请重新读取工具列表");
         if (definition.name === "browser" && directory) sessionState.browserCwds.add(directory);
         const prepared = current.prepareArguments ? current.prepareArguments(args) : args;
@@ -652,179 +504,20 @@ export async function getMcpTools(): Promise<McpTool[]> {
     },
   ));
 
-  tools.push(wrapTool(
-    "listModels",
-    "查询 WauleFlow 当前登录账号在云端网关下可用的语言/文本模型（供 runAgent）与图片/视频/音频媒体模型（供 generateMedia/getMediaPrice 及画布生成节点），返回 providerId、modelId、支持的比例/分辨率/时长、supportsGridUpscale（如 midjourney-v9）、muse-image-2.0、frameModeOmitsRatio、音频能力（suno-v6/suno-v6.1 的 supportsMusicGeneration/musicLimits；seed-audio-1.5 的 scenarios/supportsVoiceDesign/scenarioLimits/voices）及价格摘要。无需工作区或前端页面。",
-    z.toJSONSchema(listModelsSchema, { io: "input" }),
-    async input => {
-      const { kind, fresh } = listModelsSchema.parse(input);
-      const wantText = kind === "all" || kind === "text";
-      const wantMedia = kind !== "text";
-      const [textModels, allMedia] = await Promise.all([
-        wantText ? listAiModels({ fresh }) : Promise.resolve(undefined),
-        wantMedia ? listMediaModels({ fresh }) : Promise.resolve(undefined),
-      ]);
-      const mediaModels = allMedia && (kind === "image" || kind === "video" || kind === "audio")
-        ? allMedia.filter(model => model.type === kind)
-        : allMedia;
-      return {
-        ...(textModels !== undefined ? { textModels } : {}),
-        ...(mediaModels !== undefined ? { mediaModels } : {}),
-      };
-    },
-  ));
-
-  tools.push(wrapTool(
-    "getMediaPrice",
-    "按图片、视频或音频模型及参数向云端网关查询预估生成费用（支持 midjourney-v9 首轮四宫格与二阶段 other: { action: 'upscale', source_task_id, upscale_index } 4K 放大询价）。若参数包含工作区参考素材（images/videos/audios/firstFrame/lastFrame），须提供工作区目录或打开项目；纯文本或放大询价无需工作区。",
-    z.toJSONSchema(mediaPriceSchema, { io: "input" }),
-    async (input, target, signal) => {
-      const { mediaType, fresh, videoDurations, ...rawRequest } = mediaPriceSchema.parse(input);
-      const schema = mediaType === "image"
-        ? imagePriceSchema
-        : mediaType === "audio"
-          ? audioPriceSchema
-          : videoGenerationSchema.extend({ prompt: z.string().trim().max(100000) });
-      const parsed = schema.parse(prepareMediaRequest(rawRequest, schema));
-      const hasWorkspaceRefs = Boolean(
-        ("images" in parsed && parsed.images?.length)
-        || ("videos" in parsed && parsed.videos?.length)
-        || ("audios" in parsed && parsed.audios?.length)
-        || ("firstFrame" in parsed && parsed.firstFrame)
-        || ("lastFrame" in parsed && parsed.lastFrame),
-      );
-      const { directory } = await resolveTarget(target, hasWorkspaceRefs);
-      return getMediaPrice(directory, mediaType, parsed, signal, fresh, videoDurations?.length ? videoDurations : undefined);
-    },
-  ));
-
-  tools.push(wrapTool(
-    "generateMedia",
-    "直接通过 WauleFlow 云端网关生成图片、视频或音频并保存到工作区（默认 assets/generated），无需打开画布界面。先用 listModels 查询有效 providerId/modelId 与规格：含 midjourney-v9（首轮 1K 四宫格，同步返回 remoteTaskId 与 midjourney；二阶段 4K 放大传 other: { action: 'upscale', source_task_id, upscale_index: 1..4 }）、muse-image-2.0（仅 2K、7 种比例不含 21:9）、muse-video-2.0（仅 720p、4～30s）、seed-audio-1.5（text-reading 必填 voice 且 ≤300 字；omni-dubbing 多模态配音与音色设计 ≤10,000 字），以及 suno-v6/suno-v6.1（音乐与歌曲生成，按次计费，不传参考图/音/视频：灵感模式 custom=false 填 prompt≤3000 字配 instrumental；自定义模式 custom=true 必填 style≤1000 字、可选 title≤80/negative_tags≤1000/duration 10–360，非纯音乐必填歌词 prompt≤5000 字并可选 vocal_gender，自定义纯音乐 instrumental=true 允许空 prompt，单次按实际返回多首曲目并透出脱敏 music.tracks）。支持同步等待或传 async: true / taskId 启动持久化异步任务（由 mediaTask 查询或取消）。",
-    z.toJSONSchema(generateMediaSchema, { io: "input" }),
-    async (input, target, signal) => {
-      const { mediaType, async: isAsync, taskId: providedTaskId, ...rawRequest } = generateMediaSchema.parse(input);
-      const schema = mediaType === "image" ? imageGenerationSchema : mediaType === "video" ? videoGenerationSchema : audioGenerationSchema;
-      const parsed = schema.parse(prepareMediaRequest(rawRequest, schema));
-      const { directory } = await resolveTarget(target, true);
-      if (isAsync || providedTaskId) {
-        const taskId = providedTaskId ?? randomUUID();
-        await startMediaTask(directory!, taskId, mediaType, parsed);
-        return { taskId, mediaType, state: "running" };
-      }
-      let providerData: ProviderTaskData | undefined;
-      const files = await generateMedia(directory!, mediaType, parsed, signal, undefined, data => { providerData = data; });
-      const remoteTaskId = typeof providerData?.remoteTaskId === "string" ? providerData.remoteTaskId.trim() : "";
-      const midjourney = providerData?.midjourney && typeof providerData.midjourney === "object" && !Array.isArray(providerData.midjourney)
-        ? providerData.midjourney
-        : undefined;
-      const music = providerData?.music && typeof providerData.music === "object" && !Array.isArray(providerData.music)
-        ? providerData.music
-        : undefined;
-      return {
-        mediaType,
-        files,
-        ...(remoteTaskId ? { remoteTaskId } : {}),
-        ...(midjourney ? { midjourney } : {}),
-        ...(music ? { music } : {}),
-      };
-    },
-  ));
-
-  tools.push(wrapTool(
-    "mediaTask",
-    "查询、恢复或取消目标工作区内的持久化异步媒体生成任务（适用于 generateMedia(async: true) 或画布生成节点启动的任务）；status 返回进度、结果及脱敏 providerData（含 midjourney-v9 的 remoteTaskId/midjourney 及 suno-v6/suno-v6.1 的 music.tracks 元数据）。",
-    z.toJSONSchema(mediaTaskSchema, { io: "input" }),
-    async (input, target) => {
-      const { action, taskIds, resume } = mediaTaskSchema.parse(input);
-      const { directory } = await resolveTarget(target, true);
-      if (action === "cancel") {
-        await cancelMediaTasks(directory!, taskIds);
-        return { cancelled: true, taskIds };
-      }
-      return getMediaTasksStatus(directory!, taskIds, resume);
-    },
-  ));
-
-  tools.push(wrapTool(
-    "transcribeAudio",
-    "将工作区内的音频文件通过 WauleFlow 云端语音识别服务转写为文本或字幕（支持 json/text/srt/vtt/verbose_json），无需打开画布界面。若需本地离线转写，可使用 processLocalMedia(mediaType='audio', options={operation:'transcribe'})。",
-    z.toJSONSchema(transcribeAudioSchema, { io: "input" }),
-    async (input, target, signal) => {
-      const args = transcribeAudioSchema.parse(input);
-      await getValidAccessToken({ signal });
-      const { directory } = await resolveTarget(target, true);
-      const resolved = await resolveWorkspacePath(directory!, args.path);
-      const uploaded = await uploadFileToOss({
-        filePath: resolved.path,
-        purpose: "input",
-        mimeType: args.mimeType || "audio/mpeg",
+  for (const spec of sharedMediaToolSpecs) {
+    const description = spec.name === "processLocalMedia"
+      ? `${spec.description}可先用 appOperation(getLocalModelsStatus) 检查模型就绪状态。`
+      : spec.description;
+    tools.push(wrapTool(
+      spec.name,
+      description,
+      z.toJSONSchema(spec.mcpSchema ?? spec.schema, { io: "input" }),
+      (input, target, signal) => spec.execute(input, {
+        resolveDirectory: async required => (await resolveTarget(target, required)).directory,
         signal,
-      });
-      return fetchCloudJson<unknown>("/v1/audio/transcriptions", {
-        method: "POST",
-        authenticated: true,
-        body: {
-          input_object_key: uploaded.objectKey,
-          ...(args.model ? { model: args.model } : {}),
-          ...(args.language ? { language: args.language } : {}),
-          ...(args.prompt ? { prompt: args.prompt } : {}),
-          ...(args.responseFormat ? { response_format: args.responseFormat } : {}),
-        },
-        timeoutMs: 120000,
-        signal,
-      });
-    },
-  ));
-
-  tools.push(wrapTool(
-    "processLocalMedia",
-    "直接对工作区内的图片、视频或音频运行 WauleFlow 本机 AI 媒体模型工具箱，无需打开画布界面。图片支持 upscale/normalMap/lineArt/animeMask/handPose；视频支持 portraitMatting/restoreSubtitles/readSubtitles/trackTarget/repairBadFrame/upscale/interpolate/reframe/blurBackground；音频支持 separateVocals/denoiseSpeech/tightenSpeech/transcribe。结果自动保存在工作区 assets/<uuid>/ 下并返回相对路径。可先用 appOperation(getLocalModelsStatus) 检查模型就绪状态。",
-    z.toJSONSchema(processLocalMediaSchema, { io: "input" }),
-    async (input, target, signal) => {
-      const args = processLocalMediaSchema.parse(input);
-      const { directory } = await resolveTarget(target, true);
-      const folderRel = `assets/${randomUUID()}`;
-      const folderResolved = await resolveWorkspacePath(directory!, folderRel, true);
-      await mkdirWorkspaceDirectory(folderResolved.path, true);
-      const noopProgress = () => {};
-      try {
-        if (args.mediaType === "image") {
-          const fileName = args.options.operation === "upscale" ? "realEsrgan.png" : `${args.options.operation}.png`;
-          const output = `${folderRel}/${fileName}`;
-          await processWorkspaceImage(directory!, args.source, output, args.options, noopProgress, signal);
-          return { mediaType: "image", operation: args.options.operation, output };
-        }
-        if (args.mediaType === "video") {
-          const fileName = args.options.operation === "readSubtitles"
-            ? "result.vtt"
-            : args.options.operation === "portraitMatting" && args.options.outputMode === "transparent"
-              ? "result.webm"
-              : "result.mp4";
-          const output = `${folderRel}/${fileName}`;
-          await processWorkspaceVideo(directory!, args.source, output, args.options, noopProgress, signal);
-          return { mediaType: "video", operation: args.options.operation, output };
-        }
-        const audioFileNames = {
-          separateVocals: "voice.wav",
-          denoiseSpeech: "enhanced.wav",
-          tightenSpeech: "dialogue.wav",
-          transcribe: "subtitles.srt",
-        } as const;
-        const output = `${folderRel}/${audioFileNames[args.options.operation]}`;
-        await processWorkspaceAudio(directory!, args.source, output, args.options, noopProgress, signal);
-        return {
-          mediaType: "audio",
-          operation: args.options.operation,
-          output,
-          ...(args.options.operation === "separateVocals" ? { outputs: { voice: output, music: `${folderRel}/music.wav` } } : {}),
-        };
-      } catch (error) {
-        await rmdir(folderResolved.path).catch(() => {});
-        throw error;
-      }
-    },
-  ));
+      }),
+    ));
+  }
 
   tools.push(wrapTool(
     "listAppOperations",

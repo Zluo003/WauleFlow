@@ -35,14 +35,15 @@ metadata:
 | 技能业务形态 | WauleFlow 原生落点与工具 | 适配要点 |
 | --- | --- | --- |
 | 策划、剧本、分镜、提示词产出 | `textNode` + `groupNodes` + `batchCanvas` | 用户只要文字时对话直出；正式分镜/脚本/提示词合并写入画布 `textNode` 并分组（`fitView: true`），不把整篇规划直接连线喂给生成节点 |
-| 图像设计、视觉资产、修图衍生 | `imageGenerationNode` / `imageNode`、`connectNodes` + `{{ref N}}` | 将外部生图脚本/CLI 替换为画布生图节点与参考连线；局部精修优先调用节点内置能力（`inpaintImage`、`adjustLighting`、`changeAngle`、`splitGrid`、`generatePanorama`、图层拆解等）；归档用 `saveNodesToAssets` |
-| 视频、短片、动态分镜、配音 | `videoGenerationNode` / `audioGenerationNode` / `videoNode` | 上游确认资产连线并用 `{{ref N}}` 标注角色/场景/首尾帧职责；按工具列表选可用云端模型不写死版本；提交异步生成后**禁止轮询** |
-| 分析、审稿、润色、轻量问答 | 聊天直出 + 按需读取 `@` 提及或当前选中节点 | 保持轻量直接，仅用户要求落画布或出图时才操作画布节点 |
+| 图像设计、视觉资产、修图衍生 | `imageGenerationNode` / `imageNode`、`connectNodes` + `{{ref N}}` | 将外部生图脚本/CLI 替换为画布生图节点与参考连线（最新模型用 `listModels` 查，含 `midjourney-v9` 四宫格 + `upscaleMidjourney` 4K 放大、`muse-image-2.0` 2K 等）；局部精修优先调用节点内置能力（`inpaintImage`、`adjustLighting`、`changeAngle`、`splitGrid`、`generatePanorama`、图层拆解等）；归档用 `saveNodesToAssets` |
+| 视频、短片、动态分镜、配音与配乐 | `videoGenerationNode` / `audioGenerationNode` / `videoNode` / `audioNode` | 上游确认资产连线并用 `{{ref N}}` 标注职责；视频支持 Seedance 最新系列（含 `seedance-2.6-flash` 480p）、`muse-video-2.0`、Kling `upgradeDraftVideo` 草稿转正、`setRetakeClips` 片段重拍；音频支持 `seed-audio-1.5` 配音/音色设计与 `suno-v6`/`suno-v6.1` 原创音乐/自定义纯音乐结构指令（`selectMusicTrack`/`spawnMusicTrackNodes`）；提交异步生成后**禁止轮询** |
+| 逐帧拉片与 3D 白模预演导播 | `frameAnalysisNode` / `wauleDirector` + 服务端 `kiln*` | 实拍/样片拆解用 `frameAnalysisNode`（`runAnalysis`/`runAiSummary`/`getAnalysisResult`）；3D 场景走位与多机位预演用 `wauleDirector`（47 项画布节点函数：`worldBegin`/`worldTool`/`worldApply`/`editor*`，配合服务端 `kilnPrepare`/`kilnTool`/`kilnExport` 代码建模） |
+| 分析、审稿、润色、轻量问答与离线批处理 | 聊天直出 + 选中/`@` 节点，或全局媒体工具 | 保持轻量直接，仅用户要求落画布或出图时才操作画布节点；查最新模型/报价用 `listModels`/`getMediaPrice`，无画布直出媒体或本地离线工具箱可用 `generateMedia`/`mediaTask`/`transcribeAudio`/`processLocalMedia` |
 
 所有适配技能统一遵循以下平台执行守则（融入 `## WauleFlow 使用约定`）：
-1. **零轮次直用快照**：初始画布快照与预载节点函数已含所需信息时直接调用 `batchCanvas` / `nodeTools`，不猜 ID、不手改画布 JSON；
-2. **多步合并与算力透明**：连续建节点/连线/分组用单次 `batchCanvas`；单步明确指令直接执行；一次性发起 **≥ 2 个计费生成任务**前先列方案与参考映射并请用户确认；
-3. **清除不兼容外部假设**：替换外部 CLI、本地生图脚本、第三方 API Key 环境变量与不存在的工具名，保留全部领域知识与 `references/`。
+1. **零轮次直用快照**：初始画布快照与预载节点函数已含所需信息时直接调用 `batchCanvas` / `nodeTools`（`getNodeTools` 默认 `limit=50`、最大 `100`），不猜 ID、不手改画布 JSON；
+2. **多步合并与算力透明**：连续建节点/连线/分组用单次 `batchCanvas`；模型能力与费用以 `listModels`/`getMediaPrice`/`node:getConfig` 为准；单步明确指令直接执行；一次性发起 **≥ 2 个计费生成任务**前先列方案、参考映射与预估费用并请用户确认；
+3. **清除不兼容外部假设**：替换外部 CLI、本地生图脚本、第三方 API Key 环境变量、已移除的视频关音频/seed 参数假设与不存在的工具名，保留全部领域知识与 `references/`。
 
 ## 三、编写规范与写入约束
 

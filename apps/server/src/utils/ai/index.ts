@@ -83,6 +83,10 @@ export async function listAiModels(options: { fresh?: boolean } = {}) {
       contextWindow: limits.contextWindow,
       maxOutputTokens: limits.maxTokens,
       reasoningLevels: getModelReasoning(cloudProviderId, modelEntry, model.protocol).reasoningLevels,
+      ...(model.description ? { description: model.description } : {}),
+      ...(model.inputPricePerM !== undefined ? { inputPricePerM: model.inputPricePerM } : {}),
+      ...(model.outputPricePerM !== undefined ? { outputPricePerM: model.outputPricePerM } : {}),
+      ...(model.pricingSummary ? { pricingSummary: model.pricingSummary } : {}),
     };
   });
 }

@@ -93,7 +93,11 @@ function extractOutputSummary(data: Record<string, unknown>): Record<string, unk
 }
 
 function extractConfigSummary(data: Record<string, unknown>): Record<string, unknown> | undefined {
-  const keys = ["model", "size", "ratio", "resolution", "duration", "mode", "audio", "voice", "speed", "prompt", "other"] as const;
+  const keys = [
+    "model", "size", "ratio", "resolution", "duration", "mode", "audio", "voice", "speed", "prompt", "other",
+    "sunoMusic", "audioMode", "voiceDesign", "musicTracks",
+    "midjourneyGrid", "draftVideo", "retake", "clipStart", "clipLength", "otherClips", "retakeClips",
+  ] as const;
   const summary: Record<string, unknown> = {};
   for (const key of keys) {
     if (!Object.hasOwn(data, key)) continue;

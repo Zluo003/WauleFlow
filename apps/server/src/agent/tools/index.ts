@@ -24,6 +24,7 @@ import { createAssetContext } from "@/agent/assets";
 import { sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments } from "./sanitizeToolArguments";
 import { readDocument } from "@/utils/documents";
 import { createMcpAgentTools } from "@/utils/mcp/servers";
+import { createBuiltinMediaTools } from "@/utils/media/agentTools";
 import { fetchCloudJson } from "@/utils/auth";
 
 export function createAgentToolContext(cwd: string, config: Record<string, unknown> = {}, canvas?: CanvasContext, question?: QuestionContext, workspaceAvailable = true): ToolContext {
@@ -39,6 +40,14 @@ export function createAgentToolContext(cwd: string, config: Record<string, unkno
           const permissions = nodeToolPermissionsSchema.parse(conf.get("settings", {}).agentNodeTools ?? {});
           if (!isNodeToolAllowed(name, permissions)) {
             throw new Error(t`Agent 已禁用节点函数 ${name}，请在顶部节点工具控制中开启后再调用`);
+          }
+        } else if (request.name === "batchCanvas") {
+          const { steps } = canvasSchemas.batchCanvas.parse(request.args);
+          const permissions = nodeToolPermissionsSchema.parse(conf.get("settings", {}).agentNodeTools ?? {});
+          for (const step of steps) {
+            if (step.op === "nodeTools" && !isNodeToolAllowed(step.name, permissions)) {
+              throw new Error(t`Agent 已禁用节点函数 ${step.name}，请在顶部节点工具控制中开启后再调用`);
+            }
           }
         }
         return sourceCanvas.call(request, signal);
@@ -185,7 +194,7 @@ export function createAgentToolContext(cwd: string, config: Record<string, unkno
   };
 }
 
-export async function createAgentTools(cwd: string, canvas?: CanvasContext, question?: QuestionContext, includeMcp = true): Promise<ToolDefinition[]> {
+export async function createAgentTools(cwd: string, canvas?: CanvasContext, question?: QuestionContext, includeMcp = true, includeBuiltinMedia = true): Promise<ToolDefinition[]> {
   const tools: ToolDefinition[] = [];
   // 记录工具来源：重名时报出两个插件，例如旧版 word3dMap 节点与内置白模预演都提供 kilnPrepare。
   const names = new Map<string, string>();
@@ -224,6 +233,7 @@ export async function createAgentTools(cwd: string, canvas?: CanvasContext, ques
       return { definitions: await plugin.createTools({ ...context, config }), prompt: metadata.prompt };
     });
   }
+  if (includeBuiltinMedia) appendTools(createBuiltinMediaTools(cwd), "", "内置媒体与模型工具");
   if (includeMcp) appendTools(await createMcpAgentTools(), "", "MCP");
   return tools;
 }

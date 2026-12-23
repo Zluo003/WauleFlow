@@ -8,11 +8,14 @@
 | --- | --- | --- |
 | 策划、脚本、分镜表、提示词文档 | `textNode`（文本节点）+ `groupNodes`（分区分组） | 用 `batchCanvas` 一次性创建多个文本节点并分区归组，设 `fitView: true`；长篇定稿可同步落工作区 `.md` 保持全文一致 |
 | 已有图片、视频、音频素材 | `imageNode` / `videoNode` / `audioNode` | 用 `importToCanvas` 从工作区或全局素材库导入，或复用画布已有输出节点；归档成果用 `saveNodesToAssets` |
-| 图片生成与视觉资产 | `imageGenerationNode` | 通过 `connectNodes` 连入参考图节点，核对引用顺序后在提示词中写 `{{ref 1}}`、`{{ref 2}}`；生成用 `node:configureAndGenerateImage` |
-| 图像精修与衍生处理 | 图像节点内置能力 | 按节点实际注册函数调用：`splitGrid`（分格切图）、`adjustLighting`（调整光线）、`changeAngle`（更换视角）、`inpaintImage`（涂抹重绘）、`generatePanorama`（全景图）、图层拆解等 |
-| 视频生成与动态分镜 | `videoGenerationNode` | 上游角色/场景/首尾帧图片或参考视频节点连线至视频节点，用 `{{ref N}}` 绑定主体与参考；生成用 `node:configureAndGenerateVideo`；衔接与精修按需用 `captureFrame`、`createRetakeNode`、`createFrameAnalysisNode` |
-| 配音、音效与音频处理 | `audioGenerationNode` / `audioNode` | 用 `node:configureAndGenerateAudio` 生成配音或音效；剪辑/变速/转写按节点函数调用 `clipAudio`、`changeAudioSpeed`、`transcribeAudio`、`extractAudio`、`separateAudioVideo` |
-| 多画布组织 | `addCanvas` / `switchCanvas` / `renameCanvas` | 简单任务直接在当前画布分区（`groupNodes`）；大型多集/多模块项目才拆分画布，跨画布不直接连边，通过素材引用衔接 |
+| 图片生成与视觉资产 | `imageGenerationNode` | 通过 `connectNodes` 连入参考图节点，核对引用顺序后在提示词中写 `{{ref 1}}`、`{{ref 2}}`；生成用 `node:configureAndGenerateImage`；支持 `midjourney-v9` 首轮四宫格与 `node:upscaleMidjourney` 一步 4K 放大、`muse-image-2.0`（2K）等最新云端模型及 `listHistory`/`selectHistory` |
+| 图像精修与衍生处理 | 图像节点内置能力 | 按节点实际注册函数调用：`splitGrid`（分格切图）、`adjustLighting`（调整光线）、`changeAngle`（更换视角）、`inpaintImage`（涂抹重绘）、`generatePanorama`（全景图）、`annotateImage`、图层拆解及 `listMediaTools`/`runMediaTool` 等 |
+| 视频生成与动态分镜 | `videoGenerationNode` | 上游角色/场景/首尾帧图片或参考视频节点连线至视频节点，用 `{{ref N}}` 绑定主体与参考；生成用 `node:configureAndGenerateVideo`（支持 Seedance 最新系列含 `seedance-2.6-flash` 480p、`muse-video-2.0` 720p/4–30s 等）；支持 `upgradeDraftVideo`（Kling 草稿转正）、`setRetakeClips`（片段重拍），衔接与精修按需用 `captureFrame`、`createRetakeNode`、`createFrameAnalysisNode`、`trimVideo` |
+| 配音、原创音乐与音频处理 | `audioGenerationNode` / `audioNode` | 用 `node:configureAndGenerateAudio` 生成配音或原创音乐：`seed-audio-1.5` 支持 `text-reading` / `omni-dubbing` / `voice-design` 音色设计；`suno-v6`/`suno-v6.1` 支持灵感/自定义歌词/自定义纯音乐结构指令及 `selectMusicTrack` 切曲、`spawnMusicTrackNodes` 派发独立音频节点；剪辑/变速/转写调用 `clipAudio`、`changeAudioSpeed`、`transcribeAudio`、`extractAudio`、`separateAudioVideo` |
+| 逐帧拉片分析 | `frameAnalysisNode` | 绑定参考视频后调用 `getConfig`、`setConfig`、`setVideo`、`runAnalysis`、`runAiSummary`、`getAnalysisResult` 拆解镜号、景别、运镜与时间轴 |
+| 3D 白模预演与导播 | `wauleDirector` + 服务端 `kiln*` | 画布节点提供 `worldBegin`、`worldTool`、`worldApply` 及 `editor*` 等 47 项 3D 建景/排演/分镜/导出函数，并配合服务端 `kilnPrepare`、`kilnTool`、`kilnExport` 代码建模工具（查询时 `getNodeTools` 默认 `limit=50`、最大 `100`） |
+| 全局模型查询与无画布媒体工具 | 全局服务端工具 | 随时调用 `listModels` 查最新全模态模型与能力、`getMediaPrice` 查预估报价；无画布或批量离线处理时可直接调用 `generateMedia`、`mediaTask`、`transcribeAudio`、`processLocalMedia` |
+| 多画布组织 | `addCanvas` / `switchCanvas` / `renameCanvas` | 简单任务直接在当前画布分区（`groupNodes`）；大型多集/多模块项目才拆分画布，传入 `canvasId` 可直接读写后台画布而不切换界面，跨画布通过素材引用衔接 |
 
 ## 2. 按技能形态选择适配策略
 
@@ -49,7 +52,7 @@
 
 1. **优先零轮次直用初始快照**：当前画布快照（`snapshot`）与预载节点函数（`preloadedNodeTools`）已含所需节点 ID、端口和参数 Schema 时，直接调用 `batchCanvas` / `nodeTools`，不重复查询已知画布状态；未知类型、端口或函数时以 `getCanvas` / `getCanvasNodes` / `getNodeTools` 实际返回为准，不猜 ID、不直接手改画布 JSON。
 2. **多步合并编排**：连续创建节点、连线、移动、分组时使用单次 `batchCanvas`（支持 `alias` 与 `"$ref:<alias>"`），完成后用 `fitView: true` 或 `fitCanvas` 居中展示。
-3. **模型与参数尊重真实能力**：不把外部固定模型名写死为唯一选项；优先使用用户指定模型，未指定时按节点 `node:getConfig` 或工具返回的可用 WauleFlow 云端模型列表选择匹配规格的模型。
+3. **模型与参数尊重真实能力**：不把外部固定模型名写死为唯一选项，也不保留平台已移除的视频关闭音频开关或随机种子（seed）假设；优先使用用户指定模型，未指定时按 `listModels` / 节点 `node:getConfig` 返回的可用 WauleFlow 云端模型列表选择匹配规格的模型，需要估价时用 `getMediaPrice`。
 4. **智能确认与算力透明**：
    - 用户本轮明确指定单步生成或媒体处理指令时直接执行，不做多余拦截；
    - 需要一次性批量发起 **≥ 2 个计费生成任务**（如多张资产、多镜视频）时，先给出对象数量、模型、规格、核心提示词与参考映射方案，经 `askUser` 或对话确认后再触发生成。

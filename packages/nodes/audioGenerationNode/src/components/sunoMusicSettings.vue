@@ -3,7 +3,7 @@
     v-model:visible="settingsVisible"
     trigger="click"
     placement="top-start"
-    width="min(360px, calc(100vw - 24px))"
+    width="min(340px, calc(100vw - 24px))"
     :disabled="disabled"
     :showArrow="false"
     :popperStyle="{ padding: '16px' }">
@@ -48,18 +48,6 @@
             <span class="unitText">秒（{{ limits.minDurationSeconds }}–{{ limits.maxDurationSeconds }}）</span>
           </div>
         </div>
-        <div v-if="custom" class="settingField verticalField">
-          <span class="fieldLabel">排除风格</span>
-          <el-input
-            :modelValue="negativeTags"
-            :maxlength="limits.negativeTagsMaxChars"
-            :disabled="disabled"
-            clearable
-            size="small"
-            placeholder="不希望出现的风格或元素，如：metal, screaming"
-            aria-label="排除风格"
-            @update:modelValue="negativeTags = String($event ?? '')" />
-        </div>
       </div>
       <div class="settingsTip">未填写的可选项将省略不发送，由模型自动决定。</div>
     </div>
@@ -68,7 +56,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { ElButton, ElInput, ElInputNumber, ElPopover, ElSegmented } from "element-plus";
+import { ElButton, ElInputNumber, ElPopover, ElSegmented } from "element-plus";
 import { IconAdjustmentsHorizontal, IconChevronDown, IconChevronUp } from "@tabler/icons-vue";
 import type { AudioMusicLimits } from "@wauleflow/nodes-scaffold/runtime";
 import { sunoVocalGenderOptions, type SunoVocalGender } from "../sunoMusic";
@@ -82,12 +70,11 @@ const props = defineProps<{
 
 const settingsVisible = ref(false);
 const vocalGender = defineModel<SunoVocalGender>("vocalGender", { required: true });
-const negativeTags = defineModel<string>("negativeTags", { required: true });
 const duration = defineModel<number | undefined>("duration", { required: true });
 
 const hasOptionalValues = computed(() =>
   (!props.instrumental && Boolean(vocalGender.value))
-  || (props.custom && (duration.value !== undefined || Boolean(negativeTags.value.trim()))),
+  || (props.custom && duration.value !== undefined),
 );
 
 const summaryText = computed(() => {
@@ -97,9 +84,6 @@ const summaryText = computed(() => {
   }
   if (props.custom && duration.value !== undefined) {
     parts.push(`${duration.value}秒`);
-  }
-  if (props.custom && negativeTags.value.trim()) {
-    parts.push("排除风格");
   }
   return parts.length ? parts.join(" · ") : "音乐设置";
 });
@@ -114,10 +98,7 @@ function updateDuration(value: number | null | undefined) {
 
 function resetOptional() {
   if (!props.instrumental) vocalGender.value = "";
-  if (props.custom) {
-    duration.value = undefined;
-    negativeTags.value = "";
-  }
+  if (props.custom) duration.value = undefined;
 }
 </script>
 
@@ -158,14 +139,6 @@ function resetOptional() {
       display: flex;
       align-items: center;
       gap: 12px;
-
-      &.verticalField {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 6px;
-
-        .fieldLabel { flex: none; }
-      }
 
       .fieldLabel {
         flex: 0 0 58px;

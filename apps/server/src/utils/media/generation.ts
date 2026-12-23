@@ -578,6 +578,8 @@ function validateSunoMusicRequest(request: MediaGenerationRequest): void {
     if (promptChars > 5000) {
       invalid(`歌词（prompt）不能超过 5,000 字（当前 ${promptChars} 字）`);
     }
+  } else if (promptChars > 5000) {
+    invalid(`结构指令（prompt）不能超过 5,000 字（当前 ${promptChars} 字）`);
   }
   const titleChars = countPromptChars(params.title);
   if (titleChars > 80) {

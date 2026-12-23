@@ -29,7 +29,7 @@ metadata:
 
 ## 读取画布
 
-五个读取工具都支持可选 `canvasId`，用于确认当前激活画布，不能用它读取未激活的画布。每次响应最多 64 KiB，不提供全图快照：
+五个读取工具及其他画布操作工具均支持可选 `canvasId`：传入目标画布 ID 可直接读写后台（未激活）画布而不切换界面，省略时默认作用于本轮绑定的画布。每次读取响应最多 64 KiB，不提供全图快照：
 
 | 工具 | 参数与返回 |
 | --- | --- |
@@ -37,7 +37,7 @@ metadata:
 | `findCanvasNodes` | 按 `query`（ID 或完整名称）、`types`（最多 20 类）、`selectedOnly` 筛选；省略筛选时分页列举。返回 `nodes` 摘要，名称预览最多 512 字符；`limit` 默认 30、最多 100。 |
 | `getCanvasNodes` | `nodeIds` 每次 1–20 个、不允许重复；`fields` 默认 `label/type/position`，还可选 `ports/data/outputs`。`dataKeys` 限定需要的 data 自身属性，最多 20 个；返回 `nodes` 投影。 |
 | `getCanvasEdges` | `nodeIds` 可选、最多 20 个；`direction` 取 `incoming/outgoing/both`，默认 `both`，省略 ID 才分页遍历全部边。返回 `edges`；`limit` 默认 100、最多 200。 |
-| `getNodeTools` | `nodeIds` 每次 1–20 个、不允许重复，`names` 可筛选最多 20 个完整函数名。返回 `nodeTools`（含 `nodeId/name/description/parameters`）；`limit` 默认 20、最多 50。schema 不截断，单项过大则明确报错。 |
+| `getNodeTools` | `nodeIds` 每次 1–20 个、不允许重复，`names` 可筛选最多 20 个完整函数名。返回 `nodeTools`（含 `nodeId/name/description/parameters`）；`limit` 默认 50、最多 100（可单次读全 `wauleDirector` 等复杂节点的全部工具）。schema 不截断，单项过大则明确报错。 |
 
 分页检查 `hasMore` / `nextCursor`，保留全部原查询参数，仅替换 `cursor`；节点筛选和连线查询每次最多扫描 2000 项，即使当前 `nodes` / `edges` 为空，`hasMore: true` 也表示尚未扫描完。`totalNodes` / `totalEdges` 是整张画布的总量，不是筛选命中数。游标不自行解析或构造，失效后重新查询。`selectedOnly` 按各页读取当时的选择状态筛选，用户编辑可能改变查询结果，不把分页当成冻结快照。
 
@@ -121,8 +121,15 @@ metadata:
 - `nodeId` 与 `name` 必须来自同一项函数清单；`name` 保留完整 `node:` 前缀。
 - 按该项 `parameters` 的 JSON Schema 构造 `args`，遵守必填字段、枚举与数据结构；无参数函数也传 `{}`。
 - 不假定所有节点都有同一组函数，例如设置提示词、导入素材、生成媒体等能力必须以该节点实际注册内容为准。
-- 需要核对或修改生成配置时，若清单提供 `node:getConfig`，通过它读取当前配置和可用模型能力；单节点一键配置并启动生成优先使用 `node:configureAndGenerateImage` / `node:configureAndGenerateVideo` / `node:configureAndGenerateAudio` / `node:configureAndGenerateText`；各媒体节点亦按类型提供 `splitGrid`、`generatePanorama`、`adjustLighting`、`changeAngle`、`inpaintImage`、`annotateImage`、`captureFrame`、`extractAudio`、`separateAudioVideo`、`trimVideo`、`createRetakeNode`、`createFrameAnalysisNode`、`transcribeAudio`、`clipAudio`、`changeAudioSpeed`、`listMediaTools`、`runMediaTool`、`listHistory`、`selectHistory`、`setRetakeClips`、`runAnalysis`、`runAiSummary`、`getAnalysisResult` 等能力，以预载清单或 `getNodeTools` 实际返回为准。
-- 智能确认规则：用户本轮已明确下达具体单步生成或媒体处理指令（单张生图、图层拆解、打光、换视角、全景图、局部重绘、配音、单段转视频等）且目标清晰时，**直接执行，不再弹 `askUser` 二次拦截确认**。仅在批量发起 **≥ 2 个计费生成任务**规划或用户意图/关键规格明显含糊时，才展示方案（对象数量、模型、规格、提示词、参考及算力预估，无报价说明未知）并通过 `askUser`（无提问工具时文字提问）确认后执行。未指定模型时按工具返回顺序选择实际可用且满足需求的 WauleFlow 云端模型，用户明确指定或已确认的选择优先。
+- 需要核对或修改生成配置时，可结合全局 `listModels` / `getMediaPrice` 查询云端最新全模态模型与预估报价，并通过节点的 `node:getConfig` 读取当前配置和可用模型能力；单节点一键配置并启动生成优先使用 `node:configureAndGenerateImage` / `node:configureAndGenerateVideo` / `node:configureAndGenerateAudio` / `node:configureAndGenerateText`。全 9 类内置画布节点按类型提供专属函数（以预载清单或 `getNodeTools` 实际返回为准）：
+  - **文本节点（`textNode`）**：`getText`、`setText`、`getConfig`、`setConfig`、`setPrompt`、`generateText`、`configureAndGenerateText`；
+  - **图片节点与图片生成节点（`imageNode` / `imageGenerationNode`）**：`setImage`、`upscaleMidjourney`（Midjourney V9 四宫格一步 4K 选图放大）、`splitGrid`、`generatePanorama`、`adjustLighting`、`changeAngle`、`inpaintImage`、`annotateImage`、`listHistory`、`selectHistory`、`listMediaTools`、`runMediaTool`；
+  - **视频节点与视频生成节点（`videoNode` / `videoGenerationNode`）**：`setVideo`、`upgradeDraftVideo`（Kling 草稿样片转正）、`setRetakeClips`、`captureFrame`、`extractAudio`、`separateAudioVideo`、`trimVideo`、`createRetakeNode`、`createFrameAnalysisNode`、`listHistory`、`selectHistory`、`listMediaTools`、`runMediaTool`；
+  - **音频节点与音频生成节点（`audioNode` / `audioGenerationNode`）**：`setAudio`、`selectMusicTrack`、`spawnMusicTrackNodes`（Suno V6/V6.1 多曲目切换与派发独立音频节点，支持灵感/自定义歌词/自定义纯音乐结构指令）、`seed-audio-1.5` 配音与音色设计、`transcribeAudio`、`clipAudio`、`changeAudioSpeed`、`listHistory`、`selectHistory`、`listMediaTools`、`runMediaTool`；
+  - **逐帧拉片分析节点（`frameAnalysisNode`）**：`getConfig`、`setConfig`、`setVideo`、`runAnalysis`、`runAiSummary`、`getAnalysisResult`；
+  - **3D 白模预演导播节点（`wauleDirector`）**：`worldBegin`、`worldTool`、`worldApply` 及 `editor*` 等 47 项画布节点函数，并配合服务端代码建模工具 `kilnPrepare`、`kilnTool`、`kilnExport` 使用。
+  - 若需不依赖画布直接向工作区生成或处理媒体，也可使用全局工具 `generateMedia`、`mediaTask`、`transcribeAudio`、`processLocalMedia`。
+- 智能确认规则：用户本轮已明确下达具体单步生成或媒体处理指令（单张生图、Midjourney V9 四宫格或选图 4K 放大、图层拆解、打光、换视角、全景图、局部重绘、配音或 Suno AI 音乐生成、单段转视频、Kling 草稿转正、逐帧拉片、3D 白模预演导播等）且目标清晰时，**直接执行，不再弹 `askUser` 二次拦截确认**。仅在批量发起 **≥ 2 个计费生成任务**规划或用户意图/关键规格明显含糊时，才展示方案（对象数量、模型、规格、提示词、参考及 `getMediaPrice` 报价，无报价说明未知）并通过 `askUser`（无提问工具时文字提问）确认后执行。未指定模型时按工具返回顺序选择实际可用且满足需求的 WauleFlow 云端模型，用户明确指定或已确认的选择优先。
 - 返回值由节点函数决定；无返回值时为 `null`。五个画布读取工具的 64 KiB 上限不适用于 `nodeTools` 业务函数执行结果。执行成功不自动代表媒体生成成功，须检查返回内容及最新节点状态。
 - 新建节点后可立即用返回的节点 ID 查询 `getNodeTools` 并调用，不必结束当前轮对话。
 
@@ -146,7 +153,7 @@ metadata:
 
 - 核对提示词与输出：`getCanvasNodes({ "nodeIds": ["目标ID"], "fields": ["label", "data", "outputs"], "dataKeys": ["prompt", "referenceOrder"] })`。默认字段不含 `ports/data/outputs`，不能把未请求的字段当作空值。
 - 读取长提示词：`getCanvasNodes({ "nodeIds": ["目标ID"], "path": ["data", "prompt"], "textLimit": 4000 })`；后续使用返回的 `nextOffset`，不自行按请求长度推算。
-- 查询目标入边：`getCanvasEdges({ "nodeIds": ["目标ID"], "direction": "incoming", "limit": 100 })`；查询可调用函数：`getNodeTools({ "nodeIds": ["目标ID"], "limit": 20 })`。
+- 查询目标入边：`getCanvasEdges({ "nodeIds": ["目标ID"], "direction": "incoming", "limit": 100 })`；查询可调用函数：`getNodeTools({ "nodeIds": ["目标ID"], "limit": 50 })`。
 
 ### 批量整理节点
 

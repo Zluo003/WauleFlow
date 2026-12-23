@@ -17,9 +17,12 @@ export interface SunoMusicConfigPatch {
   custom?: boolean;
   instrumental?: boolean;
   style?: string;
+  tags?: string;
   title?: string;
   negativeTags?: string;
+  negative_tags?: string;
   vocalGender?: string;
+  vocal_gender?: string;
   duration?: number | null;
   other?: Record<string, unknown>;
 }
@@ -34,13 +37,18 @@ export interface MusicTrackItem {
   durationMs?: number;
 }
 
+export type SunoPromptTab = "prompt" | "style" | "negativeTags";
+
 export interface SunoMusicValidation {
   valid: boolean;
   errors: string[];
+  invalidTab?: SunoPromptTab;
   promptLength: number;
   maxPromptLength: number;
   styleLength: number;
   maxStyleLength: number;
+  negativeTagsLength: number;
+  maxNegativeTagsLength: number;
 }
 
 export const defaultSunoMusicLimits: Required<AudioMusicLimits> = {
@@ -138,23 +146,15 @@ export function normalizeSunoMusicConfig(raw: unknown): SunoMusicConfig {
   };
 }
 
-export function composeSunoStyle(style: string, custom: boolean, instrumental: boolean, references: readonly Pick<NodeInputValue, "dataType" | "value">[]): string {
-  const trimmed = style.trim();
-  if (!custom || !instrumental) return trimmed;
-  const textRefs = references.flatMap(item => (
-    item.dataType === "STRING" && typeof item.value === "string" && item.value.trim()
-      ? [item.value.trim()]
-      : []
-  ));
-  return [trimmed, ...textRefs].filter(Boolean).join(", ");
+export function composeSunoStyle(style: string): string {
+  return style.trim();
 }
 
 export function composeSunoPrompt(
-  config: SunoMusicConfig,
+  _config: SunoMusicConfig,
   userPrompt: string,
   references: readonly Pick<NodeInputValue, "dataType" | "value">[],
 ): string {
-  if (config.custom && config.instrumental) return "";
   return composeBasePrompt(userPrompt, references);
 }
 
@@ -185,11 +185,13 @@ export function validateSunoMusicGeneration(params: {
   const limits = getMusicLimits(params.model);
   const summary = summarizeAudioReferences(params.references);
   const effectivePrompt = composeSunoPrompt(params.config, params.userPrompt, params.references);
-  const effectiveStyle = composeSunoStyle(params.config.style, params.config.custom, params.config.instrumental, params.references);
+  const effectiveStyle = composeSunoStyle(params.config.style);
   const promptLength = countPromptChars(effectivePrompt);
   const styleLength = countPromptChars(effectiveStyle);
+  const negativeTagsLength = countPromptChars(params.config.negativeTags);
   const maxPromptLength = params.config.custom ? limits.lyricsMaxChars : limits.promptMaxChars;
   const errors: string[] = [];
+  let invalidTab: SunoPromptTab | undefined;
 
   if (summary.mediaCount > 0) {
     errors.push("Suno 音乐模型不支持参考图片、视频或音频，请移除非文本参考素材");
@@ -207,23 +209,30 @@ export function validateSunoMusicGeneration(params: {
   } else {
     if (styleLength <= 0) {
       errors.push("自定义模式请输入风格词");
+      invalidTab ??= "style";
     } else if (styleLength > limits.styleMaxChars) {
       errors.push(`风格词共 ${styleLength} 字，超过 ${limits.styleMaxChars} 字上限`);
+      invalidTab ??= "style";
     }
     if (!params.config.instrumental) {
       if (promptLength <= 0) {
         errors.push("自定义歌曲模式请输入歌词，或开启纯音乐开关");
+        invalidTab ??= "prompt";
       } else if (promptLength > limits.lyricsMaxChars) {
         errors.push(`歌词共 ${promptLength} 字，超过 ${limits.lyricsMaxChars} 字上限`);
+        invalidTab ??= "prompt";
       }
+    } else if (promptLength > limits.lyricsMaxChars) {
+      errors.push(`结构指令共 ${promptLength} 字，超过 ${limits.lyricsMaxChars} 字上限`);
+      invalidTab ??= "prompt";
     }
     const titleLength = countPromptChars(params.config.title);
     if (titleLength > limits.titleMaxChars) {
       errors.push(`歌曲标题共 ${titleLength} 字，超过 ${limits.titleMaxChars} 字上限`);
     }
-    const negativeLength = countPromptChars(params.config.negativeTags);
-    if (negativeLength > limits.negativeTagsMaxChars) {
-      errors.push(`排除风格共 ${negativeLength} 字，超过 ${limits.negativeTagsMaxChars} 字上限`);
+    if (negativeTagsLength > limits.negativeTagsMaxChars) {
+      errors.push(`排除风格共 ${negativeTagsLength} 字，超过 ${limits.negativeTagsMaxChars} 字上限`);
+      invalidTab ??= "negativeTags";
     }
     if (
       params.config.duration !== undefined
@@ -236,10 +245,13 @@ export function validateSunoMusicGeneration(params: {
   return {
     valid: errors.length === 0,
     errors,
+    ...(invalidTab ? { invalidTab } : {}),
     promptLength,
     maxPromptLength,
     styleLength,
     maxStyleLength: limits.styleMaxChars,
+    negativeTagsLength,
+    maxNegativeTagsLength: limits.negativeTagsMaxChars,
   };
 }
 
@@ -273,7 +285,10 @@ export function resolveSunoMusicConfigPatch(
   const instrumental = patch.instrumental ?? readOtherBoolean("instrumental");
   if (instrumental !== undefined) next.instrumental = instrumental;
 
-  const style = patch.style ?? readOtherString("style", "tags");
+  if (patch.style !== undefined && patch.tags !== undefined && patch.style.trim() !== patch.tags.trim()) {
+    throw new Error("style 与 tags 均为风格词参数，同时传入时值必须一致");
+  }
+  const style = patch.style ?? patch.tags ?? readOtherString("style", "tags");
   if (style !== undefined) {
     if (countPromptChars(style) > limits.styleMaxChars) {
       throw new Error(`风格词不能超过 ${limits.styleMaxChars} 字`);
@@ -289,7 +304,10 @@ export function resolveSunoMusicConfigPatch(
     next.title = title;
   }
 
-  const negativeTags = patch.negativeTags ?? readOtherString("negativeTags", "negative_tags");
+  if (patch.negativeTags !== undefined && patch.negative_tags !== undefined && patch.negativeTags.trim() !== patch.negative_tags.trim()) {
+    throw new Error("negativeTags 与 negative_tags 均为排除风格参数，同时传入时值必须一致");
+  }
+  const negativeTags = patch.negativeTags ?? patch.negative_tags ?? readOtherString("negativeTags", "negative_tags");
   if (negativeTags !== undefined) {
     if (countPromptChars(negativeTags) > limits.negativeTagsMaxChars) {
       throw new Error(`排除风格不能超过 ${limits.negativeTagsMaxChars} 字`);
@@ -297,11 +315,20 @@ export function resolveSunoMusicConfigPatch(
     next.negativeTags = negativeTags;
   }
 
+  if (
+    patch.vocalGender !== undefined
+    && patch.vocal_gender !== undefined
+    && normalizeVocalGender(patch.vocalGender, true) !== normalizeVocalGender(patch.vocal_gender, true)
+  ) {
+    throw new Error("vocalGender 与 vocal_gender 均为主唱人声性别参数，同时传入时值必须一致");
+  }
   const rawVocalGender = patch.vocalGender !== undefined
     ? patch.vocalGender
-    : other.vocalGender !== undefined
-      ? other.vocalGender
-      : other.vocal_gender;
+    : patch.vocal_gender !== undefined
+      ? patch.vocal_gender
+      : other.vocalGender !== undefined
+        ? other.vocalGender
+        : other.vocal_gender;
   if (rawVocalGender !== undefined) {
     next.vocalGender = normalizeVocalGender(rawVocalGender, true);
   }
