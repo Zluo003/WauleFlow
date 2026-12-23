@@ -5,7 +5,7 @@ import { mkdir, readFile, realpath, stat, unlink } from "@wauleflow/file";
 import type { ProviderPrice, ProviderTaskData } from "@wauleflow/providers";
 import type { AudioScenario, GeneratedMedia, MediaGenerationRequest, MediaModel, MediaReference } from "@wauleflow/tools-scaffold/runtime";
 import { fetchCloudJson } from "@/utils/auth";
-import { getAppCatalog, isMuseVideo20Model, shouldOmitRatioInFrameMode } from "@/utils/ai/catalog";
+import { getAppCatalog, isMuseVideo20Model, isSunoMusicModel, shouldOmitRatioInFrameMode } from "@/utils/ai/catalog";
 import { getNewYingzoChannel } from "@/utils/channel";
 import { downloadUrlToFileStream, uploadFileToOss } from "@/utils/storage/ossDirect";
 import { detectMimeType, readPriceReference } from "@/utils/media/priceReference";
@@ -51,10 +51,12 @@ const mediaExtensions: Record<string, string> = {
 const mediaMimeAliases: Record<string, string> = {
   "image/jpg": "image/jpeg",
   "audio/mp3": "audio/mpeg",
+  "audio/x-mpeg": "audio/mpeg",
   "audio/x-wav": "audio/wav",
   "audio/wave": "audio/wav",
   "audio/x-flac": "audio/flac",
   "audio/x-m4a": "audio/mp4",
+  "audio/m4a": "audio/mp4",
 };
 
 const defaultMimeByType: Record<"image" | "video" | "audio", string> = {
@@ -108,6 +110,9 @@ type CloudMediaTaskOutput = {
   width?: number;
   height?: number;
   duration_ms?: number;
+  title?: string;
+  tags?: string;
+  lyrics?: string;
 };
 
 type CloudMediaImageItem = {
@@ -148,6 +153,18 @@ type CloudMediaMidjourneyMeta = {
   upscale_index?: number;
 };
 
+type CloudMediaMusicTrackMeta = {
+  index?: number;
+  title?: string;
+  tags?: string;
+  lyrics?: string;
+  duration_ms?: number;
+};
+
+type CloudMediaMusicMeta = {
+  tracks?: CloudMediaMusicTrackMeta[];
+};
+
 type CloudMediaTaskResponse = {
   id?: string;
   task_id?: string;
@@ -162,6 +179,7 @@ type CloudMediaTaskResponse = {
   audio_url?: string;
   draft?: CloudMediaDraftMeta | boolean;
   midjourney?: CloudMediaMidjourneyMeta;
+  music?: CloudMediaMusicMeta;
   outputs?: CloudMediaTaskOutput[];
   images?: CloudMediaImageItem[];
   audios?: CloudMediaAudioItem[];
@@ -252,6 +270,39 @@ function normalizeMidjourneyMetaForProviderData(raw: CloudMediaTaskResponse["mid
     out.upscale_index = raw.upscale_index;
   }
   return Object.keys(out).length ? out : undefined;
+}
+
+function normalizeMusicTrackEntry(
+  raw: CloudMediaMusicTrackMeta | CloudMediaTaskOutput,
+  fallbackIndex: number,
+): ProviderTaskData | null {
+  const index = typeof raw.index === "number" && Number.isInteger(raw.index) && raw.index >= 0 ? raw.index : fallbackIndex;
+  const title = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : undefined;
+  const tags = typeof raw.tags === "string" && raw.tags.trim() ? raw.tags.trim() : undefined;
+  const lyrics = typeof raw.lyrics === "string" && raw.lyrics.trim() ? raw.lyrics.trim() : undefined;
+  const durationMs = typeof raw.duration_ms === "number" && Number.isFinite(raw.duration_ms) && raw.duration_ms > 0
+    ? Math.round(raw.duration_ms)
+    : undefined;
+  if (!title && !tags && !lyrics && durationMs === undefined) return null;
+  return {
+    index,
+    ...(title ? { title } : {}),
+    ...(tags ? { tags } : {}),
+    ...(lyrics ? { lyrics } : {}),
+    ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+  };
+}
+
+function normalizeMusicMetaForProviderData(task: Pick<CloudMediaTaskResponse, "music" | "outputs">): ProviderTaskData | undefined {
+  const rawTracks = Array.isArray(task.music?.tracks) && task.music.tracks.length
+    ? task.music.tracks
+    : Array.isArray(task.outputs) ? task.outputs : [];
+  if (!rawTracks.length) return undefined;
+  const tracks = rawTracks
+    .map((item, idx) => (item && typeof item === "object" && !Array.isArray(item) ? normalizeMusicTrackEntry(item, idx) : null))
+    .filter((item): item is ProviderTaskData => item !== null)
+    .sort((left, right) => Number(left.index ?? 0) - Number(right.index ?? 0));
+  return tracks.length ? { tracks } : undefined;
 }
 
 function normalizeDraftMetaForProviderData(raw: CloudMediaTaskResponse["draft"]): ProviderTaskData | undefined {
@@ -428,6 +479,116 @@ function validateSeedAudioRequest(request: MediaGenerationRequest): void {
   }
 }
 
+const sunoDisallowedParamKeys = new Set([
+  "max_mode",
+  "maxmode",
+  "custom_model_id",
+  "custommodelid",
+  "persona_id",
+  "personaid",
+  "auto_lyrics",
+  "autolyrics",
+]);
+
+function normalizeSunoVocalGender(raw: unknown, strict: boolean): "Male" | "Female" | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw === "string") {
+    const token = raw.trim().toLowerCase();
+    if (!token || token === "auto" || token === "default") return undefined;
+    if (token === "male" || token === "m") return "Male";
+    if (token === "female" || token === "f") return "Female";
+  }
+  if (strict) {
+    invalid("Suno 音乐生成的人声性别（vocal_gender）仅支持 Male 或 Female");
+  }
+  return undefined;
+}
+
+function resolveSunoMusicParams(
+  rawOther: Record<string, unknown> | undefined,
+  strict: boolean,
+): {
+  custom: boolean;
+  instrumental: boolean;
+  style?: string;
+  title?: string;
+  negativeTags?: string;
+  vocalGender?: "Male" | "Female";
+  duration?: number;
+} {
+  if (strict && rawOther) {
+    for (const [key, value] of Object.entries(rawOther)) {
+      if (!sunoDisallowedParamKeys.has(key.trim().toLowerCase())) continue;
+      if (value !== undefined && value !== null && value !== "" && value !== false) {
+        invalid(`Suno V6 / V6.1 暂不支持参数 ${key}`);
+      }
+    }
+  }
+  const custom = rawOther?.custom === true;
+  const instrumental = rawOther?.instrumental === true;
+  const rawStyle = rawOther?.style ?? rawOther?.tags;
+  const style = typeof rawStyle === "string" && rawStyle.trim() ? rawStyle.trim() : undefined;
+  const rawTitle = rawOther?.title;
+  const title = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : undefined;
+  const rawNegativeTags = rawOther?.negative_tags ?? rawOther?.negativeTags;
+  const negativeTags = typeof rawNegativeTags === "string" && rawNegativeTags.trim() ? rawNegativeTags.trim() : undefined;
+  const vocalGender = normalizeSunoVocalGender(rawOther?.vocal_gender ?? rawOther?.vocalGender, strict);
+  const rawDuration = rawOther?.duration;
+  let duration: number | undefined;
+  if (rawDuration !== undefined && rawDuration !== null && rawDuration !== "") {
+    const parsed = typeof rawDuration === "number" ? rawDuration : Number(rawDuration);
+    if (!Number.isInteger(parsed) || parsed < 10 || parsed > 360) {
+      if (strict) invalid("Suno 音乐生成的目标时长（duration）须为 10 至 360 秒的整数");
+    } else {
+      duration = parsed;
+    }
+  }
+  return { custom, instrumental, style, title, negativeTags, vocalGender, duration };
+}
+
+function validateSunoMusicRequest(request: MediaGenerationRequest): void {
+  if (request.images?.length || request.videos?.length || request.audios?.length) {
+    invalid("Suno 音乐生成不支持参考图片、参考视频或参考音频，请移除非文本参考素材");
+  }
+  const rawOther = getOtherRecord(request);
+  const params = resolveSunoMusicParams(rawOther, true);
+  const promptChars = countPromptChars(request.prompt);
+
+  if (!params.custom) {
+    if (promptChars <= 0) {
+      invalid("灵感模式请输入音乐灵感描述");
+    }
+    if (promptChars > 3000) {
+      invalid(`灵感描述不能超过 3,000 字（当前 ${promptChars} 字）`);
+    }
+    return;
+  }
+
+  const styleChars = countPromptChars(params.style);
+  if (styleChars <= 0) {
+    invalid("自定义模式请输入风格词（style）");
+  }
+  if (styleChars > 1000) {
+    invalid(`风格词（style）不能超过 1,000 字（当前 ${styleChars} 字）`);
+  }
+  if (!params.instrumental) {
+    if (promptChars <= 0) {
+      invalid("自定义歌曲模式请输入歌词（prompt），或开启纯音乐开关");
+    }
+    if (promptChars > 5000) {
+      invalid(`歌词（prompt）不能超过 5,000 字（当前 ${promptChars} 字）`);
+    }
+  }
+  const titleChars = countPromptChars(params.title);
+  if (titleChars > 80) {
+    invalid(`歌曲标题（title）不能超过 80 字（当前 ${titleChars} 字）`);
+  }
+  const negativeChars = countPromptChars(params.negativeTags);
+  if (negativeChars > 1000) {
+    invalid(`排除风格（negative_tags）不能超过 1,000 字（当前 ${negativeChars} 字）`);
+  }
+}
+
 export function validateMediaGenerationRequest(
   mediaType: "image" | "video" | "audio",
   request: MediaGenerationRequest,
@@ -437,6 +598,9 @@ export function validateMediaGenerationRequest(
   }
   if (mediaType === "audio" && isSeedAudioModel(request.modelId)) {
     validateSeedAudioRequest(request);
+  }
+  if (mediaType === "audio" && isSunoMusicModel(request.modelId)) {
+    validateSunoMusicRequest(request);
   }
   if (mediaType === "video" && isKling45Model(request.modelId)) {
     validateKling45VideoRequest(request);
@@ -576,6 +740,18 @@ function buildParamsPayload(
       ...other,
       scenario,
       ...(voiceId ? { voice: voiceId, voice_id: voiceId } : {}),
+    };
+  }
+  if (isSunoMusicModel(request.modelId)) {
+    const params = resolveSunoMusicParams(other, false);
+    return {
+      custom: params.custom,
+      instrumental: params.instrumental,
+      ...(params.custom && params.style ? { style: params.style } : {}),
+      ...(params.custom && params.title ? { title: params.title } : {}),
+      ...(params.custom && params.negativeTags ? { negative_tags: params.negativeTags } : {}),
+      ...(!params.instrumental && params.vocalGender ? { vocal_gender: params.vocalGender } : {}),
+      ...(params.custom && params.duration !== undefined ? { duration: params.duration } : {}),
     };
   }
   return {
@@ -874,7 +1050,7 @@ async function pollCloudTaskUntilDone(
   mediaType: "image" | "video" | "audio",
   signal?: AbortSignal,
   onProgress?: (progress: number) => void,
-): Promise<{ assets: NonNullable<MediaGenerationCheckpoint["assets"]>; draft?: ProviderTaskData; midjourney?: ProviderTaskData }> {
+): Promise<{ assets: NonNullable<MediaGenerationCheckpoint["assets"]>; draft?: ProviderTaskData; midjourney?: ProviderTaskData; music?: ProviderTaskData }> {
   let delayMs = 1500;
   let invalidStatusCount = 0;
   let transientFailureStartedAt: number | undefined;
@@ -929,6 +1105,7 @@ async function pollCloudTaskUntilDone(
         assets: normalizeCloudOutputs(detail, mediaType),
         draft: normalizeDraftMetaForProviderData(detail.draft),
         midjourney: normalizeMidjourneyMetaForProviderData(detail.midjourney),
+        music: mediaType === "audio" ? normalizeMusicMetaForProviderData(detail) : undefined,
       };
     }
     if (status === "failed" || status === "error") {
@@ -1005,8 +1182,12 @@ async function executeMedia(
   const rawOtherForPrompt = getOtherRecord(request);
   const isDraftUpgrade = mediaType === "video" && Boolean(resolveDraftTaskId(rawOtherForPrompt));
   const isImageUpscale = isImageUpscaleRequest(mediaType, rawOtherForPrompt);
+  const isSunoCustomInstrumental = mediaType === "audio"
+    && isSunoMusicModel(request.modelId)
+    && rawOtherForPrompt?.custom === true
+    && rawOtherForPrompt?.instrumental === true;
   const skipMediaUpload = isDraftUpgrade || isImageUpscale;
-  const allowEmptyPrompt = (mediaType === "image" && rawOtherForPrompt?.layer === true) || isDraftUpgrade || isImageUpscale;
+  const allowEmptyPrompt = (mediaType === "image" && rawOtherForPrompt?.layer === true) || isDraftUpgrade || isImageUpscale || isSunoCustomInstrumental;
   if (!allowEmptyPrompt && !request.prompt.trim()) invalid("请输入生成提示词");
   const directory = await realpath(cwd);
   const outputDirectory = request.outputDirectory ?? "assets/generated";
@@ -1057,12 +1238,13 @@ async function executeMedia(
       }
       const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task.onProgress);
       assets = polled.assets;
-      if (polled.draft || polled.midjourney) {
+      if (polled.draft || polled.midjourney || polled.music) {
         await emitProviderData({
           remoteTaskId,
           clientTaskId,
           ...(polled.draft ? { draft: polled.draft } : {}),
           ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
+          ...(polled.music ? { music: polled.music } : {}),
         });
       }
     } else {
@@ -1127,17 +1309,19 @@ async function executeMedia(
               ? {}
               : isDraftUpgrade
                 ? { prompt: "" }
-                : {
-                    prompt: request.prompt,
-                    ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
-                    ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
-                    ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
-                    ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
-                    ...(maskKey ? { mask_key: maskKey } : {}),
-                    ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
-                    ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
-                    ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
-                  },
+                : isSunoCustomInstrumental && !request.prompt.trim()
+                  ? {}
+                  : {
+                      prompt: request.prompt,
+                      ...(negativePrompt ? { negative_prompt: negativePrompt } : {}),
+                      ...(inputObjectKeys?.length ? { input_object_keys: inputObjectKeys } : {}),
+                      ...(firstFrameKey ? { first_frame_key: firstFrameKey } : {}),
+                      ...(lastFrameKey ? { last_frame_key: lastFrameKey } : {}),
+                      ...(maskKey ? { mask_key: maskKey } : {}),
+                      ...(videosKeys?.length ? { videos_keys: videosKeys } : {}),
+                      ...(audiosKeys?.length ? { audios_keys: audiosKeys } : {}),
+                      ...(referenceOrder?.length ? { reference_order: referenceOrder } : {}),
+                    },
             input_meta: buildInputMeta(request, videoDurations),
             params: buildParamsPayload(mediaType, request, { frameModeOmitsRatio }),
           },
@@ -1169,12 +1353,14 @@ async function executeMedia(
         assets = normalizeCloudOutputs(submittedTask, mediaType);
         const submittedDraft = normalizeDraftMetaForProviderData(submittedTask.draft);
         const submittedMidjourney = normalizeMidjourneyMetaForProviderData(submittedTask.midjourney);
-        if (submittedDraft || submittedMidjourney) {
+        const submittedMusic = mediaType === "audio" ? normalizeMusicMetaForProviderData(submittedTask) : undefined;
+        if (submittedDraft || submittedMidjourney || submittedMusic) {
           await emitProviderData({
             remoteTaskId,
             clientTaskId,
             ...(submittedDraft ? { draft: submittedDraft } : {}),
             ...(submittedMidjourney ? { midjourney: submittedMidjourney } : {}),
+            ...(submittedMusic ? { music: submittedMusic } : {}),
           });
         }
       } else if (initialStatus === "failed" || initialStatus === "error") {
@@ -1192,12 +1378,13 @@ async function executeMedia(
         }
         const polled = await pollCloudTaskUntilDone(remoteTaskId, mediaType, signal, task?.onProgress);
         assets = polled.assets;
-        if (polled.draft || polled.midjourney) {
+        if (polled.draft || polled.midjourney || polled.music) {
           await emitProviderData({
             remoteTaskId,
             clientTaskId,
             ...(polled.draft ? { draft: polled.draft } : {}),
             ...(polled.midjourney ? { midjourney: polled.midjourney } : {}),
+            ...(polled.music ? { music: polled.music } : {}),
           });
         }
       }

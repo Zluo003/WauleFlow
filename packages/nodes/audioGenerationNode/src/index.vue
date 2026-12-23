@@ -1,7 +1,7 @@
 <template>
   <nodeSkeleton
     v-bind="nodeProps"
-    :processing="running || uploading"
+    :processing="nodeProcessing"
     :topVisible="node.selected"
     :bottomVisible="node.selected"
     :bottomWidth="660"
@@ -15,11 +15,62 @@
       <el-button v-if="transcribing" :icon="IconPlayerStop" text title="取消转文字" aria-label="取消转文字" @click.stop="cancelTranscription">取消</el-button>
       <el-button :icon="IconScissors" :disabled="busy || !previewUrl" text title="剪辑音频" aria-label="剪辑音频" @click.stop="actions?.open('audioClip', $event)">剪辑音频</el-button>
       <el-button :icon="IconGauge" :disabled="busy || !previewUrl" text title="调整播放速度" aria-label="调整播放速度" @click.stop="actions?.open('audioSpeed', $event)">调整播放速度</el-button>
+      <mediaHistory ref="history" mediaType="audio" :current="outputFile" :disabled="busy" @select="outputs.audio = { dataType: 'AUDIO', value: $event }" />
       <el-button :icon="IconTransfer" :loading="uploading" :disabled="busy" text title="替换音频" aria-label="替换音频" @click.stop="toolMenu?.replaceSource('替换音频')">替换音频</el-button>
       <mediaToolMenu ref="toolMenu" :tools="actions?.audioSourceTools ?? []" :source="outputFile" sourceKind="audio" :importSource="setAudioFile" :disabled="busy" @select="actions?.openTool($event)" />
     </template>
     <div class="audioContent nopan">
-      <audioPlayer v-if="previewUrl" ref="player" v-model:pcmOptions="pcmOptions" class="audioPreview" :src="previewUrl" :mimeType="outputFile?.mimeType" @loadedmetadata="updateNodeInternals" />
+      <template v-if="previewUrl">
+        <audioPlayer :key="outputFile?.url" ref="player" v-model:pcmOptions="pcmOptions" class="audioPreview" :src="previewUrl" :mimeType="outputFile?.mimeType" @loadedmetadata="updateNodeInternals" />
+        <div v-if="activeMusicTracks.length" class="musicTracksBar nodrag nopan" @pointerdown.stop @mousedown.stop @dblclick.stop>
+          <div v-if="activeMusicTracks.length > 1" class="trackSwitchRow">
+            <div class="trackTabs" role="tablist" aria-label="切换音乐版本">
+              <button
+                v-for="(track, idx) in activeMusicTracks"
+                :key="track.fileUrl"
+                type="button"
+                role="tab"
+                class="trackTab"
+                :class="{ active: track.fileUrl === outputFile?.url }"
+                :aria-selected="track.fileUrl === outputFile?.url"
+                :disabled="busy"
+                @click="selectMusicTrack(track)">
+                <span>版本 {{ idx + 1 }}</span>
+                <span v-if="track.durationMs" class="trackDuration">{{ formatTrackDuration(track.durationMs) }}</span>
+              </button>
+            </div>
+            <el-button
+              v-if="canSpawnOtherTracks"
+              text
+              size="small"
+              class="spawnButton"
+              :icon="IconCopyPlus"
+              :loading="spawningTracks"
+              :disabled="busy"
+              title="将其余版本派生为独立音频节点"
+              aria-label="派发其余版本为节点"
+              @click="spawnOtherMusicTracks().catch(error => showNodeError(error, '派发音频节点失败'))">
+              派发节点
+            </el-button>
+          </div>
+          <div v-if="activeMusicTrackMeta" class="trackMetaRow">
+            <div class="trackMetaText">
+              <span v-if="activeMusicTrackMeta.title" class="trackTitle" :title="activeMusicTrackMeta.title">{{ activeMusicTrackMeta.title }}</span>
+              <span v-if="activeMusicTrackMeta.tags" class="trackTags" :title="activeMusicTrackMeta.tags">{{ activeMusicTrackMeta.tags }}</span>
+            </div>
+            <el-button
+              v-if="activeMusicTrackMeta.lyrics"
+              text
+              size="small"
+              class="lyricsToggle"
+              :aria-expanded="lyricsExpanded"
+              @click="lyricsExpanded = !lyricsExpanded">
+              {{ lyricsExpanded ? "收起歌词" : "歌词" }}
+            </el-button>
+          </div>
+          <pre v-if="lyricsExpanded && activeMusicTrackMeta?.lyrics" class="trackLyrics nowheel" @wheel.stop>{{ activeMusicTrackMeta.lyrics }}</pre>
+        </div>
+      </template>
       <div v-else class="audioEmpty" role="img" aria-label="暂无生成音频"><icon-music-bolt :size="48" stroke="1.25" aria-hidden="true" /></div>
     </div>
     <template #bottom>
@@ -36,6 +87,33 @@
             <span v-if="seedReferenceSummaryText" class="metaChip">{{ seedReferenceSummaryText }}</span>
             <span class="charCounter" :class="{ overLimit: seedPromptOverLimit }" :title="`当前共 ${seedPromptLength} 字，上限 ${seedMaxPromptLength} 字`">
               {{ seedPromptLength }} / {{ seedMaxPromptLength }}
+            </span>
+          </div>
+        </div>
+
+        <div v-else-if="isSunoMusic" class="sunoHeader nodrag nopan" @pointerdown.stop @mousedown.stop @dblclick.stop>
+          <div class="sunoControls">
+            <el-segmented
+              :modelValue="data.sunoMusic.custom"
+              class="modeSegmented"
+              size="small"
+              :options="sunoModeSegmentOptions"
+              :disabled="busy"
+              aria-label="音乐创作模式"
+              @update:modelValue="updateSunoCustom($event === true)" />
+            <label class="instrumentalSwitch">
+              <span>纯音乐</span>
+              <el-switch
+                v-model="data.sunoMusic.instrumental"
+                size="small"
+                :disabled="busy"
+                aria-label="纯音乐无人声" />
+            </label>
+          </div>
+          <div class="headerMeta">
+            <span class="metaChip">{{ sunoHeaderModeChip }}</span>
+            <span class="charCounter" :class="{ overLimit: sunoPrimaryCounter.overLimit }" :title="`当前共 ${sunoPrimaryCounter.current} 字，上限 ${sunoPrimaryCounter.max} 字`">
+              {{ sunoPrimaryCounter.current }} / {{ sunoPrimaryCounter.max }}
             </span>
           </div>
         </div>
@@ -69,7 +147,48 @@
           <span class="scriptHint">上方定义音色特征，下方填写台词与停顿/情绪要求</span>
         </div>
 
+        <div v-if="isSunoMusic && data.sunoMusic.custom" class="sunoCustomFields nodrag nopan nowheel" @pointerdown.stop @mousedown.stop @dblclick.stop @keydown.stop>
+          <div class="sunoFieldRow titleRow">
+            <span class="fieldLabel">歌曲标题</span>
+            <el-input
+              v-model="data.sunoMusic.title"
+              size="small"
+              clearable
+              :maxlength="sunoLimits.titleMaxChars"
+              :disabled="busy"
+              placeholder="选填，如：深夜驾驶（最多 80 字）"
+              aria-label="歌曲标题" />
+          </div>
+          <div class="sunoFieldBlock">
+            <div class="fieldHeader">
+              <span class="fieldLabel">风格词<span class="requiredMark" aria-hidden="true">*</span></span>
+              <span class="fieldHint">填写曲风、乐器、情绪与音色标签，支持中英文逗号分隔</span>
+              <span class="charCounter" :class="{ overLimit: sunoStyleOverLimit }">{{ sunoStyleLength }} / {{ sunoLimits.styleMaxChars }}</span>
+            </div>
+            <el-input
+              v-model="data.sunoMusic.style"
+              type="textarea"
+              :rows="data.sunoMusic.instrumental ? 3 : 2"
+              resize="none"
+              size="small"
+              :maxlength="sunoLimits.styleMaxChars"
+              :disabled="busy"
+              :placeholder="data.sunoMusic.instrumental ? '必填，例如：cinematic orchestral, warm strings, emotional piano, slow build, 85 bpm' : '必填，例如：synthwave, female vocal, cinematic, dreamy pads, nocturnal'"
+              aria-label="音乐风格词" />
+          </div>
+          <div v-if="data.sunoMusic.instrumental" class="instrumentalHint">
+            <icon-info-circle :size="13" aria-hidden="true" />
+            <span>{{ referenceSummary.textCount > 0 ? `当前为自定义纯音乐模式，无需歌词；已连入 ${referenceSummary.textCount} 个文本节点并自动拼接至风格词。` : "当前为自定义纯音乐模式，无需填写歌词，将依据上方风格词生成纯音乐。" }}</span>
+          </div>
+        </div>
+
+        <div v-if="isSunoMusic && data.sunoMusic.custom && !data.sunoMusic.instrumental" class="scriptSectionLabel">
+          <span>歌词<span class="requiredMark" aria-hidden="true">*</span></span>
+          <span class="scriptHint">支持 [Verse] / [Chorus] / [Bridge] 段落标记，可用 @ 引用上游文本</span>
+        </div>
+
         <promptInput
+          v-if="showPromptInput"
           v-model="data.promptModel"
           v-model:text="data.prompt"
           :references="referenceMentions"
@@ -84,7 +203,7 @@
             :empty="!models.length"
             :modelValue="selectedModel ? data.model : ''"
             class="modelSelect"
-            :class="{ compactSelect: isSeedAudio }"
+            :class="{ compactSelect: isSeedAudio || isSunoMusic }"
             filterable
             :loading="modelsLoading"
             :disabled="busy"
@@ -124,6 +243,17 @@
               hideBasicControls
               :disabled="busy || !selectedModel" />
           </template>
+          <template v-else-if="isSunoMusic">
+            <sunoMusicSettings
+              v-if="data.sunoMusic.custom || !data.sunoMusic.instrumental"
+              v-model:vocalGender="data.sunoMusic.vocalGender"
+              v-model:negativeTags="data.sunoMusic.negativeTags"
+              v-model:duration="data.sunoMusic.duration"
+              :custom="data.sunoMusic.custom"
+              :instrumental="data.sunoMusic.instrumental"
+              :limits="sunoLimits"
+              :disabled="busy || !selectedModel" />
+          </template>
           <generationSettings
             v-else
             v-model:language="data.language"
@@ -138,7 +268,7 @@
             <el-button
               class="sendButton"
               :icon="running ? IconPlayerStop : IconArrowUp"
-              :disabled="costBlocked || cancelling || deleting || uploading || transcribing || actions?.processing || (!generating && !pendingRecovery && (!canSubmitBase || !selectedModel))"
+              :disabled="costBlocked || cancelling || deleting || uploading || spawningTracks || transcribing || actions?.processing || (!generating && !pendingRecovery && (!canSubmitBase || !selectedModel))"
               :title="sendButtonTitle"
               :aria-label="sendButtonTitle"
               @click="running ? generationState.cancel().catch(error => showNodeError(error, '停止生成失败')) : startGeneration().catch(error => showNodeError(error, '音频生成失败'))" />
@@ -147,15 +277,17 @@
       </el-card>
     </template>
   </nodeSkeleton>
-  <audioActions ref="actions" v-model:pcmOptions="pcmOptions" :file="outputFile" :src="previewUrl" :disabled="generating || deleting || uploading || transcribing" @pause="player?.pause()" />
+  <audioActions ref="actions" v-model:pcmOptions="pcmOptions" :file="outputFile" :src="previewUrl" :disabled="generating || deleting || uploading || spawningTracks || transcribing" @pause="player?.pause()" />
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from "vue";
-import { ElButton, ElCard, ElOption, ElOptionGroup, ElSegmented } from "element-plus";
+import { computed, inject, onMounted, onScopeDispose, ref, shallowRef, watch } from "vue";
+import { useVueFlow, type Node } from "@vue-flow/core";
+import { ElButton, ElCard, ElInput, ElMessage, ElOption, ElOptionGroup, ElSegmented, ElSwitch } from "element-plus";
 import {
   IconAlertTriangle,
   IconArrowUp,
+  IconCopyPlus,
   IconFileText,
   IconGauge,
   IconInfoCircle,
@@ -173,6 +305,7 @@ import {
   getNodeModelKey,
   nodeSkeleton,
   nodeTools,
+  uploadNodeFile,
   useNode,
   useNodeInputs,
   useNodeModelMemory,
@@ -183,8 +316,11 @@ import {
   type NodeHandle,
   type NodeInputValue,
   type NodeMediaModel,
+  type NodeMediaResult,
+  type NodeMediaValue,
 } from "@wauleflow/nodes-scaffold/runtime";
 import { groupNodeModels } from "@wauleflow/node-shared/groupNodeModels";
+import mediaHistory from "@wauleflow/node-shared/mediaHistory";
 import modelLabel from "@wauleflow/node-shared/modelLabel";
 import modelSelect from "@wauleflow/node-shared/modelSelect";
 import { showNodeError } from "@wauleflow/node-shared/showNodeError";
@@ -203,6 +339,7 @@ import referenceItem from "@wauleflow/node-shared/referenceItem";
 import mediaPrice from "@wauleflow/node-shared/mediaPrice";
 import { useMediaPrice } from "@wauleflow/node-shared/useMediaPrice";
 import generationSettings from "./components/generationSettings.vue";
+import sunoMusicSettings from "./components/sunoMusicSettings.vue";
 import voicePicker from "./components/voicePicker.vue";
 import voiceDesignPanel from "./components/voiceDesignPanel.vue";
 import { formatOptions, languageOptions, sampleRateOptions } from "./audioSettings";
@@ -232,6 +369,21 @@ import {
   type VoiceDesignConfig,
   type VoiceDesignPatch,
 } from "./seedAudio";
+import {
+  buildMusicTracksFromResults,
+  buildSunoMusicOtherPayload,
+  composeSunoPrompt,
+  composeSunoStyle,
+  formatTrackDuration,
+  getMusicLimits,
+  isSunoMusicModel,
+  normalizeSunoMusicConfig,
+  resolveSunoMusicConfigPatch,
+  sunoModeOptions,
+  validateSunoMusicGeneration,
+  type MusicTrackItem,
+  type SunoMusicConfig,
+} from "./sunoMusic";
 
 defineOptions({
   inheritAttrs: false,
@@ -243,7 +395,18 @@ defineOptions({
 });
 
 const { id, node, nodeProps, nodeEvent, outputs, files, ai, updateNodeInternals } = useNode({ label: "音频生成", onModelsChanged: () => void refreshProviderModels() });
+const { addNodes, findNode, getNodes, nodeTypes } = useVueFlow();
+const batchHistory = inject<(action: () => Promise<void>) => Promise<void>>("batchCanvasHistory", action => action());
+
 type PromptModel = NonNullable<InstanceType<typeof promptInput>["$props"]["modelValue"]>;
+type SavedMediaTaskMeta = {
+  providerData?: {
+    remoteTaskId?: string;
+    music?: {
+      tracks?: { index?: number; title?: string; tags?: string; lyrics?: string; duration_ms?: number }[];
+    };
+  };
+};
 type AudioNodeData = {
   prompt: string;
   promptModel: PromptModel;
@@ -254,6 +417,9 @@ type AudioNodeData = {
   audioMode: SeedAudioMode;
   voice: string;
   voiceDesign: VoiceDesignConfig;
+  sunoMusic: SunoMusicConfig;
+  musicTracks?: MusicTrackItem[];
+  mediaTask?: SavedMediaTaskMeta | SavedMediaTaskMeta[];
   other: Record<string, unknown>;
 };
 
@@ -267,19 +433,26 @@ data.value.format ??= "wav";
 data.value.audioMode = isSeedAudioMode(data.value.audioMode) ? data.value.audioMode : "omni-dubbing";
 data.value.voice = typeof data.value.voice === "string" ? data.value.voice : "";
 data.value.voiceDesign = normalizeVoiceDesign(data.value.voiceDesign);
+data.value.sunoMusic = normalizeSunoMusicConfig(data.value.sunoMusic);
 data.value.other ??= {};
 
 const { refList, referenceMentions, materialMentions, selectMaterialReference, selectAssetReference, setReferencePreview, removeReference } = useNodeReferences();
 const models = shallowRef<NodeMediaModel[]>([]);
 const modelsLoading = ref(false);
 const uploading = ref(false);
+const spawningTracks = ref(false);
 const deleting = ref(false);
+const lyricsExpanded = ref(false);
 const toolMenu = ref<InstanceType<typeof mediaToolMenu>>();
+const history = ref<InstanceType<typeof mediaHistory>>();
 const player = ref<InstanceType<typeof audioPlayer>>();
 const actions = ref<InstanceType<typeof audioActions>>();
 const outputFile = computed(() => outputs.value.audio?.dataType === "AUDIO" ? outputs.value.audio.value : undefined);
 const pcmOptions = ref<Partial<PcmOptions>>({});
-watch(() => outputFile.value?.url, () => { pcmOptions.value = {}; }, { flush: "sync" });
+watch(() => outputFile.value?.url, () => {
+  pcmOptions.value = {};
+  lyricsExpanded.value = false;
+}, { flush: "sync" });
 const { processing: transcribing, transcribe, transcribeAsync, cancel: cancelTranscription, cancelAndWait: cancelTranscriptionAndWait } = useAudioTranscription(outputFile);
 
 let disposed = false;
@@ -293,11 +466,14 @@ const modelMemory = useNodeModelMemory("audio");
 useModelForm(data, selectedModel);
 const modelGroups = computed(() => groupNodeModels(models.value));
 const isSeedAudio = computed(() => isSeedAudioModel(selectedModel.value));
+const isSunoMusic = computed(() => isSunoMusicModel(selectedModel.value));
 const seedScenario = computed<AudioScenario>(() => getScenarioForMode(data.value.audioMode));
 const seedLimit = computed(() => getScenarioLimit(selectedModel.value, seedScenario.value));
+const sunoLimits = computed(() => getMusicLimits(selectedModel.value));
 const normalizedVoices = computed(() => normalizeAudioVoices(selectedModel.value?.voices));
 const selectedVoiceMeta = computed(() => normalizedVoices.value.find(item => item.voice === data.value.voice));
 const seedModeSegmentOptions = seedAudioModeOptions.map(item => ({ label: item.label, value: item.value }));
+const sunoModeSegmentOptions = sunoModeOptions.map(item => ({ label: item.label, value: item.value }));
 const hasVoiceDesign = computed(() => hasVoiceDesignContent(data.value.voiceDesign));
 const referenceSummary = computed(() => summarizeAudioReferences(refList.value));
 
@@ -315,14 +491,47 @@ watch([selectedModel, () => data.value.audioMode], ([choice, mode]) => {
 }, { immediate: true, flush: "sync" });
 
 const basePrompt = computed(() => composeBasePrompt(data.value.prompt, refList.value));
+const sunoStyleText = computed(() => composeSunoStyle(data.value.sunoMusic.style, data.value.sunoMusic.custom, data.value.sunoMusic.instrumental, refList.value));
+const sunoPromptText = computed(() => composeSunoPrompt(data.value.sunoMusic, data.value.prompt, refList.value));
 const generationPrompt = computed(() => isSeedAudio.value
   ? composeSeedAudioPrompt(data.value.audioMode, data.value.prompt, refList.value, data.value.voiceDesign)
-  : basePrompt.value);
+  : isSunoMusic.value
+    ? sunoPromptText.value
+    : basePrompt.value);
 
 const seedPromptLength = computed(() => countPromptChars(generationPrompt.value));
 const seedMaxPromptLength = computed(() => seedLimit.value.maxPromptLength);
 const seedPromptOverLimit = computed(() => isSeedAudio.value && seedPromptLength.value > seedMaxPromptLength.value);
-const canSubmitBase = computed(() => Boolean(basePrompt.value));
+const sunoStyleLength = computed(() => countPromptChars(sunoStyleText.value));
+const sunoStyleOverLimit = computed(() => isSunoMusic.value && data.value.sunoMusic.custom && sunoStyleLength.value > sunoLimits.value.styleMaxChars);
+const sunoPromptLength = computed(() => countPromptChars(sunoPromptText.value));
+const sunoMaxPromptLength = computed(() => data.value.sunoMusic.custom ? sunoLimits.value.lyricsMaxChars : sunoLimits.value.promptMaxChars);
+const sunoPrimaryCounter = computed(() => {
+  if (data.value.sunoMusic.custom && data.value.sunoMusic.instrumental) {
+    return { current: sunoStyleLength.value, max: sunoLimits.value.styleMaxChars, overLimit: sunoStyleOverLimit.value };
+  }
+  return {
+    current: sunoPromptLength.value,
+    max: sunoMaxPromptLength.value,
+    overLimit: sunoPromptLength.value > sunoMaxPromptLength.value,
+  };
+});
+const sunoHeaderModeChip = computed(() => {
+  if (data.value.sunoMusic.custom) {
+    return data.value.sunoMusic.instrumental ? "自定义纯音乐" : "自定义歌词歌曲";
+  }
+  return data.value.sunoMusic.instrumental ? "灵感纯音乐" : "灵感歌曲";
+});
+const showPromptInput = computed(() => !(isSunoMusic.value && data.value.sunoMusic.custom && data.value.sunoMusic.instrumental));
+
+const canSubmitBase = computed(() => {
+  if (isSunoMusic.value) {
+    if (!data.value.sunoMusic.custom) return Boolean(sunoPromptText.value);
+    if (data.value.sunoMusic.instrumental) return Boolean(sunoStyleText.value);
+    return Boolean(sunoStyleText.value && sunoPromptText.value);
+  }
+  return Boolean(basePrompt.value);
+});
 
 const seedValidation = computed(() => {
   if (!isSeedAudio.value || !selectedModel.value) return undefined;
@@ -336,7 +545,25 @@ const seedValidation = computed(() => {
   });
 });
 
+const sunoValidation = computed(() => {
+  if (!isSunoMusic.value || !selectedModel.value) return undefined;
+  return validateSunoMusicGeneration({
+    model: selectedModel.value,
+    config: data.value.sunoMusic,
+    userPrompt: data.value.prompt,
+    references: refList.value,
+  });
+});
+
 const promptPlaceholder = computed(() => {
+  if (isSunoMusic.value) {
+    if (data.value.sunoMusic.custom) {
+      return "输入歌词，支持 [Verse]、[Chorus]、[Bridge] 等结构标签（最多 5,000 字）";
+    }
+    return data.value.sunoMusic.instrumental
+      ? "描述纯音乐风格、乐器、情绪与氛围，如：深夜城市 lo-fi 钢琴配雨声（最多 3,000 字）"
+      : "描述歌曲主题、风格与情绪，AI 将自动作词作曲（最多 3,000 字）";
+  }
   if (!isSeedAudio.value) return "描述您想要的音频效果或输入待朗读文本";
   if (data.value.audioMode === "text-reading") return "输入待朗读的文本内容（最多 300 字，需选择官方音色）";
   if (data.value.audioMode === "voice-design") return "输入需要该音色朗读的台词与停顿、情绪等表演指令（最多 10,000 字）";
@@ -391,6 +618,22 @@ type ReferenceNotice = {
 
 const activeNotice = computed<ReferenceNotice | null>(() => {
   const summary = referenceSummary.value;
+  if (isSunoMusic.value) {
+    if (summary.mediaCount > 0) {
+      return { level: "error", text: "Suno 音乐模型不支持参考图片、视频或音频，请移除非文本参考素材（仅支持连入文本节点）" };
+    }
+    if (sunoStyleOverLimit.value) {
+      return { level: "error", text: `风格词共 ${sunoStyleLength.value} 字，超过 ${sunoLimits.value.styleMaxChars} 字上限` };
+    }
+    if (!data.value.sunoMusic.custom && sunoPromptLength.value > sunoLimits.value.promptMaxChars) {
+      return { level: "error", text: `灵感描述共 ${sunoPromptLength.value} 字，超过 ${sunoLimits.value.promptMaxChars} 字上限` };
+    }
+    if (data.value.sunoMusic.custom && !data.value.sunoMusic.instrumental && sunoPromptLength.value > sunoLimits.value.lyricsMaxChars) {
+      return { level: "error", text: `歌词共 ${sunoPromptLength.value} 字，超过 ${sunoLimits.value.lyricsMaxChars} 字上限` };
+    }
+    return null;
+  }
+
   if (!isSeedAudio.value) {
     if (summary.videoCount > 0) {
       return { level: "error", text: "当前音频模型不支持参考视频，请移除参考视频或切换至 Seed Audio 1.5 模型" };
@@ -448,6 +691,14 @@ const activeNotice = computed<ReferenceNotice | null>(() => {
 const generationInput = computed<Omit<NodeAudioRequest, "directory"> | undefined>(() => {
   const choice = selectedModel.value;
   if (!choice) return;
+  if (isSunoMusic.value) {
+    return {
+      ...getNodeModelIdentity(choice),
+      prompt: sunoPromptText.value,
+      other: buildSunoMusicOtherPayload(data.value.sunoMusic, sunoStyleText.value),
+      outputDirectory: `assets/${id}`,
+    };
+  }
   if (isSeedAudio.value) {
     const scenario = seedScenario.value;
     const allowMedia = scenario === "omni-dubbing";
@@ -485,28 +736,186 @@ const generationInput = computed<Omit<NodeAudioRequest, "directory"> | undefined
   };
 });
 
+function syncMusicTracksFromTask(savedTask: SavedMediaTaskMeta | undefined, results: readonly NodeMediaResult[]) {
+  const tracks = buildMusicTracksFromResults(results, savedTask?.providerData);
+  const hasRichMeta = tracks.some(track => Boolean(track.title || track.tags || track.lyrics || track.durationMs));
+  if (tracks.length > 1 || hasRichMeta || isSunoMusic.value) {
+    data.value.musicTracks = tracks;
+    return;
+  }
+  delete data.value.musicTracks;
+}
+
 const mediaQuote = useMediaPrice(ai, "audio", () => generationInput.value, () => selectedModel.value?.supportsPrice === true);
-const generationState = useNodeGeneration(outputs, () => generationController?.abort(), { ai, models, quote: mediaQuote });
-const { generating, running, costBlocked, pendingRecovery, cancelling } = generationState;
-const busy = computed(() => generating.value || uploading.value || deleting.value || transcribing.value || !!actions.value?.processing);
+const generationState = useNodeGeneration(outputs, () => generationController?.abort(), {
+  ai,
+  models,
+  quote: mediaQuote,
+  recover(results, tasks) {
+    const recovered = results[0] ?? [];
+    if (recovered.length) {
+      syncMusicTracksFromTask(tasks[0] as SavedMediaTaskMeta | undefined, recovered);
+    }
+    return Promise.resolve(recovered);
+  },
+});
+const { generating, running, progress, costBlocked, pendingRecovery, cancelling } = generationState;
+const busy = computed(() => generating.value || uploading.value || spawningTracks.value || deleting.value || transcribing.value || !!actions.value?.processing);
 watch(busy, value => { if (!value && modelsRefreshPending) void refreshProviderModels(); });
 const previewUrl = files.useFileUrl(outputFile, error => showNodeError(error, "音频读取失败"));
+
+const nodeProcessing = computed(() => {
+  if (running.value) {
+    const percent = progress.value !== undefined && progress.value > 0 ? ` ${progress.value}%` : "";
+    const text = isSunoMusic.value
+      ? (percent ? `正在生成音乐${percent}` : "正在生成音乐…")
+      : (percent ? `生成中${percent}` : "生成中…");
+    return {
+      text,
+      cancelling: cancelling.value,
+      cancel: () => void generationState.cancel().catch(error => showNodeError(error, "停止生成失败")),
+    };
+  }
+  return uploading.value || spawningTracks.value;
+});
+
+const activeMusicTracks = computed(() => {
+  const tracks = Array.isArray(data.value.musicTracks) ? data.value.musicTracks : [];
+  const currentUrl = outputFile.value?.url;
+  if (!tracks.length || !currentUrl) return [];
+  return tracks.some(track => track.fileUrl === currentUrl) ? tracks : [];
+});
+
+const activeMusicTrack = computed(() => activeMusicTracks.value.find(track => track.fileUrl === outputFile.value?.url));
+const activeMusicTrackMeta = computed(() => {
+  const track = activeMusicTrack.value;
+  if (!track) return undefined;
+  if (!track.title && !track.tags && !track.lyrics) return undefined;
+  return track;
+});
+const otherMusicTracks = computed(() => activeMusicTracks.value.filter(track => track.fileUrl !== outputFile.value?.url));
+const canSpawnOtherTracks = computed(() => otherMusicTracks.value.length > 0 && Boolean(nodeTypes?.value?.["remote-audioNode"]));
 
 const sendButtonTitle = computed(() => {
   if (running.value) return "停止生成";
   if (pendingRecovery.value) return "复查任务";
+  if (isSunoMusic.value && sunoValidation.value && !sunoValidation.value.valid) {
+    return sunoValidation.value.errors[0] || "生成音乐";
+  }
   if (isSeedAudio.value && seedValidation.value && !seedValidation.value.valid) {
     return seedValidation.value.errors[0] || "生成音频";
   }
-  return "生成音频";
+  return isSunoMusic.value ? "生成音乐" : "生成音频";
 });
 
+function updateSunoCustom(value: boolean) {
+  data.value.sunoMusic.custom = value;
+}
+
+function selectMusicTrack(track: MusicTrackItem) {
+  if (busy.value) return;
+  player.value?.pause();
+  outputs.value.audio = { dataType: "AUDIO", value: { url: track.fileUrl, mimeType: track.mimeType || "audio/mpeg" } };
+}
+
+function audioExtensionFromMime(mimeType: string, fallbackUrl?: string): string {
+  const normalized = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (normalized === "audio/wav" || normalized === "audio/x-wav") return "wav";
+  if (normalized === "audio/mp4" || normalized === "audio/x-m4a" || normalized === "audio/m4a") return "m4a";
+  if (normalized === "audio/aac") return "aac";
+  if (normalized === "audio/ogg") return "ogg";
+  if (normalized === "audio/flac") return "flac";
+  const extFromUrl = fallbackUrl?.split(".").at(-1)?.toLowerCase();
+  if (extFromUrl && /^[a-z0-9]{2,5}$/.test(extFromUrl)) return extFromUrl;
+  return "mp3";
+}
+
+async function spawnOtherMusicTracks(targetIndices?: number[], signal?: AbortSignal) {
+  if (busy.value || disposed) throw new Error("音频正在处理或节点已关闭，请稍后重试");
+  if (!nodeTypes?.value?.["remote-audioNode"]) throw new Error("当前画布未启用音频节点插件");
+  const tracks = activeMusicTracks.value;
+  if (!tracks.length) throw new Error("当前没有可派发的音乐曲目版本");
+  const selectedTracks = targetIndices?.length
+    ? targetIndices.map(index => {
+        const found = tracks[index];
+        if (!found) throw new Error(`未找到第 ${index + 1} 个音乐版本`);
+        return found;
+      })
+    : otherMusicTracks.value;
+  if (!selectedTracks.length) throw new Error("没有其余曲目版本需要派发");
+
+  spawningTracks.value = true;
+  const pendingIds: string[] = [];
+  const createdNodes: Node[] = [];
+  let workspace: ReturnType<typeof files.getWorkspaceFiles> | undefined;
+  let committed = false;
+  try {
+    workspace = files.getWorkspaceFiles();
+    for (const track of selectedTracks) {
+      signal?.throwIfAborted();
+      const content = await workspace.read(track.fileUrl);
+      signal?.throwIfAborted();
+      const childId = crypto.randomUUID();
+      pendingIds.push(childId);
+      const mimeType = track.mimeType || getMediaMimeType({ name: track.fileUrl, type: "" }) || "audio/mpeg";
+      const ext = audioExtensionFromMime(mimeType, track.fileUrl);
+      const childPath = await uploadNodeFile(workspace, childId, new File([content], `track-${track.index + 1}.${ext}`, { type: mimeType }));
+      signal?.throwIfAborted();
+      const versionLabel = `版本 ${track.index + 1}`;
+      const label = track.title ? `${track.title}（${versionLabel}）` : `${node.data?.label || "音乐生成"} · ${versionLabel}`;
+      createdNodes.push({
+        id: childId,
+        type: "remote-audioNode",
+        position: { x: 0, y: 0 },
+        data: {
+          label,
+          outputs: { audio: { dataType: "AUDIO", value: { url: childPath, mimeType } } },
+        },
+      });
+    }
+    const current = findNode(id);
+    if (!current || !nodeTypes?.value?.["remote-audioNode"]) return { nodeIds: [] as string[] };
+    const tileWidth = 360;
+    const rowHeight = 200;
+    const x = current.computedPosition.x + (current.dimensions.width || 360) + 80;
+    let y = current.computedPosition.y;
+    const totalHeight = createdNodes.length * rowHeight;
+    for (const other of [...getNodes.value].sort((left, right) => left.computedPosition.y - right.computedPosition.y)) {
+      const position = other.computedPosition;
+      const otherWidth = other.dimensions.width || 360;
+      const otherHeight = other.dimensions.height || 180;
+      if (position.x < x + tileWidth && position.x + otherWidth > x && position.y < y + totalHeight && position.y + otherHeight > y) {
+        y = position.y + otherHeight + 36;
+      }
+    }
+    createdNodes.forEach((item, idx) => {
+      item.position = { x, y: y + idx * rowHeight };
+    });
+    await batchHistory(async () => {
+      signal?.throwIfAborted();
+      addNodes(createdNodes);
+      committed = true;
+    });
+    ElMessage.success(`已派发 ${createdNodes.length} 个独立音频节点`);
+    return { nodeIds: createdNodes.map(item => item.id) };
+  } finally {
+    spawningTracks.value = false;
+    if (!committed && workspace && pendingIds.length) {
+      await Promise.allSettled(pendingIds.map(childId => workspace!.remove(`assets/${childId}`, true)));
+    }
+  }
+}
+
 function referencesAllowed(values: NodeInputValue[]) {
+  if (isSunoMusicModel(selectedModel.value)) {
+    return values.every(item => item.dataType === "STRING");
+  }
   return canConnectAudioReferences(selectedModel.value, data.value.audioMode, values);
 }
 
 const inputs = useNodeInputs();
 nodeEvent.on("canConnect", (connection, context) => referencesAllowed(inputs.getConnectionValues("in", connection, context)));
+nodeEvent.on("copy", () => ({ mediaTask: undefined, musicTracks: undefined }));
 
 onMounted(() => {
   window.addEventListener("wauleflow:plugin-installed", refreshProviderModels);
@@ -572,7 +981,15 @@ async function startGeneration() {
   const input = generationInput.value;
   if (!choice || !input) throw new Error("请先选择音频模型");
 
-  if (isSeedAudio.value) {
+  if (isSunoMusic.value) {
+    const validation = validateSunoMusicGeneration({
+      model: choice,
+      config: data.value.sunoMusic,
+      userPrompt: data.value.prompt,
+      references: refList.value,
+    });
+    if (!validation.valid) throw new Error(validation.errors[0]);
+  } else if (isSeedAudio.value) {
     const validation = validateSeedAudioGeneration({
       model: choice,
       mode: data.value.audioMode,
@@ -595,11 +1012,14 @@ async function startGeneration() {
   const controller = new AbortController();
   generationController = controller;
   generation = generationState.run(async directory => {
-    const [result] = await generationState.generate("audio", { ...input, directory }, controller.signal);
+    const results = await generationState.generate("audio", { ...input, directory }, controller.signal);
     controller.signal.throwIfAborted();
-    if (!result) throw new Error("供应商未返回音频");
-    outputs.value.audio = { dataType: "AUDIO", value: { url: result.path, mimeType: result.mimeType } };
-  }).catch(error => showNodeError(error, "音频生成失败")).finally(() => {
+    const first = results[0];
+    if (!first) throw new Error("供应商未返回音频");
+    outputs.value.audio = { dataType: "AUDIO", value: { url: first.path, mimeType: first.mimeType } };
+    const savedTask = Array.isArray(data.value.mediaTask) ? data.value.mediaTask[0] : data.value.mediaTask;
+    syncMusicTracksFromTask(savedTask, results);
+  }).catch(error => showNodeError(error, isSunoMusic.value ? "音乐生成失败" : "音频生成失败")).finally(() => {
     generationController = undefined;
   });
   return { status: "generating" };
@@ -630,11 +1050,29 @@ async function setAudioFile(file: File, canCommit?: () => boolean): Promise<stri
   }
 }
 
+async function listHistoryItemsFallback(): Promise<NodeMediaValue[]> {
+  const { entries } = await files.getWorkspaceFiles().list(`assets/${id}`).catch((error: { response?: { data?: { data?: { code?: string } } } }) => {
+    if (error.response?.data?.data?.code !== "ENOENT") throw error;
+    return { entries: [] };
+  });
+  const results = new Map<string, NodeMediaValue>();
+  for (const entry of entries) {
+    const mimeType = getMediaMimeType({ name: entry.name, type: "" });
+    if (entry.type === "file" && mimeType.startsWith("audio/")) {
+      const url = entry.path.replaceAll("\\", "/");
+      results.set(url, { url, mimeType });
+    }
+  }
+  const current = outputFile.value && { ...outputFile.value, url: outputFile.value.url.replaceAll("\\", "/") };
+  if (current) results.set(current.url, current);
+  return [...results.values()].sort((left, right) => left.url.localeCompare(right.url, "zh-CN", { numeric: true }));
+}
+
 nodeEvent.on("save", reason => {
-  if (uploading.value || (reason === "reload" && busy.value)) throw new Error("音频处理中，请完成或取消后再刷新节点");
+  if (uploading.value || spawningTracks.value || (reason === "reload" && busy.value)) throw new Error("音频处理中，请完成或取消后再刷新节点");
 });
 nodeEvent.on("delete", async () => {
-  if (uploading.value) throw new Error("音频正在替换，请稍后删除节点");
+  if (uploading.value || spawningTracks.value) throw new Error("音频正在处理，请稍后删除节点");
   deleting.value = true;
   try {
     await generationState.cancel(false);
@@ -647,40 +1085,61 @@ nodeEvent.on("delete", async () => {
 
 function getConfig() {
   const seedActive = isSeedAudio.value;
+  const sunoActive = isSunoMusic.value;
   const currentLimit = seedLimit.value;
   const currentScenario = seedScenario.value;
   return {
     config: {
       providerId: selectedModel.value?.providerId ?? "",
       modelId: selectedModel.value?.modelId ?? "",
-      language: data.value.language,
-      sampleRate: data.value.sampleRate,
-      format: data.value.format,
-      ...(seedActive ? {
+      ...(sunoActive ? {
+        custom: data.value.sunoMusic.custom,
+        instrumental: data.value.sunoMusic.instrumental,
+        style: data.value.sunoMusic.style,
+        title: data.value.sunoMusic.title,
+        negativeTags: data.value.sunoMusic.negativeTags,
+        vocalGender: data.value.sunoMusic.vocalGender,
+        ...(data.value.sunoMusic.duration !== undefined ? { duration: data.value.sunoMusic.duration } : {}),
+      } : seedActive ? {
+        language: data.value.language,
+        sampleRate: data.value.sampleRate,
+        format: data.value.format,
         mode: data.value.audioMode,
         scenario: currentScenario,
         voice: data.value.voice,
         voiceLabel: selectedVoiceMeta.value?.displayLabel ?? "",
         voiceDesign: { ...data.value.voiceDesign, traits: [...data.value.voiceDesign.traits] },
-      } : (data.value.voice ? { voice: data.value.voice } : {})),
+      } : {
+        language: data.value.language,
+        sampleRate: data.value.sampleRate,
+        format: data.value.format,
+        ...(data.value.voice ? { voice: data.value.voice } : {}),
+      }),
       other: { ...data.value.other },
     },
     models: models.value,
-    languages: languageOptions,
-    sampleRates: sampleRateOptions,
-    formats: formatOptions,
-    inputLimits: seedActive
-      ? {
-          text: "unlimited",
-          scenario: currentScenario,
-          maxPromptLength: currentLimit.maxPromptLength,
-          voiceRequired: currentLimit.voiceRequired,
-          maxImages: currentLimit.maxImages,
-          maxAudios: currentLimit.maxAudios,
-          maxVideos: currentLimit.maxVideos,
-          imageExclusiveWithAudioVideo: currentLimit.imageExclusiveWithAudioVideo,
-        }
-      : { text: "unlimited", imageOrAudio: 1, videos: 0 },
+    ...(sunoActive ? {
+      musicLimits: sunoLimits.value,
+      ...(activeMusicTracks.value.length ? { musicTracks: activeMusicTracks.value } : {}),
+    } : {
+      languages: languageOptions,
+      sampleRates: sampleRateOptions,
+      formats: formatOptions,
+    }),
+    inputLimits: sunoActive
+      ? { text: "unlimited", images: 0, audios: 0, videos: 0 }
+      : seedActive
+        ? {
+            text: "unlimited",
+            scenario: currentScenario,
+            maxPromptLength: currentLimit.maxPromptLength,
+            voiceRequired: currentLimit.voiceRequired,
+            maxImages: currentLimit.maxImages,
+            maxAudios: currentLimit.maxAudios,
+            maxVideos: currentLimit.maxVideos,
+            imageExclusiveWithAudioVideo: currentLimit.imageExclusiveWithAudioVideo,
+          }
+        : { text: "unlimited", imageOrAudio: 1, videos: 0 },
     ...(seedActive ? {
       seedAudio: {
         modes: seedAudioModeOptions,
@@ -711,6 +1170,13 @@ type AudioConfigPatch = {
   scenario?: AudioScenario;
   voice?: string;
   voiceDesign?: VoiceDesignPatch;
+  custom?: boolean;
+  instrumental?: boolean;
+  style?: string;
+  title?: string;
+  negativeTags?: string;
+  vocalGender?: string;
+  duration?: number | null;
   other?: Record<string, unknown>;
 };
 
@@ -727,6 +1193,44 @@ async function applyAudioConfig(args: AudioConfigPatch, signal: AbortSignal | un
 
   const sameModel = choice === selectedModel.value;
   const targetIsSeedAudio = isSeedAudioModel(choice);
+  const targetIsSunoMusic = isSunoMusicModel(choice);
+
+  if (targetIsSunoMusic) {
+    if (args.mode !== undefined || args.scenario !== undefined || sanitizeVoiceDesignPatch(args.voiceDesign) !== undefined || args.voice !== undefined) {
+      throw new Error("Suno 音乐模型不支持语音音色或 Seed Audio 场景配置");
+    }
+    const nextMusic = resolveSunoMusicConfigPatch(
+      choice,
+      data.value.sunoMusic,
+      {
+        custom: args.custom,
+        instrumental: args.instrumental,
+        style: args.style,
+        title: args.title,
+        negativeTags: args.negativeTags,
+        vocalGender: args.vocalGender,
+        duration: args.duration,
+        other: args.other,
+      },
+      sameModel,
+    );
+    data.value.model = getNodeModelKey(choice);
+    data.value.sunoMusic = nextMusic;
+    data.value.other = {};
+    return getConfig();
+  }
+
+  if (
+    args.custom !== undefined
+    || args.instrumental !== undefined
+    || args.style !== undefined
+    || args.title !== undefined
+    || args.negativeTags !== undefined
+    || args.vocalGender !== undefined
+    || args.duration !== undefined
+  ) {
+    throw new Error("当前模型不支持 Suno 音乐生成参数，请先选择 suno-v6 或 suno-v6.1 模型");
+  }
 
   if (args.language !== undefined && !languageOptions.some(item => item.value === args.language)) throw new Error("请选择 getConfig 返回的有效语种");
   if (args.sampleRate !== undefined && !sampleRateOptions.includes(args.sampleRate)) throw new Error("请选择 getConfig 返回的有效采样率");
@@ -772,7 +1276,7 @@ async function applyAudioConfig(args: AudioConfigPatch, signal: AbortSignal | un
 
 nodeTools.register({
   name: "getConfig",
-  description: "读取此音频生成节点的配置、自定义配置 other、可选音频模型、语种、采样率、输出格式与输入数量限制；当模型为 seed-audio-1.5 时额外返回 mode（omni-dubbing/voice-design/text-reading）、scenario、voice、voiceDesign、可用音色分类统计及多模态参考限制（支持参考视频≤1、参考音频≤6 或参考图片≤1且互斥）",
+  description: "读取此音频生成节点的配置、可选音频模型与输入数量限制；当模型为 suno-v6/suno-v6.1 时返回音乐参数（custom/instrumental/style/title/negativeTags/vocalGender/duration）、musicLimits 与本次多首曲目列表 musicTracks；当模型为 seed-audio-1.5 时返回 mode/scenario/voice/voiceDesign 与音色分类统计",
   parameters: z.strictObject({}),
   async execute(_args, { signal }) {
     signal?.throwIfAborted();
@@ -784,10 +1288,17 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setConfig",
-  description: "修改音频生成模型、Seed Audio 模式（omni-dubbing/voice-design/text-reading）/场景（scenario）、官方音色（voice，可传 voice_id、唯一音色名或 auto 切回自动）、音色设计（voiceDesign）、语种、采样率、格式或自定义配置 other；先用 getConfig 查询选项，providerId 与 modelId 必须同时提供；不修改提示词、不启动生成",
+  description: "修改音频生成模型及参数：Suno V6 / V6.1 支持 custom（false 灵感模式 / true 自定义模式）、instrumental（true 纯音乐）、style（风格词，自定义必填）、title（标题，可选）、negativeTags（排除风格）、vocalGender（Male/Female/留空）、duration（10–360 秒整数）；Seed Audio 支持 mode/scenario/voice/voiceDesign；先用 getConfig 查询，providerId 与 modelId 必须同时提供；不修改提示词、不启动生成",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
+    custom: z.boolean().optional(),
+    instrumental: z.boolean().optional(),
+    style: z.string().max(1000).optional(),
+    title: z.string().max(80).optional(),
+    negativeTags: z.string().max(1000).optional(),
+    vocalGender: z.string().max(32).optional(),
+    duration: z.number().int().min(10).max(360).nullable().optional(),
     mode: z.enum(["omni-dubbing", "voice-design", "text-reading"]).optional(),
     scenario: z.enum(["text-reading", "omni-dubbing"]).optional(),
     voice: z.string().min(1).max(256).optional(),
@@ -804,7 +1315,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setPrompt",
-  description: "修改此节点的音频生成提示词或待朗读文本，仅接收 prompt，支持 {{ref 1}} 等参考标记；音色设计模式下 prompt 填写待朗读台词与表演指令，音色特征通过 setConfig 的 voiceDesign 配置；不启动生成",
+  description: "修改此节点的提示词、歌词或待朗读文本（仅接收 prompt，支持 {{ref 1}} 等文本引用标记）；Suno 灵感模式填灵感描述，自定义歌曲模式填歌词（自定义纯音乐可留空）；不启动生成",
   parameters: z.strictObject({ prompt: z.string() }),
   execute({ prompt }) {
     if (deleting.value || disposed) throw new Error("节点正在删除或已关闭，请稍后修改");
@@ -816,7 +1327,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "generateAudio",
-  description: "使用当前提示词、模型、模式/音色/音色设计（seed-audio-1.5）或语种/采样率/格式（普通模型）以及已连入的参考视频、参考音频、参考图片和文本启动后台生成；立即返回已开始，用 getGenerationStatus 查询结果、cancelGeneration 停止",
+  description: "使用当前配置与提示词/歌词/风格词启动后台音频或音乐生成；立即返回已开始，用 getGenerationStatus 查询进度与结果（含脱敏 music 曲目元数据）、cancelGeneration 停止",
   parameters: z.strictObject({}),
   execute(_args, { signal }) {
     signal?.throwIfAborted();
@@ -826,10 +1337,17 @@ nodeTools.register({
 
 nodeTools.register({
   name: "configureAndGenerateAudio",
-  description: "一步设置音频生成参数（模型、Seed Audio 模式 mode / 场景 scenario、音色 voice、音色设计 voiceDesign、语种 language、采样率 sampleRate、输出格式 format、自定义配置 other 与提示词/台词 prompt）并立即启动后台音频生成；参考视频/音频/图片需提前连入本节点输入端口 in；未传模型时沿用当前选中模型或首个可用模型；立即返回已开始，用 getGenerationStatus 查询结果",
+  description: "一步设置音频或音乐生成参数（Suno V6 / V6.1 的 custom/instrumental/style/title/negativeTags/vocalGender/duration，或 Seed Audio 的 mode/scenario/voice/voiceDesign）与 prompt（灵感描述/歌词/台词）并立即启动后台生成；自定义纯音乐可省略 prompt；立即返回已开始，用 getGenerationStatus 查询结果",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
+    custom: z.boolean().optional(),
+    instrumental: z.boolean().optional(),
+    style: z.string().max(1000).optional(),
+    title: z.string().max(80).optional(),
+    negativeTags: z.string().max(1000).optional(),
+    vocalGender: z.string().max(32).optional(),
+    duration: z.number().int().min(10).max(360).nullable().optional(),
     mode: z.enum(["omni-dubbing", "voice-design", "text-reading"]).optional(),
     scenario: z.enum(["text-reading", "omni-dubbing"]).optional(),
     voice: z.string().min(1).max(256).optional(),
@@ -844,13 +1362,85 @@ nodeTools.register({
     signal?.throwIfAborted();
     const { prompt: promptValue, ...configPatch } = args;
     const configResult = await applyAudioConfig(configPatch, signal, true);
-    if (promptValue !== undefined && (promptValue.trim().length > 0 || !data.value.prompt.trim())) {
+    if (promptValue !== undefined && (promptValue.trim().length > 0 || (isSunoMusic.value && data.value.sunoMusic.custom && data.value.sunoMusic.instrumental) || !data.value.prompt.trim())) {
       data.value.prompt = promptValue;
-      data.value.promptModel = promptValue.split("\n").map(text => [{ type: "Write", text }]);
+      data.value.promptModel = promptValue ? promptValue.split("\n").map(text => [{ type: "Write", text }]) : [];
     }
     signal?.throwIfAborted();
     const started = await startGeneration();
     return { ...started, config: configResult.config, prompt: data.value.prompt };
+  },
+});
+
+nodeTools.register({
+  name: "selectMusicTrack",
+  description: "切换当前节点由 Suno 一次生成的多首音乐版本（传入 0 基 index 或 fileUrl），立即更新当前节点 audio 输出并流向下游",
+  parameters: z.strictObject({
+    index: z.number().int().min(0).optional(),
+    fileUrl: z.string().trim().min(1).max(4096).optional(),
+  }).refine(args => args.index !== undefined || args.fileUrl !== undefined, "请传入 index 或 fileUrl"),
+  execute({ index, fileUrl }) {
+    if (busy.value || disposed) throw new Error("音频正在处理或节点已关闭，请稍后切换");
+    const tracks = activeMusicTracks.value;
+    if (!tracks.length) throw new Error("当前节点没有可切换的音乐曲目版本");
+    const matched = index !== undefined
+      ? tracks[index]
+      : tracks.find(item => item.fileUrl === fileUrl?.replaceAll("\\", "/"));
+    if (!matched) throw new Error("未找到对应的音乐曲目版本");
+    selectMusicTrack(matched);
+    return { selected: matched, total: tracks.length };
+  },
+});
+
+nodeTools.register({
+  name: "spawnMusicTrackNodes",
+  description: "将当前 Suno 生成结果中的其余版本（或指定 0 基 indices）派生为画布右侧独立的音频节点（remote-audioNode）",
+  parameters: z.strictObject({
+    indices: z.array(z.number().int().min(0)).min(1).max(16).optional(),
+  }),
+  execute({ indices }, { signal }) {
+    return spawnOtherMusicTracks(indices, signal);
+  },
+});
+
+nodeTools.register({
+  name: "listHistory",
+  description: "列出当前音频生成节点保存的所有历史输出音频记录",
+  parameters: z.strictObject({}),
+  async execute(_args, { signal }) {
+    signal?.throwIfAborted();
+    const items = history.value ? await history.value.listItems() : await listHistoryItemsFallback();
+    signal?.throwIfAborted();
+    return {
+      current: outputFile.value ?? null,
+      total: items.length,
+      items,
+    };
+  },
+});
+
+nodeTools.register({
+  name: "selectHistory",
+  description: "将历史记录中的指定音频（传入 listHistory 返回的 url 或文件名）切换为当前节点输出",
+  parameters: z.strictObject({
+    url: z.string().trim().min(1).max(4096),
+  }),
+  async execute({ url }, { signal }) {
+    signal?.throwIfAborted();
+    if (busy.value || disposed) throw new Error("当前节点正在处理中，无法切换历史记录");
+    if (history.value) {
+      const selected = await history.value.selectItem(url);
+      return { selected };
+    }
+    const normalized = url.trim().replaceAll("\\", "/");
+    const items = await listHistoryItemsFallback();
+    signal?.throwIfAborted();
+    const matched = items.find(item => item.url === normalized)
+      ?? items.find(item => item.url.split("/").at(-1) === normalized);
+    if (!matched) throw new Error(`未找到匹配的历史记录：${url}`);
+    const selected = { ...matched };
+    outputs.value.audio = { dataType: "AUDIO", value: selected };
+    return { selected };
   },
 });
 
@@ -895,27 +1485,175 @@ registerAudioNodeTools({
   position: relative;
   min-height: 144px;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
 
   .nodeSkeleton.resized & {
     height: 100%;
     min-height: 0;
-    align-items: flex-start;
+    justify-content: flex-start;
 
     .audioEmpty { height: 100%; min-height: 0; }
   }
 
   .audioPreview { display: block; width: 100%; border-radius: var(--el-border-radius-base); }
   .audioEmpty { display: grid; place-items: center; width: 100%; min-height: 144px; color: var(--el-text-color-placeholder); }
+
+  .musicTracksBar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--el-border-color-lighter);
+    background: var(--el-fill-color-lighter);
+    text-align: left;
+
+    .trackSwitchRow {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+
+      .trackTabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        min-width: 0;
+
+        .trackTab {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding: 3px 8px;
+          border: 1px solid var(--el-border-color-lighter);
+          border-radius: 6px;
+          background: var(--el-bg-color);
+          color: var(--el-text-color-secondary);
+          font-family: inherit;
+          font-size: 11px;
+          line-height: 16px;
+          cursor: pointer;
+          transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+
+          &:hover:not(:disabled) {
+            border-color: var(--el-border-color-darker);
+            color: var(--el-text-color-primary);
+          }
+
+          &.active {
+            border-color: var(--el-color-primary);
+            background: var(--el-color-primary-light-9);
+            color: var(--el-color-primary);
+            font-weight: 600;
+          }
+
+          &:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+          }
+
+          .trackDuration {
+            opacity: 0.78;
+            font-variant-numeric: tabular-nums;
+          }
+        }
+      }
+
+      .spawnButton {
+        flex-shrink: 0;
+        height: 22px;
+        padding: 0 6px;
+        font-size: 11px;
+      }
+    }
+
+    .trackMetaRow {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+
+      .trackMetaText {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        flex: 1;
+        min-width: 0;
+
+        .trackTitle {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: var(--el-text-color-primary);
+          font-size: 12px;
+          font-weight: 600;
+          line-height: 16px;
+        }
+
+        .trackTags {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: var(--el-text-color-secondary);
+          font-size: 11px;
+          line-height: 15px;
+        }
+      }
+
+      .lyricsToggle {
+        flex-shrink: 0;
+        height: 20px;
+        padding: 0 6px;
+        font-size: 11px;
+      }
+    }
+
+    .trackLyrics {
+      margin: 2px 0 0;
+      padding: 8px;
+      max-height: 140px;
+      overflow: auto;
+      border-radius: 6px;
+      background: var(--el-bg-color);
+      border: 1px solid var(--el-border-color-lighter);
+      color: var(--el-text-color-regular);
+      font-family: inherit;
+      font-size: 11px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  }
 }
 
 .promptCard {
-  .seedAudioHeader {
+  .seedAudioHeader,
+  .sunoHeader {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     margin-bottom: 10px;
+
+    .sunoControls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+
+      .instrumentalSwitch {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--el-text-color-regular);
+        font-size: 12px;
+        white-space: nowrap;
+        cursor: pointer;
+        user-select: none;
+      }
+    }
 
     .modeSegmented {
       flex-shrink: 0;
@@ -962,6 +1700,97 @@ registerAudioNodeTools({
         }
       }
     }
+  }
+
+  .sunoCustomFields {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding: 10px;
+    border: 1px solid var(--el-border-color-lighter);
+    border-radius: 10px;
+    background: var(--el-fill-color-lighter);
+    text-align: left;
+
+    .sunoFieldRow {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+
+      .fieldLabel {
+        flex: 0 0 54px;
+        color: var(--el-text-color-secondary);
+        font-size: 11px;
+        font-weight: 600;
+      }
+    }
+
+    .sunoFieldBlock {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+
+      .fieldHeader {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+
+        .fieldLabel {
+          flex-shrink: 0;
+          color: var(--el-text-color-secondary);
+          font-size: 11px;
+          font-weight: 600;
+        }
+
+        .fieldHint {
+          flex: 1;
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: var(--el-text-color-placeholder);
+          font-size: 11px;
+        }
+
+        .charCounter {
+          flex-shrink: 0;
+          color: var(--el-text-color-placeholder);
+          font-size: 11px;
+          font-variant-numeric: tabular-nums;
+
+          &.overLimit {
+            color: var(--el-color-danger);
+            font-weight: 600;
+          }
+        }
+      }
+
+      :deep(.el-textarea__inner) {
+        font-size: 12px;
+        line-height: 1.5;
+        border-radius: 8px;
+      }
+    }
+
+    .instrumentalHint {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--el-text-color-secondary);
+      font-size: 11px;
+      line-height: 16px;
+
+      > svg {
+        flex-shrink: 0;
+        color: var(--el-text-color-placeholder);
+      }
+    }
+  }
+
+  .requiredMark {
+    margin-left: 2px;
+    color: var(--el-color-danger);
   }
 
   .referenceNotice {

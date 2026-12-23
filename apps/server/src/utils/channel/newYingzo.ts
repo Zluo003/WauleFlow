@@ -992,6 +992,7 @@ export class NewYingzoChannel extends LegacyChannel {
             ...(type === "image" && m.supportsGridUpscale ? ["gridUpscale"] : []),
             ...(type === "audio" && m.scenarios?.length ? m.scenarios : []),
             ...(type === "audio" && m.supportsVoiceDesign ? ["voiceDesign"] : []),
+            ...(type === "audio" && m.supportsMusicGeneration ? ["musicGeneration"] : []),
           ],
           qualities: type === "video" ? videoResolutions : type === "image" ? (m.imageSizes ?? []) : [],
           available: true,

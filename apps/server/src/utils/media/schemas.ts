@@ -66,10 +66,10 @@ export const videoGenerationSchema = z.strictObject({
     z.array(referenceMode).min(1).max(3),
   ]).optional(),
 });
-export const audioGenerationSchema = z.strictObject({
+const audioGenerationBaseSchema = z.strictObject({
   providerId: sharedFields.providerId,
   modelId: sharedFields.modelId,
-  prompt: sharedFields.prompt,
+  prompt: z.string().trim().max(100000).default(""),
   other: sharedFields.other,
   outputDirectory: sharedFields.outputDirectory,
   images: sharedFields.images,
@@ -82,4 +82,18 @@ export const audioGenerationSchema = z.strictObject({
   language: z.string().trim().min(1).max(64).optional(),
   format: z.string().trim().min(1).max(64).optional(),
   sampleRate: z.number().int().positive().optional(),
+});
+export const audioPriceSchema = audioGenerationBaseSchema;
+export const audioGenerationSchema = audioGenerationBaseSchema.superRefine((data, context) => {
+  const isCustomInstrumental = data.other?.custom === true && data.other?.instrumental === true;
+  if (isCustomInstrumental) {
+    const rawStyle = data.other?.style ?? data.other?.tags;
+    if (typeof rawStyle !== "string" || !rawStyle.trim()) {
+      context.addIssue({ code: "custom", path: ["other", "style"], message: "自定义纯音乐模式请输入风格词" });
+    }
+    return;
+  }
+  if (!data.prompt.length) {
+    context.addIssue({ code: "custom", path: ["prompt"], message: "请输入生成提示词" });
+  }
 });

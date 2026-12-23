@@ -20,7 +20,7 @@ import { processWorkspaceAudio } from "@/utils/localModel/audio/separation";
 import { processWorkspaceImage } from "@/utils/localModel/image/upscale";
 import { processWorkspaceVideo } from "@/utils/localModel/video/processing";
 import { generateMedia, getMediaPrice, listMediaModels } from "@/utils/media/generation";
-import { audioGenerationSchema, imageGenerationSchema, imagePriceSchema, videoGenerationSchema } from "@/utils/media/schemas";
+import { audioGenerationSchema, audioPriceSchema, imageGenerationSchema, imagePriceSchema, videoGenerationSchema } from "@/utils/media/schemas";
 import { cancel as cancelMediaTasks, start as startMediaTask, status as getMediaTasksStatus } from "@/utils/media/tasks";
 import { callControl, getConnection, listConnections } from "@/utils/mcp/control";
 import { appOperations, runAppOperation } from "@/utils/mcp/operations";
@@ -213,7 +213,7 @@ const mediaRequestBaseFields = {
   mediaType: z.enum(["image", "video", "audio"]).describe("媒体类型：image、video 或 audio"),
   providerId: z.string().regex(/^[a-z][a-zA-Z0-9]{0,95}$/).describe("模型所属 providerId，来自 listModels"),
   modelId: z.string().trim().min(1).max(256).describe("模型 ID，来自 listModels"),
-  prompt: z.string().trim().max(100000).optional().describe("生成提示词（midjourney-v9 首轮提示词中的 --* 命令行参数会被云端网关自动过滤；二阶段选图 4K 放大 other.action='upscale' 时允许留空）"),
+  prompt: z.string().trim().max(100000).optional().describe("生成提示词（midjourney-v9 首轮 --* 参数自动过滤、二阶段选图 4K 放大允许留空；suno-v6/suno-v6.1 灵感模式为音乐描述≤3000字，自定义歌曲模式为歌词≤5000字，自定义纯音乐 custom=true 且 instrumental=true 时允许留空）"),
   ratio: z.string().optional().describe("画面比例，例如 16:9、9:16、1:1、adaptive（muse-image-2.0 支持 7 种常用比例且不含 21:9；当视频模型 frameModeOmitsRatio 为 true 如 muse-video-2.0 且传入首尾帧时无需传递，发往网关时自动省略）"),
   size: z.string().trim().min(1).max(64).optional().describe("图片尺寸档位（如 1K/2K/4K 或具体宽高，依模型而定；midjourney-v9 首轮为 1K 四宫格，muse-image-2.0 仅支持 2K）"),
   resolution: z.string().trim().min(1).max(64).optional().describe("视频分辨率（如 480p/720p/1080p/4k，具体支持档位以 listModels 返回的 durationResolutionMap 为准）"),
@@ -232,7 +232,7 @@ const mediaRequestBaseFields = {
   language: z.string().trim().min(1).max(64).optional().describe("音频语种"),
   format: z.string().trim().min(1).max(64).optional().describe("音频输出格式"),
   sampleRate: z.number().int().positive().optional().describe("音频采样率"),
-  other: z.record(z.string(), z.json()).optional().describe("模型扩展参数（如 midjourney-v9 二阶段选图 4K 放大：{ action: 'upscale', source_task_id, upscale_index: 1..4 }，此时允许空 prompt 且无需重传参考图；seed-audio-1.5 的 scenario: 'text-reading' | 'omni-dubbing'、音色设计元数据 voiceDesign 等）"),
+  other: z.record(z.string(), z.json()).optional().describe("模型扩展参数（midjourney-v9 选图放大：{ action: 'upscale', source_task_id, upscale_index: 1..4 }；seed-audio-1.5：scenario / voiceDesign；suno-v6/suno-v6.1：{ custom?, instrumental?, style?, title?, negative_tags?, vocal_gender?: 'Male'|'Female', duration?: 10..360 }，仅支持 V6/V6.1，不传 max_mode/persona_id/custom_model_id）"),
 };
 
 const listModelsSchema = z.strictObject({
@@ -654,7 +654,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
 
   tools.push(wrapTool(
     "listModels",
-    "查询 WauleFlow 当前登录账号在云端网关下可用的语言/文本模型（供 runAgent）与图片/视频/音频媒体模型（供 generateMedia/getMediaPrice 及画布生成节点），返回 providerId、modelId、支持的比例/分辨率/时长、supportsGridUpscale（如 midjourney-v9 首轮 1K 四宫格 + 二阶段一步 4K 选图放大）、muse-image-2.0（仅 2K 档位、7 种比例不含 21:9）、frameModeOmitsRatio（首尾帧是否自动省略画幅）、音频场景能力（scenarios/supportsVoiceDesign/scenarioLimits）、音色列表（voices 含 title/voice/gender/age/language/style）及价格摘要。无需工作区或前端页面。",
+    "查询 WauleFlow 当前登录账号在云端网关下可用的语言/文本模型（供 runAgent）与图片/视频/音频媒体模型（供 generateMedia/getMediaPrice 及画布生成节点），返回 providerId、modelId、支持的比例/分辨率/时长、supportsGridUpscale（如 midjourney-v9）、muse-image-2.0、frameModeOmitsRatio、音频能力（suno-v6/suno-v6.1 的 supportsMusicGeneration/musicLimits；seed-audio-1.5 的 scenarios/supportsVoiceDesign/scenarioLimits/voices）及价格摘要。无需工作区或前端页面。",
     z.toJSONSchema(listModelsSchema, { io: "input" }),
     async input => {
       const { kind, fresh } = listModelsSchema.parse(input);
@@ -682,7 +682,9 @@ export async function getMcpTools(): Promise<McpTool[]> {
       const { mediaType, fresh, videoDurations, ...rawRequest } = mediaPriceSchema.parse(input);
       const schema = mediaType === "image"
         ? imagePriceSchema
-        : (mediaType === "video" ? videoGenerationSchema : audioGenerationSchema).extend({ prompt: z.string().trim().max(100000) });
+        : mediaType === "audio"
+          ? audioPriceSchema
+          : videoGenerationSchema.extend({ prompt: z.string().trim().max(100000) });
       const parsed = schema.parse(prepareMediaRequest(rawRequest, schema));
       const hasWorkspaceRefs = Boolean(
         ("images" in parsed && parsed.images?.length)
@@ -698,7 +700,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
 
   tools.push(wrapTool(
     "generateMedia",
-    "直接通过 WauleFlow 云端网关生成图片、视频或音频并保存到工作区（默认 assets/generated），无需打开画布界面。先用 listModels 查询有效 providerId/modelId 与规格：含 midjourney-v9（首轮 1K 四宫格，提示词中 --* 参数自动过滤，同步模式直接返回 remoteTaskId 与 midjourney 元数据，异步模式从 mediaTask(status) 的 providerData 获取；二阶段选图 4K 放大传 other: { action: 'upscale', source_task_id, upscale_index: 1..4 }，允许空 prompt）、muse-image-2.0（仅 2K 档位、7 种比例不含 21:9）、muse-video-2.0（仅 720p、4～30 秒整数、多参考上限 20 图 / 5 视频 / 5 音频且总数 ≤30、与首尾帧互斥、首尾帧模式不传 ratio），以及 seed-audio-1.5（text-reading 必填 voice 且 ≤300 字不可带参考素材；omni-dubbing 支持多模态视频/音频/图片配音与音色设计，≤10,000 字，videos≤1、audios≤6、images≤1 且图片与音视频互斥）。支持同步等待（默认，附带脱敏 remoteTaskId 与 midjourney）或传 async: true / taskId 启动持久化异步任务并立即返回 taskId（再由 mediaTask 查询或取消）。",
+    "直接通过 WauleFlow 云端网关生成图片、视频或音频并保存到工作区（默认 assets/generated），无需打开画布界面。先用 listModels 查询有效 providerId/modelId 与规格：含 midjourney-v9（首轮 1K 四宫格，同步返回 remoteTaskId 与 midjourney；二阶段 4K 放大传 other: { action: 'upscale', source_task_id, upscale_index: 1..4 }）、muse-image-2.0（仅 2K、7 种比例不含 21:9）、muse-video-2.0（仅 720p、4～30s）、seed-audio-1.5（text-reading 必填 voice 且 ≤300 字；omni-dubbing 多模态配音与音色设计 ≤10,000 字），以及 suno-v6/suno-v6.1（音乐与歌曲生成，按次计费，不传参考图/音/视频：灵感模式 custom=false 填 prompt≤3000 字配 instrumental；自定义模式 custom=true 必填 style≤1000 字、可选 title≤80/negative_tags≤1000/duration 10–360，非纯音乐必填歌词 prompt≤5000 字并可选 vocal_gender，自定义纯音乐 instrumental=true 允许空 prompt，单次按实际返回多首曲目并透出脱敏 music.tracks）。支持同步等待或传 async: true / taskId 启动持久化异步任务（由 mediaTask 查询或取消）。",
     z.toJSONSchema(generateMediaSchema, { io: "input" }),
     async (input, target, signal) => {
       const { mediaType, async: isAsync, taskId: providedTaskId, ...rawRequest } = generateMediaSchema.parse(input);
@@ -716,18 +718,22 @@ export async function getMcpTools(): Promise<McpTool[]> {
       const midjourney = providerData?.midjourney && typeof providerData.midjourney === "object" && !Array.isArray(providerData.midjourney)
         ? providerData.midjourney
         : undefined;
+      const music = providerData?.music && typeof providerData.music === "object" && !Array.isArray(providerData.music)
+        ? providerData.music
+        : undefined;
       return {
         mediaType,
         files,
         ...(remoteTaskId ? { remoteTaskId } : {}),
         ...(midjourney ? { midjourney } : {}),
+        ...(music ? { music } : {}),
       };
     },
   ));
 
   tools.push(wrapTool(
     "mediaTask",
-    "查询、恢复或取消目标工作区内的持久化异步媒体生成任务（适用于 generateMedia(async: true) 或画布生成节点启动的任务）；status 返回进度、结果及脱敏 providerData（含 midjourney-v9 供二阶段 4K 放大使用的 remoteTaskId 与 midjourney 元数据）。",
+    "查询、恢复或取消目标工作区内的持久化异步媒体生成任务（适用于 generateMedia(async: true) 或画布生成节点启动的任务）；status 返回进度、结果及脱敏 providerData（含 midjourney-v9 的 remoteTaskId/midjourney 及 suno-v6/suno-v6.1 的 music.tracks 元数据）。",
     z.toJSONSchema(mediaTaskSchema, { io: "input" }),
     async (input, target) => {
       const { action, taskIds, resume } = mediaTaskSchema.parse(input);

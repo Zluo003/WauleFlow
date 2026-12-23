@@ -1,4 +1,4 @@
-import type { AudioScenario, AudioScenarioLimit, MediaModel, MediaModelVoice } from "@wauleflow/tools-scaffold/runtime";
+import type { AudioMusicLimits, AudioScenario, AudioScenarioLimit, MediaModel, MediaModelVoice } from "@wauleflow/tools-scaffold/runtime";
 import { fetchCloudJson, getStoredSession, onAuthSessionChanged } from "@/utils/auth";
 import { thinkingLevels, type ReasoningEfforts, type ThinkingLevel } from "@/lib/modelReasoning";
 import { reasoningEffortsSchema } from "@/utils/ai/provider";
@@ -287,6 +287,32 @@ function normalizeAudioScenarioLimits(raw: unknown): Partial<Record<AudioScenari
   return Object.keys(limits).length ? limits : undefined;
 }
 
+function normalizeAudioMusicLimits(raw: unknown): AudioMusicLimits | undefined {
+  const source = asRecord(raw);
+  const promptMaxChars = asOptionalNonNegativeInt(source.prompt_max_chars ?? source.promptMaxChars);
+  const lyricsMaxChars = asOptionalNonNegativeInt(source.lyrics_max_chars ?? source.lyricsMaxChars);
+  const styleMaxChars = asOptionalNonNegativeInt(source.style_max_chars ?? source.styleMaxChars);
+  const titleMaxChars = asOptionalNonNegativeInt(source.title_max_chars ?? source.titleMaxChars);
+  const negativeTagsMaxChars = asOptionalNonNegativeInt(source.negative_tags_max_chars ?? source.negativeTagsMaxChars);
+  const minDurationSeconds = asOptionalNonNegativeInt(source.min_duration_seconds ?? source.minDurationSeconds);
+  const maxDurationSeconds = asOptionalNonNegativeInt(source.max_duration_seconds ?? source.maxDurationSeconds);
+  const out: AudioMusicLimits = {
+    ...(promptMaxChars ? { promptMaxChars } : {}),
+    ...(lyricsMaxChars ? { lyricsMaxChars } : {}),
+    ...(styleMaxChars ? { styleMaxChars } : {}),
+    ...(titleMaxChars ? { titleMaxChars } : {}),
+    ...(negativeTagsMaxChars ? { negativeTagsMaxChars } : {}),
+    ...(minDurationSeconds ? { minDurationSeconds } : {}),
+    ...(maxDurationSeconds ? { maxDurationSeconds } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function isSunoMusicModel(modelId: string): boolean {
+  const normalized = modelId.trim().toLowerCase();
+  return normalized === "suno-v6" || normalized === "suno-v6.1";
+}
+
 export function isMuseVideo20Model(modelId: string): boolean {
   const normalized = modelId.trim().toLowerCase();
   return normalized === "muse-video-2.0"
@@ -333,6 +359,17 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
   const rawSupportsVoiceDesign = item.supports_voice_design ?? item.supportsVoiceDesign
     ?? capabilities.supports_voice_design ?? capabilities.supportsVoiceDesign;
   const supportsVoiceDesign = type === "audio" && typeof rawSupportsVoiceDesign === "boolean" ? rawSupportsVoiceDesign : undefined;
+  const family = asString(item.family ?? capabilities.family).trim() || undefined;
+  const rawSupportsMusicGeneration = item.supports_music_generation ?? item.supportsMusicGeneration
+    ?? capabilities.supports_music_generation ?? capabilities.supportsMusicGeneration;
+  const supportsMusicGeneration = type === "audio" && (
+    typeof rawSupportsMusicGeneration === "boolean"
+      ? rawSupportsMusicGeneration
+      : isSunoMusicModel(id) || family?.toLowerCase() === "suno"
+  );
+  const musicLimits = type === "audio"
+    ? normalizeAudioMusicLimits(item.music_limits ?? item.musicLimits ?? capabilities.music_limits ?? capabilities.musicLimits)
+    : undefined;
   const rawRules = Array.isArray(item.rules) ? item.rules : Array.isArray(capabilities.rules) ? capabilities.rules : undefined;
   const filteredRules = type === "video" ? stripVideoDisallowedRules(rawRules) : rawRules;
   const rules = filteredRules?.length ? filteredRules as MediaModel["rules"] : undefined;
@@ -365,6 +402,7 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
     providerLabel: cloudProviderLabel,
     modelId: id,
     label,
+    ...(family ? { family } : {}),
     type,
     supportsPrice: item.supports_price !== false && item.supportsPrice !== false,
     ...(rules ? { rules } : {}),
@@ -377,6 +415,8 @@ function parseMediaModel(raw: unknown, type: "image" | "video" | "audio"): Cloud
       ...(scenarios ? { scenarios } : {}),
       ...(supportsVoiceDesign !== undefined ? { supportsVoiceDesign } : {}),
       ...(scenarioLimits ? { scenarioLimits } : {}),
+      ...(supportsMusicGeneration ? { supportsMusicGeneration } : {}),
+      ...(musicLimits ? { musicLimits } : {}),
     } : {}),
     supportsReferenceOrder,
     supportsRetake,

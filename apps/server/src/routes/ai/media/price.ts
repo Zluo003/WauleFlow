@@ -14,7 +14,9 @@ export default Router().post("/", validateFields({
   const { directory, mediaType, fresh, videoDurations, ...request } = req.body;
   const schema = mediaType === "image"
     ? u.mediaSchemas.imagePriceSchema
-    : (mediaType === "video" ? u.mediaSchemas.videoGenerationSchema : u.mediaSchemas.audioGenerationSchema).extend({ prompt: z.string().trim().max(100000) });
+    : mediaType === "audio"
+      ? u.mediaSchemas.audioPriceSchema
+      : u.mediaSchemas.videoGenerationSchema.extend({ prompt: z.string().trim().max(100000) });
   const parsed = schema.safeParse(request, validationOptions());
   if (!parsed.success) {
     res.status(400).json(error("参数错误", parsed.error.issues.map(issue => ({ ...issue, message: translateMessage(issue.message) })), 400));

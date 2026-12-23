@@ -142,6 +142,16 @@ export interface AudioScenarioLimit {
   imageExclusiveWithAudioVideo?: boolean;
 }
 
+export interface AudioMusicLimits {
+  promptMaxChars?: number;
+  lyricsMaxChars?: number;
+  styleMaxChars?: number;
+  titleMaxChars?: number;
+  negativeTagsMaxChars?: number;
+  minDurationSeconds?: number;
+  maxDurationSeconds?: number;
+}
+
 export interface MediaModel {
   rules?: Rule[];
   supportsPrice?: boolean;
@@ -149,6 +159,7 @@ export interface MediaModel {
   providerLabel: string;
   modelId: string;
   label: string;
+  family?: string;
   type: "image" | "video" | "audio";
   mode?: unknown;
   imageSizes?: string[];
@@ -158,6 +169,8 @@ export interface MediaModel {
   voices?: MediaModelVoice[];
   scenarios?: AudioScenario[];
   supportsVoiceDesign?: boolean;
+  supportsMusicGeneration?: boolean;
+  musicLimits?: AudioMusicLimits;
   supportsDraftMode?: boolean;
   supportsGridUpscale?: boolean;
   frameModeOmitsRatio?: boolean;

@@ -70,6 +70,9 @@ function sanitizeProviderData(raw: unknown): Record<string, unknown> | undefined
   if (record.draft && typeof record.draft === "object" && !Array.isArray(record.draft) && isSafePublicValue(record.draft)) {
     safe.draft = record.draft;
   }
+  if (record.music && typeof record.music === "object" && !Array.isArray(record.music) && isSafePublicValue(record.music)) {
+    safe.music = record.music;
+  }
   return Object.keys(safe).length ? safe : undefined;
 }
 
@@ -113,7 +116,7 @@ export function useNodeGeneration(outputs: Readonly<Ref<NodeOutputs>>, cancel: (
 
   nodeTools.register({
     name: "getGenerationStatus",
-    description: "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出、最近一次错误及任务脱敏 providerData（如 remoteTaskId、midjourney、draft）。生成或恢复失败即结束任务，可直接重新生成；仅画布关闭时中断的任务会在重新打开后自动复查",
+    description: "查询节点生成或恢复状态（idle/running/succeeded/failed）、当前输出、最近一次错误及任务脱敏 providerData（如 remoteTaskId、midjourney、draft、music）。生成或恢复失败即结束任务，可直接重新生成；仅画布关闭时中断的任务会在重新打开后自动复查",
     parameters: z.strictObject({}),
     execute: getStatus,
   });
