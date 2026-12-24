@@ -187,6 +187,16 @@
           v-show="accountTab === 'models'"
           v-model:loading="modelsLoading"
           :visible="visible !== false && accountTab === 'models'" />
+
+        <apiKeysPanel
+          v-if="hasClientApiKeys"
+          ref="apiKeysRef"
+          v-show="accountTab === 'apiKeys'"
+          v-model:loading="apiKeysLoading"
+          :visible="visible !== false && accountTab === 'apiKeys'"
+          :initialData="clientApiKeysPayload"
+          @updated="handleClientApiKeysUpdated"
+          @goRecharge="accountTab = 'wallet'" />
       </div>
 
       <teamApplyDialog
@@ -315,6 +325,7 @@ import emailCodeButton from "./emailCodeButton.vue";
 import forgotPasswordDialog from "./forgotPasswordDialog.vue";
 import accountChart from "./accountChart.vue";
 import modelCatalog from "./modelCatalog.vue";
+import apiKeysPanel, { type ClientApiKeysPayload } from "./apiKeysPanel.vue";
 import taskRecords from "./taskRecords.vue";
 import wallet from "./wallet.vue";
 import teamInvitationsBanner from "./team/teamInvitationsBanner.vue";
@@ -336,6 +347,10 @@ const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const accountTab = ref("overview");
 const catalog = ref<InstanceType<typeof modelCatalog>>();
 const modelsLoading = ref(false);
+const apiKeysRef = ref<InstanceType<typeof apiKeysPanel>>();
+const apiKeysLoading = ref(false);
+const clientApiKeysPayload = ref<ClientApiKeysPayload | null>(null);
+const hasClientApiKeys = computed(() => (clientApiKeysPayload.value?.enabledCount ?? 0) > 0);
 const records = ref<InstanceType<typeof taskRecords>>();
 const recordsLoading = ref(false);
 const walletPanel = ref<InstanceType<typeof wallet>>();
@@ -355,6 +370,7 @@ const accountOptions = computed(() => {
   const options = [{ label: translate("总览"), value: "overview" }];
   if (rechargeAllowed.value) options.push({ label: translate("钱包与充值"), value: "wallet" });
   if (isTeamOwner.value) options.push({ label: translate("团队管理"), value: "team" });
+  if (hasClientApiKeys.value) options.push({ label: translate("API 密钥"), value: "apiKeys" });
   options.push({ label: translate("使用记录"), value: "taskRecords" });
   options.push({ label: translate("模型列表"), value: "models" });
   return options;
@@ -369,7 +385,7 @@ const previewData = ref<PreviewData>();
 const usageStatistics = ref<UsageStatistics>();
 const previewLoading = ref(false);
 const usageLoading = ref(false);
-const overviewLoading = computed(() => sessionLoading.value || previewLoading.value || usageLoading.value || modelsLoading.value || recordsLoading.value || walletLoading.value || teamLoading.value);
+const overviewLoading = computed(() => sessionLoading.value || previewLoading.value || usageLoading.value || modelsLoading.value || apiKeysLoading.value || recordsLoading.value || walletLoading.value || teamLoading.value);
 const previewError = ref("");
 const usageError = ref("");
 const overviewError = computed(() => [...new Set([previewError.value, usageError.value].filter(Boolean))].join("；"));
@@ -399,6 +415,7 @@ const registerReady = computed(() => emailPattern.test(registerForm.email.trim()
 
 let previewRequest: AbortController | undefined;
 let usageRequest: AbortController | undefined;
+let clientApiKeysRequest: AbortController | undefined;
 let publicSettingsRequest: AbortController | undefined;
 let authRequest: AbortController | undefined;
 
@@ -480,9 +497,33 @@ async function refreshUsage() {
   }
 }
 
+function handleClientApiKeysUpdated(payload: ClientApiKeysPayload) {
+  clientApiKeysPayload.value = payload;
+}
+
+async function probeClientApiKeys() {
+  clientApiKeysRequest?.abort();
+  if (props.visible === false || !isLoggedIn.value) return;
+  const request = new AbortController();
+  clientApiKeysRequest = request;
+  try {
+    const result = await http<ClientApiKeysPayload>({
+      method: "GET",
+      url: "/api/channel/account/getClientApiKeys",
+      signal: request.signal,
+    });
+    if (!request.signal.aborted && isLoggedIn.value) {
+      clientApiKeysPayload.value = result;
+    }
+  } catch {
+    // 网关未开启或旧版网关未提供此接口时保持隐藏，不干扰账号总览
+  }
+}
+
 function refreshOverview() {
   void refreshPreview();
   void refreshUsage();
+  void probeClientApiKeys();
   void invitationsRef.value?.refresh();
 }
 
@@ -490,6 +531,7 @@ function refreshAccount() {
   void refreshAccountSession();
   refreshOverview();
   if (accountTab.value === "models") void catalog.value?.refresh();
+  if (accountTab.value === "apiKeys") void apiKeysRef.value?.refresh();
   if (accountTab.value === "taskRecords") void records.value?.refresh();
   if (accountTab.value === "wallet") void walletPanel.value?.refresh();
   if (accountTab.value === "team") void teamPanel.value?.refresh();
@@ -721,6 +763,7 @@ watch([() => props.visible, isLoggedIn], ([visible, loggedIn]) => {
     void refreshAccountSession();
     refreshOverview();
   } else {
+    clientApiKeysPayload.value = null;
     void loadPublicSettings();
   }
 }, { immediate: true });
@@ -738,6 +781,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("wauleflow:open-settings", handleOpenAccountSettings);
   previewRequest?.abort();
   usageRequest?.abort();
+  clientApiKeysRequest?.abort();
   publicSettingsRequest?.abort();
   authRequest?.abort();
 });

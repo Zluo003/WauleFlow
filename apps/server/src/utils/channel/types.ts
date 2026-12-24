@@ -528,3 +528,30 @@ export type WalletOrderStatusResult = {
   expiresAt?: string;
 };
 
+export type ClientApiKeyPlatform = "openai" | "gemini" | "claude";
+
+export type ClientApiKeyItem = {
+  platform: ClientApiKeyPlatform;
+  label: string;
+  groupId: number;
+  groupName: string;
+  key: string;
+  maskedKey: string;
+  baseUrl: string;
+  nativeBaseUrl: string;
+  billingTier: string;
+  availableModels: string[];
+  createdAt?: string;
+  lastUsedAt?: string | null;
+};
+
+export type ClientApiKeysResponse = {
+  enabledCount: number;
+  requireRecharged: boolean;
+  recharged: boolean;
+  lockedReason?: string;
+  lockedMessage?: string;
+  billingTier: string;
+  items: ClientApiKeyItem[];
+};
+

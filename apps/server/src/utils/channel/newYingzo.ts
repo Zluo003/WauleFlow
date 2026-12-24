@@ -17,6 +17,9 @@ import type {
   AccountType,
   AuthenticatedOptions,
   CaptchaProofInput,
+  ClientApiKeyItem,
+  ClientApiKeyPlatform,
+  ClientApiKeysResponse,
   EmailLoginParams,
   EmailRegisterParams,
   Login2faParams,
@@ -1321,5 +1324,74 @@ export class NewYingzoChannel extends LegacyChannel {
       list,
       total: asNumber(normalized.total, list.length),
     };
+  }
+
+  private normalizeClientApiKeyItem(raw: unknown): ClientApiKeyItem | null {
+    const item = asRecord(raw);
+    const platformRaw = asString(item.platform).trim().toLowerCase();
+    if (platformRaw !== "openai" && platformRaw !== "gemini" && platformRaw !== "claude") {
+      return null;
+    }
+    const cloudBase = getCloudApiBaseUrl().replace(/\/+$/, "");
+    const fallbackNative = platformRaw === "gemini"
+      ? `${cloudBase}/v1beta`
+      : platformRaw === "claude"
+        ? cloudBase
+        : `${cloudBase}/v1`;
+    const availableModels = Array.isArray(item.available_models)
+      ? item.available_models.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : Array.isArray(item.availableModels)
+        ? item.availableModels.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        : [];
+    return {
+      platform: platformRaw,
+      label: asString(item.label, platformRaw === "openai" ? "OpenAI" : platformRaw === "gemini" ? "Gemini" : "Claude"),
+      groupId: asNumber(item.group_id ?? item.groupId, 0),
+      groupName: asString(item.group_name ?? item.groupName, platformRaw),
+      key: asString(item.key),
+      maskedKey: asString(item.masked_key ?? item.maskedKey),
+      baseUrl: asString(item.base_url ?? item.baseUrl) || `${cloudBase}/v1`,
+      nativeBaseUrl: asString(item.native_base_url ?? item.nativeBaseUrl) || fallbackNative,
+      billingTier: asString(item.billing_tier ?? item.billingTier, "yingzo"),
+      availableModels,
+      createdAt: asString(item.created_at ?? item.createdAt) || undefined,
+      lastUsedAt: item.last_used_at === null || item.lastUsedAt === null
+        ? null
+        : asString(item.last_used_at ?? item.lastUsedAt) || undefined,
+    };
+  }
+
+  async getClientApiKeys(options?: RequestOptions): Promise<ClientApiKeysResponse> {
+    const raw = await fetchCloudJson<RawRecord>("/api/v1/user/client-api-keys", {
+      method: "GET",
+      authenticated: true,
+      signal: options?.signal,
+    });
+    const rawItems = Array.isArray(raw.items) ? raw.items : [];
+    const items = rawItems
+      .map(entry => this.normalizeClientApiKeyItem(entry))
+      .filter((entry): entry is ClientApiKeyItem => entry !== null);
+    return {
+      enabledCount: asNumber(raw.enabled_count ?? raw.enabledCount, items.length),
+      requireRecharged: asBoolean(raw.require_recharged ?? raw.requireRecharged, false),
+      recharged: asBoolean(raw.recharged, false),
+      lockedReason: asString(raw.locked_reason ?? raw.lockedReason) || undefined,
+      lockedMessage: asString(raw.locked_message ?? raw.lockedMessage) || undefined,
+      billingTier: asString(raw.billing_tier ?? raw.billingTier, "yingzo"),
+      items,
+    };
+  }
+
+  async resetClientApiKey(platform: ClientApiKeyPlatform, options?: RequestOptions): Promise<ClientApiKeyItem> {
+    const raw = await fetchCloudJson<RawRecord>(`/api/v1/user/client-api-keys/${encodeURIComponent(platform)}/reset`, {
+      method: "POST",
+      authenticated: true,
+      signal: options?.signal,
+    });
+    const normalized = this.normalizeClientApiKeyItem(raw);
+    if (!normalized) {
+      throw new Error("重置 API 密钥返回格式不正确");
+    }
+    return normalized;
   }
 }
