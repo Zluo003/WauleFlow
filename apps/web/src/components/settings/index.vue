@@ -25,7 +25,7 @@
             <component
               :is="activePanel.component"
               v-bind="['account', 'affiliate', 'localEngine', 'collaboration', 'personalization'].includes(activePanel.id) ? { visible } : {}"
-              v-on="activePanel.id === 'affiliate' ? { disabled: handleAffiliateDisabled } : {}" />
+              v-on="activePanel.id === 'affiliate' ? { disabled: handleAffiliateDisabled, restricted: handleAffiliateRestricted } : {}" />
           </keep-alive>
         </div>
       </section>
@@ -36,7 +36,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import http from "@/lib/http";
-import { pendingInvitationsCount, type PublicAuthSettings } from "@/stores/accountSession";
+import { isLoggedIn, isTeamMember, loadAccountSession, pendingInvitationsCount, type PublicAuthSettings } from "@/stores/accountSession";
 import { hasDesktopUpdate } from "@/stores/desktopUpdate";
 import {
   IconSettings,
@@ -63,7 +63,7 @@ const aboutPanelComponent = defineAsyncComponent(() => import("./panels/about/in
 
 const settingsPanels = computed(() => [
   { id: "account", label: "账号与余额", icon: IconUserCircle, component: accountPanelComponent },
-  ...(affiliateEnabled.value
+  ...(affiliateEnabled.value && !isTeamMember.value
     ? [{ id: "affiliate", label: "邀请返利", icon: IconGift, component: affiliatePanelComponent }]
     : []),
   { id: "general", label: "通用设置", icon: IconSettings, component: generalPanelComponent },
@@ -119,8 +119,15 @@ function handleAffiliateDisabled() {
   affiliateEnabled.value = false;
 }
 
+function handleAffiliateRestricted() {
+  if (activePanel.value.id === "affiliate") {
+    activePanel.value = settingsPanels.value[0]!;
+  }
+}
+
 watch(visible, open => {
   if (open) {
+    void loadAccountSession(isLoggedIn.value);
     void syncAffiliateEnabled();
   } else {
     publicSettingsRequest?.abort();

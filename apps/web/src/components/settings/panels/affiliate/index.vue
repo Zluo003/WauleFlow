@@ -55,21 +55,14 @@
             <strong class="primaryAmount">{{ formatBalanceMoney(availableQuota) }}</strong>
             <p class="summaryNote">仅含已解冻金额（不含冻结期内返利）</p>
             <div class="summaryActions">
-              <el-tooltip
-                :disabled="!isTeamMember"
-                content="团队成员不可转入个人余额，可使用支付宝提现"
-                placement="top">
-                <span class="actionButtonWrap">
-                  <el-button
-                    type="primary"
-                    size="small"
-                    :icon="IconArrowsExchange"
-                    :disabled="isTeamMember || availableQuota <= 0"
-                    @click="transferDialogVisible = true">
-                    转入账户余额
-                  </el-button>
-                </span>
-              </el-tooltip>
+              <el-button
+                type="primary"
+                size="small"
+                :icon="IconArrowsExchange"
+                :disabled="availableQuota <= 0"
+                @click="transferDialogVisible = true">
+                转入账户余额
+              </el-button>
               <el-button
                 plain
                 size="small"
@@ -79,7 +72,6 @@
                 支付宝提现（满 {{ formatWholeYuan(minWithdrawAmount) }} 起提）
               </el-button>
             </div>
-            <p v-if="isTeamMember" class="teamMemberTip">团队成员不可转入个人余额，可使用支付宝提现</p>
           </section>
 
           <section class="summaryCard" aria-label="冻结中金额">
@@ -311,12 +303,12 @@ import {
 import http from "@/lib/http";
 import { writeClipboardText } from "@/lib/clipboard";
 import { formatBalanceMoney } from "@/lib/moneyFormat";
-import { isLoggedIn, isTeamMember, refreshAccountSession } from "@/stores/accountSession";
+import { isLoggedIn, refreshAccountSession } from "@/stores/accountSession";
 import transferBalanceDialog from "./transferBalanceDialog.vue";
 import alipayWithdrawDialog from "./alipayWithdrawDialog.vue";
 
 const props = withDefaults(defineProps<{ visible?: boolean }>(), { visible: true });
-const emit = defineEmits<{ disabled: [] }>();
+const emit = defineEmits<{ disabled: []; restricted: [] }>();
 
 type RecordTab = "invitees" | "rebates" | "withdrawals";
 
@@ -457,7 +449,17 @@ async function loadOverview() {
     }
   } catch (error) {
     if (!request.signal.aborted) {
-      overviewError.value = error instanceof Error ? error.message : translate("加载邀请返利信息失败");
+      const status = error && typeof error === "object" && "status" in error ? Number((error as { status?: unknown }).status) : undefined;
+      const message = error instanceof Error ? error.message : translate("加载邀请返利信息失败");
+      if (status === 403) {
+        const latest = await refreshAccountSession().catch(() => undefined);
+        if (request.signal.aborted || latest?.accountType === "teamMember") return;
+        if (message.includes("团队成员") || message.includes("TEAM_MEMBER_AFFILIATE_DISABLED")) {
+          emit("restricted");
+          return;
+        }
+      }
+      overviewError.value = message;
     }
   } finally {
     if (overviewRequest === request) overviewLoading.value = false;
@@ -760,19 +762,9 @@ onBeforeUnmount(() => {
           gap: 8px;
           margin-top: 4px;
 
-          .actionButtonWrap {
-            display: inline-flex;
-          }
-
           .el-button + .el-button {
             margin-left: 0;
           }
-        }
-
-        .teamMemberTip {
-          margin: 2px 0 0;
-          color: var(--el-color-warning);
-          font-size: 12px;
         }
       }
     }

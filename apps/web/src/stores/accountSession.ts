@@ -372,6 +372,7 @@ export async function loadAccountSession(force = false, signal?: AbortSignal): P
       const result = await http<AccountSessionProfile>({
         method: "GET",
         url: "/api/channel/account/session",
+        ...(force ? { params: { fresh: "1" } } : {}),
         signal,
       });
       const normalized = normalizeSession(result);
