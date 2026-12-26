@@ -95,7 +95,7 @@
           @preview="setReferencePreview"
           @remove="removeReference" />
         <div v-if="frameMode" class="referenceHint">
-          {{ selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : selectedModel?.supportsDraftMode ? "1 张图片作为首帧，2 张图片按顺序作为首帧、尾帧（不支持多图或音视频参考）" : omitRatioInFrameMode ? "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定" : "图片引用按顺序作为首帧、尾帧" }}
+          {{ selectedMode === "startFrameOptional" ? "仅一张图片时作为尾帧；两张图片按顺序作为首帧、尾帧" : frameOnlyModel ? "1 张图片作为首帧，2 张图片按顺序作为首帧、尾帧（不支持多图或音视频参考）" : omitRatioInFrameMode ? "图片引用按顺序作为首帧、尾帧，画幅由首尾帧自动决定" : "图片引用按顺序作为首帧、尾帧" }}
         </div>
         <promptInput v-if="!data.retake || (sourceFile && trackClips.length)" v-model="editorModel" :text="data.retake ? combinedPromptText : data.prompt" @update:text="value => { if (!data.retake) data.prompt = value; }" :references="promptReferences" :materials="materialMentions" :selectMaterial="selectMaterialReference" :selectAsset="selectAssetReference" expandable />
         <div class="promptFooter">
@@ -518,6 +518,10 @@ const frameModeValues = new Set(["startEndRequired", "endFrameOptional", "startF
 const isFrameModeValue = (mode: unknown) => typeof mode === "string" && frameModeValues.has(mode);
 const selectedMode = computed(() => selectedModel.value?.mode?.find((item) => JSON.stringify(item) === data.value.mode) as NodeVideoRequest["mode"]);
 const frameMode = computed(() => isFrameModeValue(selectedMode.value));
+const frameOnlyModel = computed(() => {
+  const modes = selectedModel.value?.mode ?? [];
+  return modes.includes("endFrameOptional") && !modes.some(Array.isArray);
+});
 const omitRatioInFrameMode = computed(() => frameMode.value && selectedModel.value?.frameModeOmitsRatio === true);
 const mediaCounts = computed(() => ({
   image: refList.value.filter((item) => item.dataType === "IMAGE").length,
@@ -612,7 +616,9 @@ watch([selectedModel, selectedMode, () => data.value.duration, () => data.value.
   if (currentResolution) {
     if (data.value.resolution !== currentResolution) data.value.resolution = currentResolution;
   } else {
-    data.value.resolution = choice.supportsDraftMode && resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? "";
+    data.value.resolution = (choice.supportsDraftMode || choice.modelId === "kling-4.5-preview-eco") && resolutions.includes("1080p")
+      ? "1080p"
+      : resolutions[0] ?? "";
   }
   if (!omitRatioInFrameMode.value) {
     data.value.ratio = (data.value.retake && sourceRatio(ratioOptions.value)) || selectRatio(ratioOptions.value, data.value.ratio);
@@ -776,10 +782,13 @@ function syncDraftVideoStateFromTask(
     return;
   }
   if (draftMeta?.is_draft && draftMeta.can_upgrade !== false && remoteTaskId) {
+    const resolvedModelId = fallbackModelId || selectedModel.value?.modelId || "kling-4.5-preview";
+    const resolvedModel = models.value.find(item => item.modelId === resolvedModelId);
+    if (resolvedModel && !resolvedModel.supportsDraftMode) return;
     data.value.draftVideo = {
       fileUrl,
       taskId: remoteTaskId,
-      modelId: fallbackModelId || selectedModel.value?.modelId || "kling-4.5-preview",
+      modelId: resolvedModelId,
       providerId: fallbackProviderId || selectedModel.value?.providerId || "newYingzo",
       duration: draftMeta.duration_seconds && draftMeta.duration_seconds > 0 ? draftMeta.duration_seconds : (data.value.duration ?? 5),
       ratio: draftMeta.ratio || data.value.ratio || undefined,
@@ -1109,7 +1118,7 @@ async function applyVideoConfig(args: VideoConfigPatch, signal: AbortSignal | un
         ? "1080p"
         : currentResolution
           ?? (resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? ""))
-    : (currentResolution ?? resolutions[0] ?? "");
+    : (currentResolution ?? (choice.modelId === "kling-4.5-preview-eco" && resolutions.includes("1080p") ? "1080p" : resolutions[0] ?? ""));
   const resolutionValue = matchedResolution ?? fallbackResolution;
   if (choice.supportsDraftMode && requestedDraft === true && resolutionValue !== "480p") {
     throw new Error("样片模式（draft=true）仅支持 480p 分辨率");

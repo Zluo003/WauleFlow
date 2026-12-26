@@ -211,6 +211,15 @@ function resolveVideoTaskType(rawOther: Record<string, unknown> | undefined): st
 
 const seedAudioModelId = "seed-audio-1.5";
 const kling45ModelId = "kling-4.5-preview";
+const kling45EcoModelId = "kling-4.5-preview-eco";
+const kling45EcoAliases = new Set([
+  kling45EcoModelId,
+  "kling-4.5-eco",
+  "kling-4.5-preview-lite",
+  "kling-4-5-preview-eco",
+  "kling_4_5_preview_eco",
+  "kling4.5-eco",
+]);
 const kling45Ratios = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9"]);
 const museVideo20Ratios = new Set(["16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"]);
 const videoDisallowedParamKeys = new Set(["seed", "generate_audio", "generateaudio", "audio", "sound"]);
@@ -222,6 +231,10 @@ function isSeedAudioModel(modelId: string): boolean {
 function isKling45Model(modelId: string): boolean {
   const normalized = modelId.trim().toLowerCase();
   return normalized === kling45ModelId || normalized === "kling-4.5" || normalized === "kling-4-5-preview";
+}
+
+function isKling45EcoModel(modelId: string): boolean {
+  return kling45EcoAliases.has(modelId.trim().toLowerCase());
 }
 
 function resolveDraftTaskId(rawOther: Record<string, unknown> | undefined): string {
@@ -355,6 +368,30 @@ function validateKling45VideoRequest(request: MediaGenerationRequest): void {
   }
   if (request.duration !== undefined && (!Number.isInteger(request.duration) || request.duration < 4 || request.duration > 45)) {
     invalid("Kling 4.5 Preview 视频时长须为 4 至 45 秒的整数");
+  }
+}
+
+function validateKling45EcoVideoRequest(request: MediaGenerationRequest): void {
+  const rawOther = getOtherRecord(request);
+  if (resolveDraftTaskId(rawOther) || rawOther?.draft === true) {
+    invalid("Kling 4.5 Preview 特价不支持样片模式或样片转正");
+  }
+  if (request.images?.length || request.videos?.length || request.audios?.length) {
+    invalid("Kling 4.5 Preview 特价仅支持文生视频与首帧/首尾帧图片，不支持多图、参考视频或参考音频");
+  }
+  if (request.lastFrame && !request.firstFrame) {
+    invalid("使用尾帧时必须同时提供首帧图片");
+  }
+  const res = (request.resolution ?? "").trim().toLowerCase();
+  if (res && res !== "480p" && res !== "1080p") {
+    invalid("Kling 4.5 Preview 特价仅支持 480p 或 1080p 分辨率");
+  }
+  const ratio = (request.ratio ?? "").trim().toLowerCase();
+  if (ratio && !kling45Ratios.has(ratio)) {
+    invalid(`Kling 4.5 Preview 特价不支持画幅比例 ${request.ratio}，请从 16:9 / 4:3 / 1:1 / 3:4 / 9:16 / 21:9 中选择`);
+  }
+  if (request.duration !== undefined && (!Number.isInteger(request.duration) || request.duration < 4 || request.duration > 45)) {
+    invalid("Kling 4.5 Preview 特价视频时长须为 4 至 45 秒的整数");
   }
 }
 
@@ -607,6 +644,9 @@ export function validateMediaGenerationRequest(
   if (mediaType === "video" && isKling45Model(request.modelId)) {
     validateKling45VideoRequest(request);
   }
+  if (mediaType === "video" && isKling45EcoModel(request.modelId)) {
+    validateKling45EcoVideoRequest(request);
+  }
   if (mediaType === "video" && isMuseVideo20Model(request.modelId)) {
     validateMuseVideo20Request(request);
   }
@@ -710,6 +750,10 @@ function buildParamsPayload(
       if (videoDisallowedParamKeys.has(key.trim().toLowerCase())) {
         delete other[key];
       }
+    }
+    if (isKling45EcoModel(request.modelId)) {
+      delete other.draft;
+      delete other.watermark;
     }
     const omitRatio = Boolean(
       (options?.frameModeOmitsRatio || isMuseVideo20Model(request.modelId))

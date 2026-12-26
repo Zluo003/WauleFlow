@@ -41,7 +41,7 @@ AGENTS.md 里固定四节：画风、模型、画幅、生产偏好。
 | 项 | 建议 |
 |---|---|
 | 图片模型 | WauleFlow 最新全能图片（取最低分辨率起步）；概念探索可选 `midjourney-v9`（首轮 1K 四宫格，选定象限一步 `upscaleMidjourney` 放大 4K）；写实海报可选 `muse-image-2.0`（2K，7 种常用比例不含 21:9） |
-| 视频模型 | WauleFlow 最新 Seedance（含 `seedance-2.6-flash` 480p 轻量试抽档位）或 `muse-video-2.0`（720p、4–30s，首尾帧自动省 `ratio`），分辨率取最低档起步；Kling 样片满意可直接 `upgradeDraftVideo` 转正 |
+| 视频模型 | WauleFlow 最新 Seedance（含 `seedance-2.6-flash` 480p 轻量试抽档位）、`muse-video-2.0`（720p、4–30s，首尾帧自动省 `ratio`）、`kling-4.5-preview`（官方版支持 480p 样片及 `upgradeDraftVideo` 转 1080p 正片）或 `kling-4.5-preview-eco`（特价版 480p/1080p、4–45s、仅文生与首/首尾帧，不支持样片转正），分辨率按需起步 |
 | 音频与配乐模型 | 配音/多模态配音/音色设计选 `seed-audio-1.5`；原创歌曲与自定义纯音乐（支持 `[Intro]/[Build]/[Climax]/[Outro]` 结构指令）选 `suno-v6` / `suno-v6.1` |
 
 最低档是起点：成片需要更高画质时再升，不默认升；预估费用可先用 `getMediaPrice` 查询。画布共提供 9 类内置节点（除文本与图/视/音承载与生成节点外，还包含 `frameAnalysisNode` 逐帧拉片分析与 `wauleDirector` 3D 白模预演导播 + 服务端 `kiln*` 代码建模）。
