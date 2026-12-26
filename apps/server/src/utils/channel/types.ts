@@ -401,6 +401,7 @@ export type PublicAuthSettings = {
   passwordResetEnabled: boolean;
   invitationCodeEnabled: boolean;
   promoCodeEnabled: boolean;
+  affiliateEnabled: boolean;
   totpEnabled: boolean;
   turnstileEnabled: boolean;
   turnstileSiteKey: string;
@@ -553,5 +554,93 @@ export type ClientApiKeysResponse = {
   lockedMessage?: string;
   billingTier: string;
   items: ClientApiKeyItem[];
+};
+
+export type AffiliateInvitee = {
+  userId: number;
+  email: string;
+  username: string;
+  createdAt: number;
+  totalRebate: number;
+};
+
+export type AffiliateOverview = {
+  userId: number;
+  affCode: string;
+  inviterId: number | null;
+  affCount: number;
+  affQuota: number;
+  affFrozenQuota: number;
+  affHistoryQuota: number;
+  effectiveRebateRatePercent: number;
+  enabled: boolean;
+  freezeHours: number;
+  alipayMinWithdrawAmount: number;
+  pendingWithdrawQuota: number;
+  invitees: AffiliateInvitee[];
+};
+
+export type AffiliateRebateStatus = "frozen" | "available";
+
+export type AffiliateRebateRecord = {
+  id: number;
+  inviteeId: number | null;
+  inviteeEmail: string;
+  inviteeUsername: string;
+  orderId: number | null;
+  orderAmount: number | null;
+  rebateAmount: number;
+  frozenUntil: number | null;
+  status: AffiliateRebateStatus;
+  createdAt: number;
+};
+
+export type AffiliateRebatesPage = {
+  items: AffiliateRebateRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+};
+
+export type AffiliateWithdrawalRecordType = "alipay_withdraw" | "balance_transfer" | "offline_withdraw";
+export type AffiliateWithdrawalChannel = "alipay" | "balance" | "offline";
+export type AffiliateWithdrawalStatus = "pending" | "paid" | "rejected" | "completed";
+
+export type AffiliateWithdrawalRecord = {
+  id: number;
+  recordType: AffiliateWithdrawalRecordType;
+  channel: AffiliateWithdrawalChannel;
+  amount: number;
+  alipayAccount: string;
+  alipayRealName: string;
+  status: AffiliateWithdrawalStatus;
+  adminNote: string;
+  processedAt: number | null;
+  createdAt: number;
+};
+
+export type AffiliateWithdrawalsPage = {
+  items: AffiliateWithdrawalRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+};
+
+export type AffiliateTransferResult = {
+  transferredQuota: number;
+  balance: number;
+  remainingQuota: number;
+};
+
+export type AffiliateWithdrawRequestParams = {
+  amount: number;
+  alipayAccount: string;
+  alipayRealName: string;
+};
+
+export type AffiliateWithdrawRequestResult = {
+  request: AffiliateWithdrawalRecord;
+  remainingQuota: number;
+  pendingWithdrawQuota: number;
 };
 

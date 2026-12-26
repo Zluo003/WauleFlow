@@ -274,8 +274,11 @@
           <el-form-item label="确认密码" :error="registerForm.confirmPassword && registerForm.confirmPassword !== registerForm.password ? '两次输入的密码不一致' : ''">
             <el-input v-model="registerForm.confirmPassword" type="password" autocomplete="new-password" showPassword placeholder="请再次输入密码" />
           </el-form-item>
-          <el-form-item label="邀请码（选填）">
-            <el-input v-model="registerForm.inviteCode" autocomplete="off" placeholder="如有邀请码可填写" />
+          <el-form-item v-if="invitationCodeRequired" label="注册邀请码">
+            <el-input v-model="registerForm.invitationCode" autocomplete="off" placeholder="请输入注册邀请码" />
+          </el-form-item>
+          <el-form-item v-if="affiliateEnabled" label="好友邀请码（选填）">
+            <el-input v-model="registerForm.affCode" autocomplete="off" placeholder="如有好友返利邀请码可填写" />
           </el-form-item>
           <el-button class="submitButton" type="primary" nativeType="submit" :loading="submitting" :disabled="!registerReady">注册并登录</el-button>
         </el-form>
@@ -396,10 +399,12 @@ const trendData = computed(() => {
 
 const publicSettings = ref<PublicAuthSettings>();
 const registrationAllowed = computed(() => publicSettings.value?.registrationEnabled !== false);
+const invitationCodeRequired = computed(() => publicSettings.value?.invitationCodeEnabled === true);
+const affiliateEnabled = computed(() => publicSettings.value?.affiliateEnabled === true);
 const authTab = ref<"login" | "register">("login");
 const authOptions = [{ label: "登录", value: "login" }, { label: "注册", value: "register" }];
 const loginForm = reactive({ email: "", password: "" });
-const registerForm = reactive({ email: "", username: "", password: "", confirmPassword: "", verifyCode: "", inviteCode: "" });
+const registerForm = reactive({ email: "", username: "", password: "", confirmPassword: "", verifyCode: "", invitationCode: "", affCode: "" });
 const pending2faToken = ref("");
 const totpCode = ref("");
 const submitting = ref(false);
@@ -409,6 +414,7 @@ const forgotPasswordVisible = ref(false);
 const loginReady = computed(() => emailPattern.test(loginForm.email.trim()) && !!loginForm.password && !submitting.value);
 const registerReady = computed(() => emailPattern.test(registerForm.email.trim())
   && !!registerForm.verifyCode.trim()
+  && (!invitationCodeRequired.value || !!registerForm.invitationCode.trim())
   && registerForm.password.length >= 6
   && registerForm.password === registerForm.confirmPassword
   && !submitting.value);
@@ -692,7 +698,8 @@ async function submitRegister() {
         email,
         password,
         verifyCode: registerForm.verifyCode.trim(),
-        invitationCode: registerForm.inviteCode.trim() || undefined,
+        invitationCode: invitationCodeRequired.value ? (registerForm.invitationCode.trim() || undefined) : undefined,
+        affCode: affiliateEnabled.value ? (registerForm.affCode.trim() || undefined) : undefined,
       },
     });
     if (request.signal.aborted) return;
@@ -737,7 +744,7 @@ function onPasswordReset(email: string) {
 
 function clearForms() {
   Object.assign(loginForm, { email: "", password: "" });
-  Object.assign(registerForm, { email: "", username: "", password: "", confirmPassword: "", verifyCode: "", inviteCode: "" });
+  Object.assign(registerForm, { email: "", username: "", password: "", confirmPassword: "", verifyCode: "", invitationCode: "", affCode: "" });
   pending2faToken.value = "";
   totpCode.value = "";
 }

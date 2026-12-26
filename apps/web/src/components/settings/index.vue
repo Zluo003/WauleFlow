@@ -24,7 +24,8 @@
           <keep-alive include="personalization">
             <component
               :is="activePanel.component"
-              v-bind="['account', 'localEngine', 'collaboration', 'personalization'].includes(activePanel.id) ? { visible } : {}" />
+              v-bind="['account', 'affiliate', 'localEngine', 'collaboration', 'personalization'].includes(activePanel.id) ? { visible } : {}"
+              v-on="activePanel.id === 'affiliate' ? { disabled: handleAffiliateDisabled } : {}" />
           </keep-alive>
         </div>
       </section>
@@ -33,48 +34,98 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, shallowRef, watch } from "vue";
-import { pendingInvitationsCount } from "@/stores/accountSession";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import http from "@/lib/http";
+import { pendingInvitationsCount, type PublicAuthSettings } from "@/stores/accountSession";
 import { hasDesktopUpdate } from "@/stores/desktopUpdate";
 import {
   IconSettings,
   IconCpu,
   IconDevices,
+  IconGift,
   IconInfoCircle,
   IconPlugConnected,
   IconUserCog,
   IconUserCircle,
 } from "@tabler/icons-vue";
 
+const affiliateEnabled = ref(false);
+let publicSettingsRequest: AbortController | undefined;
+
+const accountPanelComponent = defineAsyncComponent(() => import("./panels/account/index.vue"));
+const affiliatePanelComponent = defineAsyncComponent(() => import("./panels/affiliate/index.vue"));
+const generalPanelComponent = defineAsyncComponent(() => import("./panels/general/index.vue"));
+const localEnginePanelComponent = defineAsyncComponent(() => import("./panels/localEngine/index.vue"));
+const collaborationPanelComponent = defineAsyncComponent(() => import("./panels/collaboration/index.vue"));
+const mcpPanelComponent = defineAsyncComponent(() => import("./panels/mcp/index.vue"));
+const personalizationPanelComponent = defineAsyncComponent(() => import("./panels/personalization/index.vue"));
+const aboutPanelComponent = defineAsyncComponent(() => import("./panels/about/index.vue"));
+
 const settingsPanels = computed(() => [
-  { id: "account", label: "账号与余额", icon: IconUserCircle, component: defineAsyncComponent(() => import("./panels/account/index.vue")) },
-  { id: "general", label: "通用设置", icon: IconSettings, component: defineAsyncComponent(() => import("./panels/general/index.vue")) },
+  { id: "account", label: "账号与余额", icon: IconUserCircle, component: accountPanelComponent },
+  ...(affiliateEnabled.value
+    ? [{ id: "affiliate", label: "邀请返利", icon: IconGift, component: affiliatePanelComponent }]
+    : []),
+  { id: "general", label: "通用设置", icon: IconSettings, component: generalPanelComponent },
   {
     id: "localEngine",
     label: "本地引擎",
     icon: IconCpu,
     groupLabel: "引擎",
-    component: defineAsyncComponent(() => import("./panels/localEngine/index.vue")),
+    component: localEnginePanelComponent,
   },
   {
     id: "collaboration",
     label: "协作与网络",
     icon: IconDevices,
     groupLabel: "通讯",
-    component: defineAsyncComponent(() => import("./panels/collaboration/index.vue")),
+    component: collaborationPanelComponent,
   },
-  { id: "mcp", label: "MCP", icon: IconPlugConnected, component: defineAsyncComponent(() => import("./panels/mcp/index.vue")) },
+  { id: "mcp", label: "MCP", icon: IconPlugConnected, component: mcpPanelComponent },
   {
     id: "personalization",
     label: "个性化",
     icon: IconUserCog,
     groupLabel: "其他",
-    component: defineAsyncComponent(() => import("./panels/personalization/index.vue")),
+    component: personalizationPanelComponent,
   },
-  { id: "about", label: "关于", icon: IconInfoCircle, component: defineAsyncComponent(() => import("./panels/about/index.vue")) },
+  { id: "about", label: "关于", icon: IconInfoCircle, component: aboutPanelComponent },
 ]);
 const activePanel = shallowRef(settingsPanels.value[0]!);
 const visible = defineModel<boolean>({ default: false });
+
+async function syncAffiliateEnabled() {
+  publicSettingsRequest?.abort();
+  const request = new AbortController();
+  publicSettingsRequest = request;
+  try {
+    const result = await http<PublicAuthSettings>({
+      method: "GET",
+      url: "/api/channel/user/publicSettings",
+      signal: request.signal,
+      skipAuthGuard: true,
+    });
+    if (!request.signal.aborted) {
+      affiliateEnabled.value = result?.affiliateEnabled === true;
+    }
+  } catch {
+    if (!request.signal.aborted) {
+      affiliateEnabled.value = false;
+    }
+  }
+}
+
+function handleAffiliateDisabled() {
+  affiliateEnabled.value = false;
+}
+
+watch(visible, open => {
+  if (open) {
+    void syncAffiliateEnabled();
+  } else {
+    publicSettingsRequest?.abort();
+  }
+}, { immediate: true });
 
 watch(settingsPanels, panels => {
   activePanel.value = panels.find(item => item.id === activePanel.value.id) ?? panels[0]!;
@@ -98,7 +149,10 @@ function handleOpenSettingsEvent(event: Event) {
 }
 
 onMounted(() => window.addEventListener("wauleflow:open-settings", handleOpenSettingsEvent));
-onBeforeUnmount(() => window.removeEventListener("wauleflow:open-settings", handleOpenSettingsEvent));
+onBeforeUnmount(() => {
+  window.removeEventListener("wauleflow:open-settings", handleOpenSettingsEvent);
+  publicSettingsRequest?.abort();
+});
 
 defineExpose({ openPanel });
 </script>

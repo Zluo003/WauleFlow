@@ -15,6 +15,19 @@ import type {
   AccountTeamApplication,
   AccountTeamProfile,
   AccountType,
+  AffiliateInvitee,
+  AffiliateOverview,
+  AffiliateRebateRecord,
+  AffiliateRebatesPage,
+  AffiliateRebateStatus,
+  AffiliateTransferResult,
+  AffiliateWithdrawalChannel,
+  AffiliateWithdrawalRecord,
+  AffiliateWithdrawalRecordType,
+  AffiliateWithdrawalsPage,
+  AffiliateWithdrawalStatus,
+  AffiliateWithdrawRequestParams,
+  AffiliateWithdrawRequestResult,
   AuthenticatedOptions,
   CaptchaProofInput,
   ClientApiKeyItem,
@@ -425,6 +438,7 @@ export class NewYingzoChannel extends LegacyChannel {
       passwordResetEnabled: asBoolean(raw.password_reset_enabled, true),
       invitationCodeEnabled: asBoolean(raw.invitation_code_enabled, false),
       promoCodeEnabled: asBoolean(raw.promo_code_enabled, false),
+      affiliateEnabled: asBoolean(raw.affiliate_enabled ?? raw.affiliateEnabled, false),
       totpEnabled: asBoolean(raw.totp_enabled, false),
       turnstileEnabled: asBoolean(raw.turnstile_enabled, false),
       turnstileSiteKey: asString(raw.turnstile_site_key),
@@ -1393,5 +1407,176 @@ export class NewYingzoChannel extends LegacyChannel {
       throw new Error("重置 API 密钥返回格式不正确");
     }
     return normalized;
+  }
+
+  private normalizeAffiliateInvitee(raw: unknown): AffiliateInvitee {
+    const item = asRecord(raw);
+    return {
+      userId: asNumber(item.user_id ?? item.userId, 0),
+      email: asString(item.email),
+      username: asString(item.username),
+      createdAt: toOptionalTimestampMs(item.created_at ?? item.createdAt) ?? Date.now(),
+      totalRebate: asNumber(item.total_rebate ?? item.totalRebate, 0),
+    };
+  }
+
+  private normalizeAffiliateRebate(raw: unknown): AffiliateRebateRecord {
+    const item = asRecord(raw);
+    const frozenUntil = toOptionalTimestampMs(item.frozen_until ?? item.frozenUntil) ?? null;
+    const rawStatus = asString(item.status).trim().toLowerCase();
+    const status: AffiliateRebateStatus = rawStatus === "frozen" || rawStatus === "available"
+      ? rawStatus
+      : frozenUntil !== null && frozenUntil > Date.now()
+        ? "frozen"
+        : "available";
+    return {
+      id: asNumber(item.id, 0),
+      inviteeId: parseOptionalNumber(item.invitee_id ?? item.inviteeId),
+      inviteeEmail: asString(item.invitee_email ?? item.inviteeEmail),
+      inviteeUsername: asString(item.invitee_username ?? item.inviteeUsername),
+      orderId: parseOptionalNumber(item.order_id ?? item.orderId),
+      orderAmount: parseOptionalNumber(item.order_amount ?? item.orderAmount),
+      rebateAmount: asNumber(item.rebate_amount ?? item.rebateAmount, 0),
+      frozenUntil,
+      status,
+      createdAt: toOptionalTimestampMs(item.created_at ?? item.createdAt) ?? Date.now(),
+    };
+  }
+
+  private normalizeAffiliateWithdrawal(raw: unknown): AffiliateWithdrawalRecord {
+    const item = asRecord(raw);
+    const rawChannel = asString(item.channel).trim().toLowerCase();
+    const rawType = asString(item.record_type ?? item.recordType).trim().toLowerCase();
+    const recordType: AffiliateWithdrawalRecordType = rawType === "alipay_withdraw" || rawType === "balance_transfer" || rawType === "offline_withdraw"
+      ? rawType
+      : rawChannel === "balance"
+        ? "balance_transfer"
+        : rawChannel === "offline"
+          ? "offline_withdraw"
+          : "alipay_withdraw";
+    const channel: AffiliateWithdrawalChannel = rawChannel === "alipay" || rawChannel === "balance" || rawChannel === "offline"
+      ? rawChannel
+      : recordType === "balance_transfer"
+        ? "balance"
+        : recordType === "offline_withdraw"
+          ? "offline"
+          : "alipay";
+    const rawStatus = asString(item.status).trim().toLowerCase();
+    const status: AffiliateWithdrawalStatus = rawStatus === "pending" || rawStatus === "paid" || rawStatus === "rejected" || rawStatus === "completed"
+      ? rawStatus
+      : recordType === "alipay_withdraw"
+        ? "pending"
+        : "completed";
+    return {
+      id: asNumber(item.id, 0),
+      recordType,
+      channel,
+      amount: asNumber(item.amount, 0),
+      alipayAccount: asString(item.alipay_account ?? item.alipayAccount),
+      alipayRealName: asString(item.alipay_real_name ?? item.alipayRealName),
+      status,
+      adminNote: asString(item.admin_note ?? item.adminNote),
+      processedAt: toOptionalTimestampMs(item.processed_at ?? item.processedAt) ?? null,
+      createdAt: toOptionalTimestampMs(item.created_at ?? item.createdAt) ?? Date.now(),
+    };
+  }
+
+  async getAffiliateOverview(options?: RequestOptions): Promise<AffiliateOverview> {
+    const raw = await fetchCloudJson<RawRecord>("/api/v1/user/aff", {
+      method: "GET",
+      authenticated: true,
+      signal: options?.signal,
+    });
+    const rawInvitees = Array.isArray(raw.invitees) ? raw.invitees : [];
+    const rawInviterId = raw.inviter_id ?? raw.inviterId;
+    return {
+      userId: asNumber(raw.user_id ?? raw.userId, 0),
+      affCode: asString(raw.aff_code ?? raw.affCode),
+      inviterId: typeof rawInviterId === "number" && Number.isFinite(rawInviterId) ? rawInviterId : null,
+      affCount: asNumber(raw.aff_count ?? raw.affCount, rawInvitees.length),
+      affQuota: asNumber(raw.aff_quota ?? raw.affQuota, 0),
+      affFrozenQuota: asNumber(raw.aff_frozen_quota ?? raw.affFrozenQuota, 0),
+      affHistoryQuota: asNumber(raw.aff_history_quota ?? raw.affHistoryQuota, 0),
+      effectiveRebateRatePercent: asNumber(raw.effective_rebate_rate_percent ?? raw.effectiveRebateRatePercent, 0),
+      enabled: asBoolean(raw.enabled, true),
+      freezeHours: asNumber(raw.freeze_hours ?? raw.freezeHours, 0),
+      alipayMinWithdrawAmount: asNumber(raw.alipay_min_withdraw_amount ?? raw.alipayMinWithdrawAmount, 100),
+      pendingWithdrawQuota: asNumber(raw.pending_withdraw_quota ?? raw.pendingWithdrawQuota, 0),
+      invitees: rawInvitees.map(entry => this.normalizeAffiliateInvitee(entry)),
+    };
+  }
+
+  async getAffiliateRebates(params: { page?: number; pageSize?: number }, options?: RequestOptions): Promise<AffiliateRebatesPage> {
+    const page = Math.max(1, params.page ?? 1);
+    const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 20));
+    const raw = await fetchCloudJson<RawRecord>("/api/v1/user/aff/rebates", {
+      method: "GET",
+      authenticated: true,
+      query: { page, page_size: pageSize },
+      signal: options?.signal,
+    });
+    const rawItems = Array.isArray(raw.items) ? raw.items : Array.isArray(raw.list) ? raw.list : [];
+    const items = rawItems.map(entry => this.normalizeAffiliateRebate(entry));
+    return {
+      items,
+      total: asNumber(raw.total, items.length),
+      page: asNumber(raw.page, page),
+      pageSize: asNumber(raw.page_size ?? raw.pageSize, pageSize),
+    };
+  }
+
+  async getAffiliateWithdrawals(params: { page?: number; pageSize?: number }, options?: RequestOptions): Promise<AffiliateWithdrawalsPage> {
+    const page = Math.max(1, params.page ?? 1);
+    const pageSize = Math.min(100, Math.max(1, params.pageSize ?? 20));
+    const raw = await fetchCloudJson<RawRecord>("/api/v1/user/aff/withdrawals", {
+      method: "GET",
+      authenticated: true,
+      query: { page, page_size: pageSize },
+      signal: options?.signal,
+    });
+    const rawItems = Array.isArray(raw.items) ? raw.items : Array.isArray(raw.list) ? raw.list : [];
+    const items = rawItems.map(entry => this.normalizeAffiliateWithdrawal(entry));
+    return {
+      items,
+      total: asNumber(raw.total, items.length),
+      page: asNumber(raw.page, page),
+      pageSize: asNumber(raw.page_size ?? raw.pageSize, pageSize),
+    };
+  }
+
+  async transferAffiliateQuota(params: { amount?: number }, options?: RequestOptions): Promise<AffiliateTransferResult> {
+    const raw = await fetchCloudJson<RawRecord>("/api/v1/user/aff/transfer", {
+      method: "POST",
+      authenticated: true,
+      body: params.amount !== undefined ? { amount: params.amount } : {},
+      signal: options?.signal,
+    });
+    this.invalidateSessionCache();
+    return {
+      transferredQuota: asNumber(raw.transferred_quota ?? raw.transferredQuota, 0),
+      balance: asNumber(raw.balance, 0),
+      remainingQuota: asNumber(raw.remaining_quota ?? raw.remainingQuota, 0),
+    };
+  }
+
+  async createAffiliateWithdrawRequest(params: AffiliateWithdrawRequestParams, options?: RequestOptions): Promise<AffiliateWithdrawRequestResult> {
+    const raw = await fetchCloudJson<RawRecord>("/api/v1/user/aff/withdraw-requests", {
+      method: "POST",
+      authenticated: true,
+      body: {
+        amount: params.amount,
+        alipay_account: params.alipayAccount.trim(),
+        alipay_real_name: params.alipayRealName.trim(),
+      },
+      signal: options?.signal,
+    });
+    const rawRequest = raw.request && typeof raw.request === "object" && !Array.isArray(raw.request)
+      ? raw.request
+      : raw;
+    return {
+      request: this.normalizeAffiliateWithdrawal(rawRequest),
+      remainingQuota: asNumber(raw.remaining_quota ?? raw.remainingQuota, 0),
+      pendingWithdrawQuota: asNumber(raw.pending_withdraw_quota ?? raw.pendingWithdrawQuota, 0),
+    };
   }
 }

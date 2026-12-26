@@ -52,6 +52,7 @@ export interface PublicAuthSettings {
   passwordResetEnabled?: boolean;
   invitationCodeEnabled?: boolean;
   promoCodeEnabled?: boolean;
+  affiliateEnabled?: boolean;
   totpEnabled?: boolean;
   turnstileEnabled?: boolean;
   turnstileSiteKey?: string;
