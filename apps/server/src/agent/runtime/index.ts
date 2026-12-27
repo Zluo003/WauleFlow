@@ -37,6 +37,11 @@ import { t } from "@/lib/i18n";
 import { decodeTextFile } from "@/lib/documentFormats";
 import type { ThinkingLevel } from "@/lib/modelReasoning";
 
+const maxToolCallsPerTurn = 60;
+const consecutiveErrorHintThreshold = 3;
+const consecutiveErrorBreakThreshold = 5;
+const cancelledToolErrorPattern = /(?:Operation aborted|Request was aborted|画布操作已取消|工具调用已取消|已停止生成)/;
+
 type AgentOptions = {
   prompt: string;
   operation?: "compact";
@@ -405,11 +410,56 @@ export async function run(
     });
     let firstTokenAt: number | undefined;
     let modelError: string | undefined;
+    let guardError: string | undefined;
     let limited = false;
     let compactionError: string | undefined;
+    let turnToolCalls = 0;
+    let consecutiveErrorTool = "";
+    let consecutiveErrorCount = 0;
     const toolBlocks = new Map<string, string>();
     const timing = { outputTokens: 0, decodeMs: 0 };
+    const previousShouldStopAfterTurn = session.agent.shouldStopAfterTurn;
+    session.agent.shouldStopAfterTurn = async (turn) => {
+      if (await previousShouldStopAfterTurn?.(turn)) return true;
+      if (!turn.toolResults.length) return false;
+      turnToolCalls += turn.toolResults.length;
+      for (const result of turn.toolResults) {
+        if (result.isError) {
+          if (result.toolName === consecutiveErrorTool) consecutiveErrorCount++;
+          else {
+            consecutiveErrorTool = result.toolName;
+            consecutiveErrorCount = 1;
+          }
+        } else if (result.toolName === consecutiveErrorTool) {
+          consecutiveErrorTool = "";
+          consecutiveErrorCount = 0;
+        }
+      }
+      if (consecutiveErrorCount >= consecutiveErrorBreakThreshold) {
+        guardError = t`工具 ${consecutiveErrorTool} 已连续调用失败 ${consecutiveErrorCount} 次，已自动停止继续重试，请检查参数或画布状态后重试。`;
+        if (active.goalRound) finishGoalRun(active, guardError);
+        return true;
+      }
+      if (turnToolCalls >= maxToolCallsPerTurn) {
+        guardError = t`本轮工具调用次数已达到上限（${maxToolCallsPerTurn} 次），已自动暂停，请确认进展后继续。`;
+        if (active.goalRound) finishGoalRun(active, guardError);
+        return true;
+      }
+      if (consecutiveErrorCount >= consecutiveErrorHintThreshold) {
+        const lastError = [...turn.toolResults].reverse().find(result => result.isError && result.toolName === consecutiveErrorTool);
+        const hint = `[系统纠偏提醒] 工具 ${consecutiveErrorTool} 已连续失败 ${consecutiveErrorCount} 次。请仔细核对上方具体报错与工具参数 schema，严禁原样重试，省略不需要的可选参数（切勿填写占位值）或改用其他方案；若再次连续失败将自动中止本轮。`;
+        if (lastError && !lastError.content.some(part => part.type === "text" && part.text.includes("[系统纠偏提醒]"))) {
+          lastError.content = [...lastError.content, { type: "text", text: hint }];
+        }
+      }
+      return false;
+    };
     session.subscribe((event) => {
+      if (event.type === "message_start" && event.message.role === "user") {
+        turnToolCalls = 0;
+        consecutiveErrorTool = "";
+        consecutiveErrorCount = 0;
+      }
       if (event.type === "queue_update") {
         send({ type: "queue", ...getAgentQueue(active) });
       }
@@ -456,9 +506,11 @@ export async function run(
       }
       if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
         const tool = { id: event.toolCallId, name: event.toolName };
-        const interrupted = event.type === "tool_execution_end" && event.isError
-          && signal.reason instanceof DOMException && signal.reason.name === "AbortError"
-          && getToolResultText(event.result.content) === signal.reason.message;
+        const resultText = event.type === "tool_execution_end" ? getToolResultText(event.result.content) : "";
+        const interrupted = event.type === "tool_execution_end" && event.isError && (
+          signal.aborted
+          || cancelledToolErrorPattern.test(resultText)
+        );
         if (interrupted) event.result.details = { ...event.result.details, wauleflowInterrupted: true };
         send({
           type: "tool",
@@ -466,7 +518,7 @@ export async function run(
           tool:
             event.type === "tool_execution_start"
               ? { ...tool, args: event.args, status: "running" }
-              : { ...tool, status: interrupted ? "interrupted" : event.isError ? "error" : "success", result: getToolResultText(event.result.content) },
+              : { ...tool, status: interrupted ? "interrupted" : event.isError ? "error" : "success", result: resultText },
         });
       }
       if (event.type === "tool_execution_update") {
@@ -570,7 +622,7 @@ export async function run(
             await session.sendCustomMessage({ customType: "wauleflowGoalRound", content: round, display: false }, { triggerTurn: true });
           }
           signal.throwIfAborted();
-          if (compactionError || modelError) break;
+          if (compactionError || modelError || guardError) break;
         }
       } else {
         const resolvedContent = resolveSlashSkillPrompt(cwd, content).prompt;
@@ -578,6 +630,7 @@ export async function run(
       }
       signal?.throwIfAborted();
       if (compactionError) throw new Error(compactionError);
+      if (guardError) throw new Error(guardError);
       if (modelError) throw Object.assign(new Error(modelError), limited ? { code: "AGENT_LENGTH" } : {});
     } catch (error) {
       failure = error;

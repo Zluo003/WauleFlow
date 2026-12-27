@@ -30,17 +30,56 @@ function isBlankValue(value: unknown) {
   return value === null || (typeof value === "string" && !value.trim());
 }
 
+function normalizeRelativePath(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  // ACT: 大模型常给沙盒虚拟/导出相对路径加上前导 ./（如 ./out.txt）；仅剥离前导 ./，保留 ../ 以继续由路径安全规则拦截。
+  return trimmed.replace(/^(?:\.\/)+/, "");
+}
+
+function parseJsonArrayIfNeeded(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return value;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : value;
+  } catch {
+    return value;
+  }
+}
+
 export function prepareSandboxArguments(input: unknown): unknown {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const args = { ...(input as Record<string, unknown>) };
   if (args.timeoutMs === 0 || isBlankValue(args.timeoutMs)) delete args.timeoutMs;
   for (const key of ["files", "imports", "exports"] as const) {
     if (isBlankValue(args[key])) delete args[key];
+    else args[key] = parseJsonArrayIfNeeded(args[key]);
+  }
+  if (Array.isArray(args.files)) {
+    args.files = args.files.map(item => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const record = { ...(item as Record<string, unknown>) };
+      record.path = normalizeRelativePath(record.path);
+      return record;
+    });
+  }
+  if (Array.isArray(args.imports)) {
+    args.imports = args.imports.map(item => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const record = { ...(item as Record<string, unknown>) };
+      record.target = normalizeRelativePath(record.target);
+      return record;
+    });
   }
   if (Array.isArray(args.exports)) {
     args.exports = args.exports.map(item => {
       if (!item || typeof item !== "object" || Array.isArray(item)) return item;
       const record = { ...(item as Record<string, unknown>) };
+      record.path = normalizeRelativePath(record.path);
+      record.target = normalizeRelativePath(record.target);
       if (isBlankValue(record.overwrite)) delete record.overwrite;
       return record;
     });

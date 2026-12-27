@@ -1215,16 +1215,17 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setConfig",
-  description: "修改此视频生成节点的模型、时长、分辨率、比例、模式或自定义配置 other；先用 getConfig 查询能力，providerId 与 modelId 必须同时提供；other 按目标模型 rules 的 field 和值要求填写，仅更新传入字段，其余保留，切换模型时使用新模型默认值；mode 使用返回的原始字符串或数组，须匹配当前引用；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；不修改提示词、不启动生成",
+  description: "修改此视频生成节点的模型、时长、分辨率（resolution/size）、比例、模式或自定义配置 other；先用 getConfig 查询能力，仅传 modelId 唯一匹配时可省略 providerId；other 按目标模型 rules 的 field 和值要求填写，仅更新传入字段，其余保留，切换模型时使用新模型默认值；mode 使用返回的原始字符串或数组，须匹配当前引用；当模型 frameModeOmitsRatio 为 true 且处于首尾帧模式时可省略 ratio（传入时自动忽略）；不修改提示词、不启动生成",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     duration: z.number().positive().optional(),
     resolution: z.string().trim().min(1).optional(),
+    size: z.string().trim().min(1).optional(),
     ratio: z.string().optional(),
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
     other: z.record(z.string(), z.json()).optional(),
-  }).refine((args) => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine((args) => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   execute(args, { signal }) {
     return applyVideoConfig(args, signal, false);
   },
@@ -1275,7 +1276,7 @@ nodeTools.register({
     mode: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
     other: z.record(z.string(), z.json()).optional(),
     prompt: z.string().optional(),
-  }).refine((args) => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine((args) => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   async execute(args, { signal }) {
     signal?.throwIfAborted();
     const { prompt: promptValue, ...configPatch } = args;
@@ -1318,7 +1319,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setRetakeClips",
-  description: "重拍模式下读取或设置重拍片段区间与对应提示词；不传 clips 时仅返回当前重拍片段状态，传入 clips（最多 5 段、每段 4–30 秒且互不重叠）时校验并写入节点数据",
+  description: "重拍模式下读取、设置或清空重拍片段区间与对应提示词；不传 clips 且不传 clear 时仅返回当前重拍片段状态，传入非空 clips（最多 5 段、每段 4–30 秒且互不重叠）时校验并写入节点数据；清空全部重拍片段须显式传 clear: true",
   parameters: z.strictObject({
     clips: z.array(z.strictObject({
       start: z.number().finite().min(0),
@@ -1326,19 +1327,21 @@ nodeTools.register({
       length: z.number().finite().min(4).max(30).optional(),
       prompt: z.string().optional(),
     }).refine(item => item.end !== undefined || item.length !== undefined, "每个片段必须提供 end 或 length")).max(5).optional(),
-  }),
-  async execute({ clips }, { signal }) {
+    clear: z.boolean().optional().describe("显式传 true 清空全部重拍片段；省略或 false 时不清空已有片段"),
+  }).refine(args => !(args.clear === true && args.clips?.length), "clear: true 与非空 clips 不能同时传入"),
+  async execute({ clips, clear }, { signal }) {
     signal?.throwIfAborted();
     if (!data.value.retake) throw new Error("当前节点未处于片段重拍模式");
     await nextTick();
     signal?.throwIfAborted();
     if (sourceFile.value) await ensureSourceDuration(signal);
     signal?.throwIfAborted();
-    if (clips === undefined) return serializeRetakeClips();
+    // ACT: 严格模型读取状态时常给可选 clips 填占位 []，未显式传 clear: true 时一律按只读返回，绝不静默销毁已有片段。
+    if (clear !== true && (!clips || !clips.length)) return serializeRetakeClips();
     if (generating.value || deleting.value) throw new Error("节点正在生成或删除，请稍后修改重拍片段");
     if (!sourceFile.value) throw new Error("请先连接一个原视频");
     if (sourceDuration.value < 4) throw new Error("原视频不足 4 秒，无法设置重拍片段");
-    if (!clips.length) {
+    if (clear === true) {
       player.value?.pause();
       pendingPreview = undefined;
       previewMode.value = outputFile.value ? "result" : "full";
@@ -1350,7 +1353,7 @@ nodeTools.register({
       return serializeRetakeClips();
     }
     const maxLen = maxClipLength.value;
-    const normalized = clips.map(item => {
+    const normalized = clips!.map(item => {
       const start = tenth(item.start);
       const lengthFromEnd = item.end !== undefined ? tenth(item.end - start) : undefined;
       const lengthFromField = item.length !== undefined ? tenth(item.length) : undefined;

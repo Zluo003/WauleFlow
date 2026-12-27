@@ -1,4 +1,4 @@
-import { resolveRequestLocale, runWithLocale, t } from "@/lib/i18n";
+import { resolveRequestLocale, runWithLocale, t, translateError } from "@/lib/i18n";
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
@@ -8,7 +8,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import type { CanvasContext } from "@wauleflow/tools-scaffold/runtime";
 import { canvasOperations } from "@wauleflow/tool-canvas/runtime";
 import type { McpTool, McpToolContext } from "@wauleflow/mcp";
-import { createAgentToolContext, createAgentTools, sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments } from "@/agent/tools";
+import { createAgentToolContext, sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments } from "@/agent/tools";
 import { createSkillContext } from "@/agent/skills";
 import { run as runAgent } from "@/agent";
 import conf from "@/utils/conf";
@@ -22,8 +22,47 @@ import { isWithin, lockWorkspaceFiles, mkdirWorkspaceDirectory, protectWorkspace
 import { getRuntimePlatform } from "@/lib/platform";
 import { thinkingLevels } from "@/lib/modelReasoning";
 
+const jsonSchemaOptions = { io: "input", target: "draft-07" } as const;
 const targetSchema = z.strictObject({ connectionId: z.uuid().optional(), directory: z.string().min(1).max(4096).optional(), canvasId: z.string().min(1).max(256).optional() });
+const targetJsonSchema = z.toJSONSchema(targetSchema, jsonSchemaOptions);
 const requestSchema = z.strictObject({ target: targetSchema.optional(), args: z.record(z.string(), z.unknown()) });
+const placeholderTextPattern = /^(?:\/+|-+|none|null|nil|undefined|n\/a|na|empty|无|空|\(none\)|<none>)$/i;
+const zeroUuid = "00000000-0000-0000-0000-000000000000";
+
+function formatMcpZodError(toolName: string, error: z.ZodError): string {
+  const issues = error.issues.slice(0, 6).map(issue => {
+    const path = issue.path.length ? issue.path.join(".") : "参数";
+    switch (issue.code) {
+      case "custom": return `${path}：${issue.message}`;
+      case "unrecognized_keys": return `${path} 包含不支持的字段：${issue.keys.join("、")}`;
+      case "invalid_type": return `${path} 类型无效（应为 ${issue.expected}）`;
+      case "invalid_value": return `${path} 只能取 ${issue.values.map(value => JSON.stringify(value)).join(" / ")}`;
+      case "too_small": return issue.origin === "string" ? `${path} 不能为空` : `${path} 不能小于 ${issue.minimum}`;
+      case "too_big": return issue.origin === "string" ? `${path} 长度不能超过 ${issue.maximum}` : `${path} 不能超过 ${issue.maximum}`;
+      default: return `${path}：${issue.message}`;
+    }
+  });
+  return `${toolName} 参数不符合要求：${issues.join("；")}${error.issues.length > 6 ? " 等" : ""}`;
+}
+
+function parseMcpInput<Schema extends z.ZodType>(toolName: string, schema: Schema, input: unknown): z.output<Schema> {
+  const parsed = schema.safeParse(input);
+  if (parsed.success) return parsed.data;
+  throw new Error(formatMcpZodError(toolName, parsed.error));
+}
+
+function parseJsonObjectIfNeeded(value: unknown): Record<string, unknown> | undefined {
+  if (isPlainObject(value)) return value;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function runInMcpRequest<T>(request: Request, operation: () => T): T {
   return runWithLocale(resolveRequestLocale(request.get("accept-language")), operation);
@@ -120,13 +159,15 @@ async function refreshResources(details: Record<string, unknown>, signal: AbortS
 
 function sanitizeTarget(value: unknown): Record<string, unknown> | undefined {
   if (value === null || value === undefined) return undefined;
-  if (!isPlainObject(value)) return value as Record<string, unknown>;
+  const parsed = parseJsonObjectIfNeeded(value);
+  if (!parsed) return value as Record<string, unknown>;
   const cleaned: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value)) {
+  for (const [key, item] of Object.entries(parsed)) {
     if (item === null || item === undefined) continue;
     if ((key === "connectionId" || key === "directory" || key === "canvasId") && typeof item === "string") {
       const trimmed = item.trim();
-      if (!trimmed) continue;
+      if (!trimmed || placeholderTextPattern.test(trimmed)) continue;
+      if (key === "connectionId" && trimmed.toLowerCase() === zeroUuid) continue;
       cleaned[key] = trimmed;
       continue;
     }
@@ -147,16 +188,32 @@ function wrapTool(
   return {
     name,
     description,
-    inputSchema: { type: "object", properties: { target: z.toJSONSchema(targetSchema), args: argsSchema }, required: ["args"], additionalProperties: false },
+    inputSchema: { type: "object", properties: { target: targetJsonSchema, args: argsSchema }, required: ["args"], additionalProperties: false },
     prepareArguments(input) {
-      if (!isPlainObject(input)) return input;
-      const next: Record<string, unknown> = { ...input };
+      if (input === null || input === undefined || (typeof input === "string" && !input.trim())) {
+        return { args: {} };
+      }
+      const parsedInput = parseJsonObjectIfNeeded(input);
+      if (!parsedInput) return input;
+      const next: Record<string, unknown> = { ...parsedInput };
       if ("target" in next) {
         const cleanedTarget = sanitizeTarget(next.target);
         if (cleanedTarget === undefined) delete next.target;
         else next.target = cleanedTarget;
       }
-      const rawArgs = next.args === null || next.args === undefined ? {} : next.args;
+      // ACT: 部分 MCP 客户端/大模型省略外层 args 信封而直接扁平传参；自动将除 target 外的顶层键归入 args，避免撞 additionalProperties 拒单。
+      let rawArgs: unknown;
+      if ("args" in next) {
+        rawArgs = next.args === null || next.args === undefined || (typeof next.args === "string" && !next.args.trim()) ? {} : next.args;
+      } else {
+        const flatArgs: Record<string, unknown> = {};
+        for (const [key, item] of Object.entries(next)) {
+          if (key === "target") continue;
+          flatArgs[key] = item;
+          delete next[key];
+        }
+        rawArgs = flatArgs;
+      }
       const unwrappedArgs = unwrapToolArgumentsEnvelope(rawArgs, name, schema);
       if (isPlainObject(unwrappedArgs)) {
         const prepared = prepareArgs ? prepareArgs(unwrappedArgs) : unwrappedArgs;
@@ -167,7 +224,7 @@ function wrapTool(
       return next;
     },
     async execute(input, signal, context) {
-      const { args, target = {} } = requestSchema.parse(input);
+      const { args, target = {} } = parseMcpInput(name, requestSchema, input);
       return execute(args, target, signal, context);
     },
   };
@@ -304,24 +361,67 @@ function buildExtensionContext(directory: string | undefined, signal: AbortSigna
   }) as unknown as ExtensionContext;
 }
 
+async function loadPluginToolForExecution(
+  owner: { kind: "node" | "tool"; name: string },
+  toolName: string,
+  directory: string,
+  canvas?: CanvasContext,
+): Promise<ToolDefinition | undefined> {
+  if (owner.kind === "node") {
+    const activeNodes = await listNodeServerTools();
+    if (!activeNodes.some(item => item.name === owner.name)) return undefined;
+    const { plugin, metadata, config } = await loadNodeServerTool(owner.name);
+    const context = createAgentToolContext(directory, config, canvas);
+    const definitions = (await plugin.createTools(context)).map(tool =>
+      wrapToolArguments({ ...tool, promptGuidelines: [...(metadata.prompt ? [metadata.prompt] : []), ...(tool.promptGuidelines ?? [])] }),
+    );
+    return definitions.find(tool => tool.name === toolName);
+  }
+  const entry = (await listTools()).find(item => item.name === owner.name);
+  if (!entry?.enabled || entry.loadError) return undefined;
+  const { plugin, metadata } = await loadTool(owner.name);
+  const config = validateToolConfig(plugin, entry.config);
+  const context = createAgentToolContext(directory, config, canvas);
+  const definitions = (await plugin.createTools(context)).map(tool =>
+    wrapToolArguments({ ...tool, promptGuidelines: [...(metadata.prompt ? [metadata.prompt] : []), ...(tool.promptGuidelines ?? [])] }),
+  );
+  return definitions.find(tool => tool.name === toolName);
+}
+
+const getAppStateInputSchema = { type: "object", properties: {}, additionalProperties: false };
+
+function prepareGetAppStateArgs(input: unknown): Record<string, unknown> {
+  if (input === null || input === undefined || (typeof input === "string" && !input.trim())) return {};
+  const unwrapped = unwrapToolArgumentsEnvelope(input, "getAppState", getAppStateInputSchema);
+  if (isPlainObject(unwrapped)) {
+    const keys = Object.keys(unwrapped);
+    // 兼容外部 MCP 客户端按通用契约给 getAppState 包裹 { args: {} } 或 { target, args: {} }。
+    if (keys.every(key => key === "args" || key === "target") && (unwrapped.args === undefined || unwrapped.args === null || (isPlainObject(unwrapped.args) && Object.keys(unwrapped.args).length === 0))) {
+      return {};
+    }
+  }
+  return sanitizeToolArguments(unwrapped, getAppStateInputSchema) as Record<string, unknown>;
+}
+
 export async function getMcpTools(): Promise<McpTool[]> {
   const authorizationSignal = authorizationController.signal;
-  let pluginError: string | undefined;
+  const pluginErrors: string[] = [];
   const tools: McpTool[] = [{
     name: "getAppState",
     description: t`列出连接的 WauleFlow 页面及其 connectionId、工作目录、当前画布、已加载画布 canvasIds、项目列表和节点能力。控制多个页面时用 target.connectionId 明确操作对象；画布工具通过 canvasId 指定目标，可并行操作不同画布且不切换界面。服务端工作区工具可显式指定 target.directory。`,
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    prepareArguments: input => (input == null ? {} : sanitizeToolArguments(input, { type: "object", properties: {}, additionalProperties: false })),
+    inputSchema: getAppStateInputSchema,
+    prepareArguments: prepareGetAppStateArgs,
     async execute() {
       const workspaceRoot = resolve(dirname(conf.path), "workspaces");
       await mkdir(workspaceRoot, { recursive: true });
+      const pluginError = pluginErrors.length ? pluginErrors.join("；") : undefined;
       return { connections: listConnections(), workspaceRoot, ...(pluginError ? { pluginError } : {}) };
     },
   }];
 
   for (const [name, schema] of Object.entries(uiSchemas)) {
-    tools.push(wrapTool(name, uiDescriptions[name as keyof typeof uiSchemas], z.toJSONSchema(schema), async (input, target, signal) => {
-      const args = schema.parse(input);
+    tools.push(wrapTool(name, uiDescriptions[name as keyof typeof uiSchemas], z.toJSONSchema(schema, jsonSchemaOptions), async (input, target, signal) => {
+      const args = parseMcpInput(name, schema, input);
       const { connection, directory } = await resolveTarget(target, !["openProject", "getSettings", "updateSettings"].includes(name));
       if (!connection) throw new Error("请先打开 WauleFlow 桌面或网页");
       if (name === "openProject") await resolveDirectory((args as { directory: string }).directory);
@@ -330,41 +430,78 @@ export async function getMcpTools(): Promise<McpTool[]> {
     }));
   }
 
-  // 识别每个有状态插件工具的来源（节点内嵌服务工具或独立有状态工具插件如 wauleDirector），供按 MCP 会话持久化缓存闭包状态（如 Kiln 已审阅 GLB 缓存）。
-  const statefulToolOwner = new Map<string, { kind: "node" | "tool"; name: string }>();
-  const nodeServices = await listNodeServerTools().catch(() => []);
-  for (const service of nodeServices) {
-    try {
-      const { plugin, config } = await loadNodeServerTool(service.name);
-      const sampleTools = await plugin.createTools(createAgentToolContext(dirname(conf.path), config));
-      for (const item of sampleTools) statefulToolOwner.set(item.name, { kind: "node", name: service.name });
-    } catch {
-      // 由下方 createAgentTools 统一记录 pluginError。
-    }
-  }
-  for (const item of await listTools().catch(() => [])) {
-    if (!item.enabled || item.loadError || !statefulToolPlugins.has(item.name) || nodeServices.some(node => node.name === item.name)) continue;
-    try {
-      const { plugin } = await loadTool(item.name);
-      const config = validateToolConfig(plugin, item.config);
-      const sampleTools = await plugin.createTools(createAgentToolContext(dirname(conf.path), config));
-      for (const def of sampleTools) statefulToolOwner.set(def.name, { kind: "tool", name: item.name });
-    } catch {
-      // 由下方 createAgentTools 统一记录 pluginError。
-    }
-  }
-
+  // ACT: 逐插件 try/catch 隔离加载节点服务与工具插件，单插件损坏或重名仅记录 pluginErrors，绝不连坐清空其余正常 MCP 工具。
   const canvasStub: CanvasContext = { id: "mcp", tools: [], async call() { throw new Error("尚未绑定画布"); } };
-  // ACT: 插件损坏时仍保留应用管理工具，允许读取错误并修复插件；内置全局媒体工具由下方 sharedMediaToolSpecs 统一通过 wrapTool 暴露，避免重名。
-  const definitions = await createAgentTools(dirname(conf.path), canvasStub, undefined, false, false).catch(error => {
-    pluginError = error instanceof Error ? error.message : String(error);
+  const baseContext = createAgentToolContext(dirname(conf.path), {}, canvasStub);
+  const definitions: ToolDefinition[] = [];
+  const definitionOwners = new Map<string, { kind: "node" | "tool"; name: string; stateful: boolean }>();
+  const seenToolNames = new Map<string, string>();
+  const appendPluginDefinitions = (
+    owner: { kind: "node" | "tool"; name: string; stateful: boolean },
+    label: string,
+    prompt: string,
+    loadedDefs: ToolDefinition[],
+  ) => {
+    for (const def of loadedDefs) {
+      if (!def.name || typeof def.execute !== "function") {
+        pluginErrors.push(t`${label} 返回了无效的工具`);
+        continue;
+      }
+      const existingOwner = seenToolNames.get(def.name);
+      if (existingOwner) {
+        pluginErrors.push(t`工具名称重复：${`${def.name} ("${existingOwner}", "${label}")`}`);
+        continue;
+      }
+      seenToolNames.set(def.name, label);
+      definitionOwners.set(def.name, owner);
+      definitions.push(wrapToolArguments({
+        ...def,
+        promptGuidelines: [...(prompt ? [prompt] : []), ...(def.promptGuidelines ?? [])],
+      }));
+    }
+  };
+
+  const nodeServices = await listNodeServerTools().catch(error => {
+    pluginErrors.push(translateError(error));
     return [];
   });
+  for (const service of nodeServices) {
+    try {
+      const { plugin, metadata, config } = await loadNodeServerTool(service.name);
+      const loadedDefs = await plugin.createTools({ ...baseContext, config });
+      appendPluginDefinitions({ kind: "node", name: service.name, stateful: true }, service.displayName, metadata.prompt ?? "", loadedDefs);
+    } catch (error) {
+      pluginErrors.push(`${service.displayName}：${translateError(error)}`);
+    }
+  }
+  const installedTools = await listTools().catch(error => {
+    pluginErrors.push(translateError(error));
+    return [];
+  });
+  for (const item of installedTools) {
+    if (nodeServices.some(node => node.name === item.name)) continue;
+    if (!item.enabled) continue;
+    if (item.loadError) {
+      pluginErrors.push(`${item.displayName}：${item.loadError}`);
+      continue;
+    }
+    try {
+      const { plugin, metadata } = await loadTool(item.name);
+      const config = validateToolConfig(plugin, item.config);
+      const loadedDefs = await plugin.createTools({ ...baseContext, config });
+      appendPluginDefinitions({ kind: "tool", name: item.name, stateful: statefulToolPlugins.has(item.name) }, item.displayName, metadata.prompt ?? "", loadedDefs);
+    } catch (error) {
+      pluginErrors.push(`${item.displayName}：${translateError(error)}`);
+    }
+  }
 
   for (const definition of definitions) {
     if (definition.name === "developPlugin") continue;
-    if (tools.some(tool => tool.name === definition.name)) throw new Error(t`MCP 工具名称重复：${definition.name}`);
-    const owner = statefulToolOwner.get(definition.name);
+    if (tools.some(tool => tool.name === definition.name)) {
+      pluginErrors.push(t`MCP 工具名称重复：${definition.name}`);
+      continue;
+    }
+    const owner = definitionOwners.get(definition.name)!;
     tools.push(wrapTool(
       definition.name,
       [definition.description, ...(definition.promptGuidelines ?? [])].join("\n"),
@@ -404,7 +541,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
         }
 
         // 2. 有状态插件工具（如 wauleDirector 的 kilnPrepare / kilnTool / kilnExport）：按 MCP 会话 + 工作区复用实例
-        if (owner) {
+        if (owner.stateful) {
           const { directory } = await resolveTarget(target, true);
           const current = await resolveStatefulPluginTool(owner, definition.name, directory!, sessionState);
           if (!current) throw new Error("工具或节点已禁用，请重新读取工具列表");
@@ -412,7 +549,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
           return current.execute(randomUUID(), prepared, signal, undefined, buildExtensionContext(directory, signal, browserOwnerId));
         }
 
-        // 3. 画布与其余工作区工具
+        // 3. 画布与其余工作区工具：按所属插件定向加载，不受其他插件异常影响
         const canvasOperation = canvasOperations.some(operation => operation.name === definition.name);
         const { connection, directory } = await resolveTarget(target, true, canvasOperation);
         if (canvasOperation && definition.name !== "switchCanvas" && target.canvasId && typeof args.canvasId === "string" && target.canvasId !== args.canvasId) {
@@ -425,7 +562,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
           tools: connection.state.tools,
           call: (request, callSignal) => callControl(connection.id, request.name, request.args, callSignal ?? signal, directory, canvasId),
         } : undefined;
-        const current = (await createAgentTools(directory!, canvas, undefined, false, false)).find(tool => tool.name === definition.name);
+        const current = await loadPluginToolForExecution(owner, definition.name, directory!, canvas);
         if (!current) throw new Error("工具已禁用，或所需 WauleFlow 页面未连接，请重新读取工具列表");
         if (definition.name === "browser" && directory) sessionState.browserCwds.add(directory);
         const prepared = current.prepareArguments ? current.prepareArguments(args) : args;
@@ -440,7 +577,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
     target: z.string().max(4096).optional(), recursive: z.boolean().default(false),
     base64: z.string().max(28_000_000).base64().optional(), exclusive: z.boolean().default(true),
   });
-  const fileJsonSchema = z.toJSONSchema(fileSchema, { io: "input" }) as { properties?: { base64?: Record<string, unknown> } };
+  const fileJsonSchema = z.toJSONSchema(fileSchema, jsonSchemaOptions) as { properties?: { base64?: Record<string, unknown> } };
   if (fileJsonSchema.properties?.base64) {
     delete fileJsonSchema.properties.base64.format;
     fileJsonSchema.properties.base64.contentEncoding = "base64";
@@ -450,7 +587,7 @@ export async function getMcpTools(): Promise<McpTool[]> {
     "列出、创建目录（支持 recursive）、重命名或删除工作区文件；readBinary/writeBinary 通过 base64 传输不超过 20MB 的媒体，writeBinary 自动创建缺失父目录且默认不覆盖。文本读写复用已启用的文件工具；打开中的画布或文档必须通过专门工具修改。",
     fileJsonSchema,
     async (input, target, signal) => {
-      const args = fileSchema.parse(input);
+      const args = parseMcpInput("workspaceFiles", fileSchema, input);
       const workspaceTool = (await listTools()).find(tool => tool.name === "workspace");
       if (!workspaceTool?.enabled || workspaceTool.loadError) throw new Error("工作区文件工具未启用或加载失败");
       if (!["list", "readBinary"].includes(args.action) && "readOnly" in workspaceTool.config && workspaceTool.config.readOnly === true) {
@@ -511,25 +648,26 @@ export async function getMcpTools(): Promise<McpTool[]> {
     tools.push(wrapTool(
       spec.name,
       description,
-      z.toJSONSchema(spec.mcpSchema ?? spec.schema, { io: "input" }),
+      z.toJSONSchema(spec.mcpSchema ?? spec.schema, jsonSchemaOptions),
       (input, target, signal) => spec.execute(input, {
         resolveDirectory: async required => (await resolveTarget(target, required)).directory,
         signal,
       }),
+      spec.prepareArguments,
     ));
   }
 
   tools.push(wrapTool(
     "listAppOperations",
     "按需查询应用管理与协作操作及其参数（覆盖节点/工具/扩展/全局技能/全局素材库/工作区目录/云端账号/全局记忆与 AGENTS.md/Agent 会话与定时自动化/本地 AI 模型/外部 MCP 列表/跨设备同伴与收件箱/共享素材库/团队项目）。支持按 name 精确查询或 query 关键词筛选；先查 schema 再调 appOperation。",
-    z.toJSONSchema(z.strictObject({ name: z.string().optional(), query: z.string().optional() })),
+    z.toJSONSchema(z.strictObject({ name: z.string().optional(), query: z.string().optional() }), jsonSchemaOptions),
     async args => {
       const name = typeof args.name === "string" ? args.name.trim() : "";
       const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
       return appOperations
         .filter(item => (!name || item.name === name) && (!query || item.name.toLowerCase().includes(query) || item.description.toLowerCase().includes(query)))
         .map(({ name: opName, description, parameters, directoryMode }) => {
-          const schema = z.toJSONSchema(parameters) as { properties?: Record<string, unknown>; required?: string[] };
+          const schema = z.toJSONSchema(parameters, jsonSchemaOptions) as { properties?: Record<string, unknown>; required?: string[] };
           if (directoryMode) {
             delete schema.properties?.directory;
             schema.required = schema.required?.filter(key => key !== "directory");
@@ -542,15 +680,15 @@ export async function getMcpTools(): Promise<McpTool[]> {
   tools.push(wrapTool(
     "appOperation",
     "执行 listAppOperations 公布的应用管理与协作操作，parameters 必须符合对应 schema（无参数操作可省略或传 {}）。带 directoryMode 的操作由 target.directory 或当前页面工作区自动注入目录。",
-    z.toJSONSchema(z.strictObject({ name: z.string(), parameters: z.record(z.string(), z.json()).default({}) }), { io: "input" }),
+    z.toJSONSchema(z.strictObject({ name: z.string(), parameters: z.record(z.string(), z.json()).default({}) }), jsonSchemaOptions),
     async (args, target, signal) => {
       const operation = appOperations.find(item => item.name === args.name);
       if (!operation) throw new Error("应用操作不存在，请查询 listAppOperations");
       const rawParameters = isPlainObject(args.parameters) ? { ...args.parameters } : {};
-      const parameters = sanitizeToolArguments(rawParameters, z.toJSONSchema(operation.parameters, { io: "input" })) as Record<string, unknown>;
+      const parameters = sanitizeToolArguments(rawParameters, z.toJSONSchema(operation.parameters, jsonSchemaOptions)) as Record<string, unknown>;
       if (operation.directoryMode === "required") {
         parameters.directory = (await resolveTarget(target, true)).directory;
-      } else if (operation.directoryMode === "optional" && typeof parameters.path === "string" && parameters.path.trim()) {
+      } else if (operation.directoryMode === "optional" && typeof parameters.path === "string" && parameters.path.trim() && !placeholderTextPattern.test(parameters.path.trim())) {
         parameters.directory = (await resolveTarget(target, true)).directory;
       }
       const result = await runAppOperation(operation.name, parameters, signal);
@@ -570,9 +708,9 @@ export async function getMcpTools(): Promise<McpTool[]> {
   tools.push(wrapTool(
     "runAgent",
     "按用户请求调用 WauleFlow 内置 Agent，等待本轮完成并返回对话文件与回复；会使用配置的模型（先通过 listModels(kind='text') 查询可用 providerId 与 modelId）。外部 Agent 可直接操作其他工具，仅需要委托内置 Agent 时调用。支持 MCP 取消，历史保存到工作区。",
-    z.toJSONSchema(runAgentSchema),
+    z.toJSONSchema(runAgentSchema, jsonSchemaOptions),
     async (input, target, signal) => {
-      const args = runAgentSchema.parse(input);
+      const args = parseMcpInput("runAgent", runAgentSchema, input);
       const { directory, connection } = await resolveTarget(target, true, true);
       let canvasId = target.canvasId ?? connection?.state.canvasId ?? undefined;
       const canvas: CanvasContext | undefined = connection ? {

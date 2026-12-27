@@ -1,5 +1,5 @@
 import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
-import { getSupportedThinkingLevels, type KnownApi, type Model, type ThinkingLevelMap } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type KnownApi, type Model, type OpenAIResponsesCompat, type ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { defaultThinkingLevels, thinkingLevels, type ThinkingLevel } from "@/lib/modelReasoning";
 import { findModelContextLimits } from "@/utils/ai/modelContextLimits";
 import { resolveLatestModelReasoning, selectBuiltinReasoningModels } from "@/utils/ai/modelReasoningCatalog";
@@ -92,7 +92,13 @@ export function getModelReasoning(providerId: string, model: z.infer<typeof prov
     const wire = efforts ? efforts[level] : candidates[0] ? wireValue(candidates[0], level) : level;
     if (wire != null) thinkingLevelMap[level] = wire;
   }
-  const resolvedCompat = catalogMatch?.compat ?? builtinCompat;
+  const mergedCompat = builtinCompat || catalogMatch?.compat
+    ? { ...builtinCompat, ...catalogMatch?.compat }
+    : undefined;
+  // ACT: OpenAI Responses API 省略 strict 时默认按 strict:true 校验，所有 openai-responses 模型兜底 supportsStrictMode:true 以显式发送 strict:false。
+  const resolvedCompat = protocol === "openai-responses"
+    ? { supportsStrictMode: true, ...(mergedCompat as OpenAIResponsesCompat | undefined) }
+    : mergedCompat;
   // ACT: 显式接口值声明使用 Anthropic effort 协议，避免 SDK 将映射值改为 token 预算。
   const compat = protocol === "anthropic-messages" && efforts
     ? { ...resolvedCompat, forceAdaptiveThinking: true, supportsMidConvoEffort: false }

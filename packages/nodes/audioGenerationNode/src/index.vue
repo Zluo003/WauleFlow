@@ -1343,18 +1343,18 @@ async function applyAudioConfig(args: AudioConfigPatch, signal: AbortSignal | un
     return getConfig();
   }
 
-  if (
-    args.custom !== undefined
-    || args.instrumental !== undefined
-    || args.style !== undefined
-    || args.tags !== undefined
-    || args.title !== undefined
-    || args.negativeTags !== undefined
-    || args.negative_tags !== undefined
-    || args.vocalGender !== undefined
-    || args.vocal_gender !== undefined
-    || args.duration !== undefined
-  ) {
+  // ACT: 严格模型在非 Suno 模型上常对未使用的可选 Suno 字段填 false / "" / null 占位；仅非空/true/数值才视为显式传入。
+  const hasExplicitSunoParam = args.custom === true
+    || args.instrumental === true
+    || (typeof args.style === "string" && args.style.trim().length > 0)
+    || (typeof args.tags === "string" && args.tags.trim().length > 0)
+    || (typeof args.title === "string" && args.title.trim().length > 0)
+    || (typeof args.negativeTags === "string" && args.negativeTags.trim().length > 0)
+    || (typeof args.negative_tags === "string" && args.negative_tags.trim().length > 0)
+    || (typeof args.vocalGender === "string" && args.vocalGender.trim().length > 0)
+    || (typeof args.vocal_gender === "string" && args.vocal_gender.trim().length > 0)
+    || typeof args.duration === "number";
+  if (hasExplicitSunoParam) {
     throw new Error("当前模型不支持 Suno 音乐生成参数，请先选择 suno-v6 或 suno-v6.1 模型");
   }
 
@@ -1414,7 +1414,7 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setConfig",
-  description: "修改音频生成模型及参数：Suno V6 / V6.1 支持 custom（false 灵感模式 / true 自定义模式）、instrumental（true 纯音乐）、style（兼容 tags，风格词，自定义必填）、title（标题，可选）、negativeTags（兼容 negative_tags，排除风格）、vocalGender（兼容 vocal_gender，Male/Female/留空）、duration（10–360 秒整数）；Seed Audio 支持 mode/scenario/voice/voiceDesign；先用 getConfig 查询，providerId 与 modelId 必须同时提供；不修改提示词、不启动生成",
+  description: "修改音频生成模型及参数：Suno V6 / V6.1 支持 custom（false 灵感模式 / true 自定义模式）、instrumental（true 纯音乐）、style（兼容 tags，风格词，自定义必填）、title（标题，可选）、negativeTags（兼容 negative_tags，排除风格）、vocalGender（兼容 vocal_gender，Male/Female/留空）、duration（10–360 秒整数）；Seed Audio 支持 mode/scenario/voice/voiceDesign；先用 getConfig 查询，仅传 modelId 唯一匹配时可省略 providerId；不修改提示词、不启动生成",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
@@ -1436,7 +1436,7 @@ nodeTools.register({
     sampleRate: z.number().int().positive().optional(),
     format: z.string().min(1).optional(),
     other: z.record(z.string(), z.json()).optional(),
-  }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   execute(args, { signal }) {
     return applyAudioConfig(args, signal, false);
   },
@@ -1490,7 +1490,7 @@ nodeTools.register({
     other: z.record(z.string(), z.json()).optional(),
     prompt: z.string().optional(),
     wait: z.boolean().optional(),
-  }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   async execute(args, { signal }) {
     signal?.throwIfAborted();
     const { prompt: promptValue, wait, ...configPatch } = args;
@@ -1532,9 +1532,14 @@ nodeTools.register({
     if (busy.value || disposed) throw new Error("音频正在处理或节点已关闭，请稍后切换");
     const tracks = activeMusicTracks.value;
     if (!tracks.length) throw new Error("当前节点没有可切换的音乐曲目版本");
-    const matched = index !== undefined
-      ? tracks[index]
-      : tracks.find(item => item.fileUrl === fileUrl?.replaceAll("\\", "/"));
+    const normalizedFileUrl = fileUrl?.trim().replaceAll("\\", "/");
+    // ACT: 严格模型按 fileUrl 切轨时常给可选 index 填占位 0；同时传入非空 fileUrl 与 index=0 时优先按 fileUrl 匹配。
+    const useFileUrl = Boolean(normalizedFileUrl) && (index === undefined || index === 0);
+    const matched = useFileUrl
+      ? tracks.find(item => item.fileUrl === normalizedFileUrl)
+      : index !== undefined
+        ? tracks[index]
+        : undefined;
     if (!matched) throw new Error("未找到对应的音乐曲目版本");
     selectMusicTrack(matched);
     return { selected: matched, total: tracks.length };

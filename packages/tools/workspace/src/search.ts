@@ -4,8 +4,9 @@ import { z } from "zod";
 import type { ToolContext, ToolDefinition } from "@wauleflow/tools-scaffold/runtime";
 
 const pathSchema = z.string().min(1).max(4096).optional().describe("当前工作区内的搜索路径，默认工作区根目录");
+const globUnsupportedPattern = /[{}\[\]]|[@+?!*]\(/;
 const globSchema = z.string().min(1).max(512)
-  .refine(pattern => !/[{}\[\]]|[@+?!*]\(/.test(pattern), "glob 仅支持 *、**、?，不支持花括号、字符集合或 extglob")
+  .refine(pattern => !globUnsupportedPattern.test(pattern), "glob 仅支持 *、**、?，不支持 {}、[] 或 extglob；如需匹配多种后缀，请分别调用（如 *.ts 与 *.js）")
   .describe("文件 glob，例如 *.ts、**/*.json 或 src/**/*.ts；支持 *、**、?，不支持 {}、[] 或 extglob");
 const findSchema = z.object({
   pattern: globSchema,
@@ -41,8 +42,23 @@ function createGlobMatcher(pattern: string) {
   return RE2JS.compile(`${expression}$`);
 }
 
+const placeholderTextPattern = /^(?:none|null|nil|undefined|n\/a|na|empty|无|空)$/i;
+
 function isBlankValue(value: unknown) {
-  return value === null || (typeof value === "string" && !value.trim());
+  return value === null || (typeof value === "string" && (!value.trim() || placeholderTextPattern.test(value.trim())));
+}
+
+function formatSearchArgsError(name: "grep" | "find", error: z.ZodError): string {
+  const issues = error.issues.slice(0, 6).map(issue => {
+    const field = issue.path.length ? issue.path.join(".") : "参数";
+    if (issue.code === "custom") return `${field}：${issue.message}`;
+    if (issue.code === "unrecognized_keys") return `${field} 包含不支持的字段：${issue.keys.join("、")}`;
+    if (issue.code === "invalid_type") return `${field} 应为 ${issue.expected}`;
+    if (issue.code === "too_small") return issue.origin === "string" ? `${field} 不能为空` : `${field} 不能小于 ${issue.minimum}`;
+    if (issue.code === "too_big") return issue.origin === "string" ? `${field} 长度不能超过 ${issue.maximum}` : `${field} 不能超过 ${issue.maximum}`;
+    return `${field}：${issue.message}`;
+  });
+  return `${name} 参数不符合要求：${issues.join("；")}${error.issues.length > 6 ? " 等" : ""}`;
 }
 
 function prepareSearchArguments(name: "grep" | "find", input: unknown): unknown {
@@ -72,8 +88,10 @@ export function createSearchTools({ cwd, files, resolvePath }: Pick<ToolContext,
     prepareArguments: args => prepareSearchArguments(name, args),
     async execute(_id, params, signal) {
       const prepared = prepareSearchArguments(name, params);
-      const grep = name === "grep" ? grepSchema.parse(prepared) : undefined;
-      const request = grep ?? findSchema.parse(prepared);
+      const parsed = name === "grep" ? grepSchema.safeParse(prepared) : findSchema.safeParse(prepared);
+      if (!parsed.success) throw new Error(formatSearchArgsError(name, parsed.error));
+      const grep = name === "grep" ? parsed.data as z.output<typeof grepSchema> : undefined;
+      const request = parsed.data;
       const timeoutSignal = AbortSignal.timeout(30000);
       signal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
       signal?.throwIfAborted();

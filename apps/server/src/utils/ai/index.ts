@@ -1,7 +1,7 @@
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
-import type { AssistantMessage, Context, Model, Tool } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, Model, OpenAIResponsesCompat, Tool } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import { readReference } from "@/utils/media/generation";
 import { createFileTransport, getUnsupportedFileText, type FileProvider } from "@/utils/ai/files";
@@ -176,8 +176,45 @@ function stripRefs(value: unknown, refs: Set<unknown>): unknown {
   }));
 }
 
+function isStringOnlyPropertyNames(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  return entries.length === 1 && entries[0]?.[0] === "type" && entries[0]?.[1] === "string";
+}
+
+function normalizePortableSchema(value: unknown, isRoot = false): unknown {
+  if (Array.isArray(value)) return value.map(item => normalizePortableSchema(item));
+  if (typeof value !== "object" || value === null) return value;
+  const record = value as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) {
+    if (isRoot && key === "$schema") continue;
+    if (key === "propertyNames" && isStringOnlyPropertyNames(item)) continue;
+    if (key === "properties" || key === "$defs" || key === "definitions") {
+      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+        result[key] = Object.fromEntries(
+          Object.entries(item as Record<string, unknown>).map(([propKey, propVal]) => [propKey, normalizePortableSchema(propVal)]),
+        );
+      } else {
+        result[key] = item;
+      }
+      continue;
+    }
+    if (key === "items" || key === "prefixItems" || key === "additionalProperties" || key === "anyOf" || key === "oneOf" || key === "allOf") {
+      result[key] = normalizePortableSchema(item);
+      continue;
+    }
+    result[key] = item;
+  }
+  if (result.type === "object" && result.required === undefined && (isRoot || (typeof result.properties === "object" && result.properties !== null))) {
+    result.required = [];
+  }
+  return result;
+}
+
 // ACT: z.json() 生成递归 $ref，部分本地引擎（如 LM Studio 的 llama.cpp）按参数拆分 schema 后无法解析根定义。
 // 仅把与 z.json() 输出逐字一致的“任意 JSON 值”定义替换为等价的 {}；其他递归结构保持原样，Zod 输出格式变化时不再匹配并原样发送。
+// 同时移除顶层 $schema 与冗余的 propertyNames:{type:"string"}，并为缺少 required 的对象补齐 required:[]，提升跨协议兼容性。
 export function portableTools(tools?: Tool[]) {
   return tools?.map(tool => {
     const refs = new Set<string>();
@@ -189,15 +226,18 @@ export function portableTools(tools?: Tool[]) {
         if (JSON.stringify(stripRefs(definition, new Set([ref]))) === jsonValueSchema) refs.add(ref);
       }
     }
-    if (!refs.size) return tool;
-    const parameters = stripRefs(tool.parameters, refs) as Record<string, Record<string, unknown> | undefined>;
-    for (const key of ["$defs", "definitions"]) {
-      const definitions = parameters[key];
-      if (!definitions) continue;
-      for (const name of Object.keys(definitions)) if (refs.has(`#/${key}/${name}`)) delete definitions[name];
-      if (!Object.keys(definitions).length) delete parameters[key];
+    let parameters = tool.parameters as unknown as Record<string, unknown>;
+    if (refs.size) {
+      const stripped = stripRefs(tool.parameters, refs) as Record<string, Record<string, unknown> | undefined>;
+      for (const key of ["$defs", "definitions"]) {
+        const definitions = stripped[key];
+        if (!definitions) continue;
+        for (const name of Object.keys(definitions)) if (refs.has(`#/${key}/${name}`)) delete definitions[name];
+        if (!Object.keys(definitions).length) delete stripped[key];
+      }
+      parameters = stripped;
     }
-    return { ...tool, parameters: parameters as unknown as Tool["parameters"] };
+    return { ...tool, parameters: normalizePortableSchema(parameters, true) as unknown as Tool["parameters"] };
   });
 }
 
@@ -208,9 +248,14 @@ export function streamAi(
   references: Awaited<ReturnType<typeof readAiReferences>> = [],
 ) {
   const { provider, model: configuredModel, baseUrl } = configured;
+  const compat = provider.protocol === "openai-responses"
+    ? { supportsStrictMode: true, ...(configuredModel.compat as OpenAIResponsesCompat | undefined) }
+    : configuredModel.compat;
   const model: Model<typeof provider.protocol> = {
     id: configuredModel.id, name: configuredModel.label, provider: "wauleflow", api: provider.protocol, baseUrl,
-    reasoning: false, input: configuredModel.supportsVision === false ? ["text"] : ["text", "image"],
+    reasoning: false,
+    ...(compat ? { compat: compat as Model<typeof provider.protocol>["compat"] } : {}),
+    input: configuredModel.supportsVision === false ? ["text"] : ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: configuredModel.contextWindow,
     maxTokens: configuredModel.maxOutputTokens,

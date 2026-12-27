@@ -1018,7 +1018,7 @@ onScopeDispose(resumeEdgeAnimations.cancel);
 
 watch(
   [() => project.value?.directory, canvasId],
-  ([directory, fileName], [previousDirectory, previousFileName]) => {
+  ([directory, fileName], [previousDirectory]) => {
     if (directory !== previousDirectory) {
       workspaceController.abort(new Error("工作区已切换，本轮画布操作已停止"));
       workspaceController = new AbortController();
@@ -1027,8 +1027,8 @@ watch(
     dragCopy = undefined;
     pointerPosition = undefined;
     resetCanvasKeys();
-    // 同一实例只在重新装载画布时失效；重命名仅更新保存路径。
-    if (directory !== previousDirectory || !fileName || !previousFileName) {
+    // 同一实例只在切换工作区或清空/卸载画布时失效；首次加载（"" -> fileName）和重命名不中断已绑定的调用上下文。
+    if (directory !== previousDirectory || !fileName) {
       mediaResults.cancelAll();
       canvasController.abort(new Error("画布已重新加载，本次画布调用已停止"));
       canvasController = new AbortController();

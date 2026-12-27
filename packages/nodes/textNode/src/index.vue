@@ -383,11 +383,11 @@ nodeTools.register({
 
 nodeTools.register({
   name: "setConfig",
-  description: "修改此文本节点的生成模型；先用 getConfig 查询可选模型，providerId 与 modelId 必须同时提供；不修改提示词、不启动生成",
+  description: "修改此文本节点的生成模型；先用 getConfig 查询可选模型，仅传 modelId 唯一匹配时可省略 providerId；不修改提示词、不启动生成",
   parameters: z.strictObject({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
-  }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   execute(args, { signal }) {
     return applyTextModelConfig(args, signal, false);
   },
@@ -423,7 +423,7 @@ nodeTools.register({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     prompt: z.string().optional(),
-  }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   async execute(args, { signal }) {
     signal?.throwIfAborted();
     const configResult = await applyTextModelConfig(args, signal, true);

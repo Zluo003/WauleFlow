@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { SessionManager, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { isAgentCustomType, type ActiveAgentSession } from "@/agent/runtime/sessions";
+import { parseToolInput } from "@/agent/tools/sanitizeToolArguments";
 import type { AgentCommand, AgentGoal } from "@/agent/runtime/types";
 
 const goalObjective = z.string().trim().min(1).max(8000);
@@ -114,7 +115,7 @@ export function createGoalTools(active: ActiveAgentSession): ToolDefinition[] {
   });
   return [{
     name: "getGoal", label: "读取目标", description: "读取当前主对话的目标、状态、自动执行的轮数及引用。",
-    parameters: z.toJSONSchema(z.strictObject({})),
+    parameters: z.toJSONSchema(z.strictObject({}), { io: "input", target: "draft-07" }),
     async execute(_id, _params, signal) {
       signal?.throwIfAborted();
       const goal = readAgentGoal(active.history, active);
@@ -122,11 +123,11 @@ export function createGoalTools(active: ActiveAgentSession): ToolDefinition[] {
     },
   }, {
     name: "updateGoal", label: "更新目标", description: "自动目标轮次内，在已核实完成时标记 completed，或因具体障碍无法继续时标记 blocked 并提供 reason。使用本轮目标的 id 与 revision。",
-    parameters: z.toJSONSchema(update), executionMode: "sequential",
+    parameters: z.toJSONSchema(update, { io: "input", target: "draft-07" }), executionMode: "sequential",
     async execute(_id, params, signal) {
       signal?.throwIfAborted();
       active.signal.throwIfAborted();
-      const { id, revision, status, reason } = update.parse(params);
+      const { id, revision, status, reason } = parseToolInput("updateGoal", update, params);
       const goal = currentGoal(active.history);
       if (!goal || goal.status !== "active" || goal.id !== id || goal.revision !== revision ||
         active.goalRound?.id !== id || active.goalRound.revision !== revision || active.goalRound.handlingFollowUp) {

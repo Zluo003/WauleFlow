@@ -17,6 +17,11 @@ type RegisteredNodeTool = NodeToolInfo & Pick<NodeToolDefinition, "execute">;
 type NodeToolsIndex = { nodes: Map<string, Map<string, RegisteredNodeTool>>; version: number };
 type JsonSchemaNode = Record<string, unknown>;
 
+const numericTextPattern = /^-?\d+(?:\.\d+)?$/;
+// ACT: 严格/弱容错模型面对可选字符串/枚举/UUID 字段时，常填 "null"/"none"/"-" 或全零 UUID 表示留空。
+const optionalPlaceholderTextPattern = /^(?:\/+|-+|none|null|nil|undefined|n\/a|na|empty|无|空|\(none\)|<none>)$/i;
+const zeroUuid = "00000000-0000-0000-0000-000000000000";
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -41,6 +46,75 @@ function getBranches(node: JsonSchemaNode): JsonSchemaNode[] {
 
 function hasSchemaType(node: JsonSchemaNode, type: string) {
   return node.type === type || (Array.isArray(node.type) && node.type.includes(type));
+}
+
+function acceptsSchemaType(rawNode: JsonSchemaNode, type: string, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  if (hasSchemaType(node, type)) return true;
+  if (type === "string" && (typeof node.const === "string" || (Array.isArray(node.enum) && node.enum.some(item => typeof item === "string")))) return true;
+  if ((type === "number" || type === "integer") && (typeof node.const === "number" || (Array.isArray(node.enum) && node.enum.some(item => typeof item === "number")))) return true;
+  if (type === "boolean" && (typeof node.const === "boolean" || (Array.isArray(node.enum) && node.enum.some(item => typeof item === "boolean")))) return true;
+  const branches = getBranches(node);
+  return branches.some(branch => acceptsSchemaType(branch, type, root, depth + 1));
+}
+
+function isUuidSchema(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  if (node.format === "uuid") return true;
+  return getBranches(node).some(branch => isUuidSchema(branch, root, depth + 1));
+}
+
+function hasConstrainedString(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  const branches = getBranches(node);
+  if (branches.length) return branches.every(branch => hasConstrainedString(branch, root, depth + 1));
+  if (!hasSchemaType(node, "string") && node.const === undefined && !Array.isArray(node.enum)) return true;
+  return node.const !== undefined
+    || Array.isArray(node.enum)
+    || (typeof node.minLength === "number" && node.minLength > 0)
+    || typeof node.pattern === "string"
+    || typeof node.format === "string";
+}
+
+function matchesLiteralOrEnum(rawNode: JsonSchemaNode, value: unknown, root: JsonSchemaNode, depth = 0): boolean {
+  if (depth > 16) return false;
+  const node = resolveSchemaRef(rawNode, root);
+  if (node.const !== undefined) return node.const === value;
+  if (Array.isArray(node.enum)) return node.enum.includes(value);
+  return getBranches(node).some(branch => matchesLiteralOrEnum(branch, value, root, depth + 1));
+}
+
+function coerceScalarValue(rawNode: JsonSchemaNode, value: unknown, root: JsonSchemaNode): unknown {
+  if (typeof value !== "string" || acceptsSchemaType(rawNode, "string", root)) return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  const acceptsNumber = acceptsSchemaType(rawNode, "number", root);
+  const acceptsInteger = acceptsSchemaType(rawNode, "integer", root);
+  if ((acceptsNumber || acceptsInteger) && numericTextPattern.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && (acceptsNumber || Number.isInteger(parsed))) return parsed;
+  }
+  if (acceptsSchemaType(rawNode, "boolean", root)) {
+    const lowered = trimmed.toLowerCase();
+    if (lowered === "true") return true;
+    if (lowered === "false") return false;
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}") && acceptsSchemaType(rawNode, "object", root)) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isPlainObject(parsed)) return parsed;
+    } catch { /* 非法 JSON 原样交由校验报错 */ }
+  }
+  if (trimmed.startsWith("[") && trimmed.endsWith("]") && acceptsSchemaType(rawNode, "array", root)) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed;
+    } catch { /* 非法 JSON 原样交由校验报错 */ }
+  }
+  return value;
 }
 
 function allowsNull(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): boolean {
@@ -91,9 +165,17 @@ function acceptsZero(rawNode: JsonSchemaNode, root: JsonSchemaNode, depth = 0): 
 function isOptionalPlaceholderValue(node: JsonSchemaNode, value: unknown, root: JsonSchemaNode): boolean {
   if (value === undefined) return true;
   if (value === null) return !allowsNull(node, root);
-  if (typeof value === "string" && value.trim() === "") return !acceptsEmptyString(node, root);
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "") return !acceptsEmptyString(node, root);
+    if (trimmed.toLowerCase() === zeroUuid && isUuidSchema(node, root)) return true;
+    if (optionalPlaceholderTextPattern.test(trimmed) && hasConstrainedString(node, root) && !matchesLiteralOrEnum(node, trimmed, root)) return true;
+    return false;
+  }
   if (Array.isArray(value) && value.length === 0) return !acceptsEmptyArray(node, root);
   if (typeof value === "number" && value === 0) return !acceptsZero(node, root);
+  if (typeof value === "boolean" && value === false) return !acceptsSchemaType(node, "boolean", root);
+  if (isPlainObject(value) && Object.keys(value).length === 0) return !acceptsSchemaType(node, "object", root);
   return false;
 }
 
@@ -192,6 +274,7 @@ function isPlaceholderArrayOrTuple(rawNode: JsonSchemaNode, value: unknown[], ro
 function sanitizeSchemaValue(rawNode: JsonSchemaNode, value: unknown, root: JsonSchemaNode, depth = 0): unknown {
   if (depth > 24) return value;
   const node = resolveSchemaRef(rawNode, root);
+  value = coerceScalarValue(node, value, root);
   const branches = getBranches(node);
   if (branches.length) {
     if (isPlainObject(value)) {
@@ -235,12 +318,13 @@ function sanitizeSchemaValue(rawNode: JsonSchemaNode, value: unknown, root: Json
       if (props && Object.hasOwn(props, key) && isPlainObject(props[key])) {
         const propSchema = props[key] as JsonSchemaNode;
         const optional = !requiredSet.has(key);
-        if (optional && isOptionalPlaceholderValue(propSchema, rawItem, root)) continue;
-        const cleaned = sanitizeSchemaValue(propSchema, rawItem, root, depth + 1);
+        const coercedItem = coerceScalarValue(propSchema, rawItem, root);
+        if (optional && isOptionalPlaceholderValue(propSchema, coercedItem, root)) continue;
+        const cleaned = sanitizeSchemaValue(propSchema, coercedItem, root, depth + 1);
         if (optional) {
           if (cleaned === undefined) continue;
           if (Array.isArray(cleaned) && isPlaceholderArrayOrTuple(propSchema, cleaned, root, 0)) continue;
-          if (isPlainObject(rawItem) && isPlainObject(cleaned) && isPlaceholderObject(propSchema, rawItem, cleaned, root, 0)) continue;
+          if (isPlainObject(coercedItem) && isPlainObject(cleaned) && isPlaceholderObject(propSchema, coercedItem, cleaned, root, 0)) continue;
         }
         result[key] = cleaned;
       } else if (additional && (!props || !Object.keys(props).length)) {
@@ -268,12 +352,13 @@ function sanitizeSchemaValue(rawNode: JsonSchemaNode, value: unknown, root: Json
   return value;
 }
 
-// ACT: 严格 JSON Schema 模型会为全部可选字段填入 null/""/[]/0 等占位值；按 draft-07 JSON Schema 递归清洗可选占位值，
+// ACT: 严格 JSON Schema 模型会为全部可选字段填入 null/""/[]/0/"null" 等占位值或字符串化标量；按 draft-07 JSON Schema 递归清洗与安全强转，
 // 严格保留必填字段、显式 nullable 字段、允许 0/[]/"" 的合法值以及拼错的未知键，同时兼容未重编的旧 UMD 节点。
 export function sanitizeNodeToolArgs(schema: Record<string, unknown> | undefined, args: unknown): unknown {
   if (!schema || !isPlainObject(schema)) return args;
-  if (args === undefined || args === null) {
-    return hasSchemaType(resolveSchemaRef(schema, schema), "object") ? {} : args;
+  const root = resolveSchemaRef(schema, schema);
+  if (args === undefined || args === null || (typeof args === "string" && !args.trim())) {
+    return hasSchemaType(root, "object") ? {} : args;
   }
   return sanitizeSchemaValue(schema, args, schema, 0);
 }

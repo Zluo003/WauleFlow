@@ -16,6 +16,14 @@ function contentHash(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function ensureErrorPrefix(content: (TextContent | ImageContent)[]): (TextContent | ImageContent)[] {
+  const firstTextIndex = content.findIndex(part => part.type === "text");
+  if (firstTextIndex < 0) return [{ type: "text", text: "[工具调用失败]" }, ...content];
+  const first = content[firstTextIndex] as TextContent;
+  if (/^\s*(?:\[工具调用失败\]|工具调用失败)/.test(first.text)) return content;
+  return content.map((part, index) => index === firstTextIndex ? { ...part, text: `[工具调用失败] ${(part as TextContent).text}` } : part);
+}
+
 export function configureAgentRequests(session: AgentSession, limits?: { maxRequestImageBytes?: number; maxRequestBytes?: number }, runSignal?: AbortSignal, onRetry?: (replyTo?: string) => void) {
   // ACT: 统一对接云端计费网关，关闭 Agent SDK 自动重试防止重复扣费。
   session.setAutoRetryEnabled(false);
@@ -69,7 +77,8 @@ export function configureAgentRequests(session: AgentSession, limits?: { maxRequ
       for (const [index, part] of (previous?.content ?? content).entries()) {
         result.push(part.type === "image" ? await saveAgentImage(cwd, part, `hook:${observationId}:${index}`, signal) : part);
       }
-      return { ...previous, content: result };
+      const isError = previous?.isError ?? call.isError;
+      return { ...previous, content: isError ? ensureErrorPrefix(result) : result };
     } catch (error) {
       if (!signal?.aborted) toolFailure = { error };
       throw error;

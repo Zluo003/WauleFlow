@@ -659,19 +659,27 @@ nodeTools.register({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     focus: z.string().max(2000).optional(),
-  }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   async execute(args, { signal }) {
     signal?.throwIfAborted();
     if (busy.value || disposed) throw new Error("逐帧拉片正在处理或节点已关闭，请稍后修改配置");
-    if (args.modelId !== undefined || args.aiEnabled) {
+    // ACT: 严格模型常把未改的可选布尔/数值/字符串字段全部补为 false / 0 / ""；三项提取维度全 false 在业务上恒非法，据此识别整套占位并保留原设置。
+    const allDimensionsFalse = args.frames === false && args.clips === false && args.audio === false;
+    const effectiveFrames = allDimensionsFalse ? undefined : args.frames;
+    const effectiveClips = allDimensionsFalse ? undefined : args.clips;
+    const effectiveAudio = allDimensionsFalse ? undefined : args.audio;
+    const effectiveAiEnabled = allDimensionsFalse && args.aiEnabled === false ? undefined : args.aiEnabled;
+    const effectiveMinSceneSeconds = allDimensionsFalse && args.minSceneSeconds === 0 ? undefined : args.minSceneSeconds;
+    const effectiveFocus = allDimensionsFalse && args.focus === "" ? undefined : args.focus;
+    if (args.modelId !== undefined || effectiveAiEnabled) {
       await loadModels();
       signal?.throwIfAborted();
       if (busy.value || disposed) throw new Error("逐帧拉片正在处理或节点已关闭，请稍后修改配置");
     }
-    const nextFrames = args.frames ?? settings.frames;
-    const nextClips = args.clips ?? settings.clips;
-    const nextAudio = args.audio ?? settings.audio;
-    const nextAiEnabled = args.aiEnabled ?? settings.aiEnabled;
+    const nextFrames = effectiveFrames ?? settings.frames;
+    const nextClips = effectiveClips ?? settings.clips;
+    const nextAudio = effectiveAudio ?? settings.audio;
+    const nextAiEnabled = effectiveAiEnabled ?? settings.aiEnabled;
     if (!nextFrames && !nextClips && !nextAudio) {
       throw new Error("请至少启用 frames、clips、audio 中的一项");
     }
@@ -693,15 +701,15 @@ nodeTools.register({
       }
     }
     if (args.threshold !== undefined) settings.threshold = args.threshold;
-    if (args.minSceneSeconds !== undefined) settings.minSceneSeconds = args.minSceneSeconds;
+    if (effectiveMinSceneSeconds !== undefined) settings.minSceneSeconds = effectiveMinSceneSeconds;
     settings.frames = nextFrames;
     settings.clips = nextClips;
     settings.audio = nextAudio;
     settings.aiEnabled = nextAiEnabled;
     settings.aiModel = nextModelKey;
-    if (args.focus !== undefined) {
-      settings.focus = args.focus;
-      focusModel.value = [[{ type: "Write", text: args.focus }]];
+    if (effectiveFocus !== undefined) {
+      settings.focus = effectiveFocus;
+      focusModel.value = [[{ type: "Write", text: effectiveFocus }]];
     }
     persist();
     return getConfig();
@@ -752,7 +760,7 @@ nodeTools.register({
     providerId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
     focus: z.string().max(2000).optional(),
-  }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+  }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
   async execute(args, { signal }) {
     return executeAiSummary({ ...args, signal, programmatic: true });
   },

@@ -89,8 +89,8 @@ export function registerVideoNodeTools(options: {
         }
       }
       if (!player) throw new Error("当前节点没有可截帧的视频或播放器尚未就绪");
-      // 严格 JSON Schema 模型指定 first/last 时常顺手为可选 timeSeconds 填占位 0，避免把尾帧误截成第 0 秒。
-      const effectiveTimeSeconds = (position === "first" || position === "last") && timeSeconds === 0 ? undefined : timeSeconds;
+      // 严格 JSON Schema 模型指定 position（current/first/last）时常顺手为可选 timeSeconds 填占位 0，避免把当前帧或尾帧误截成第 0 秒。
+      const effectiveTimeSeconds = (position === "current" || position === "first" || position === "last") && timeSeconds === 0 ? undefined : timeSeconds;
       return player.captureFrameProgrammatic({ position, timeSeconds: effectiveTimeSeconds, signal });
     },
   });

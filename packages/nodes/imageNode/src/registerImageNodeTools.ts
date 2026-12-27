@@ -161,7 +161,7 @@ export function registerImageNodeTools(options: {
       modelId: z.string().min(1).optional(),
       size: z.string().min(1).optional(),
       autoGenerate: z.boolean().default(true),
-    }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+    }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
     async execute(args, { signal }) {
       const panorama = options.getPanorama();
       if (!panorama) throw new Error("全景图组件尚未就绪");
@@ -190,27 +190,40 @@ export function registerImageNodeTools(options: {
       size: z.string().min(1).optional(),
       ratio: z.string().min(1).optional(),
       autoGenerate: z.boolean().default(true),
-    }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+    }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
     async execute(args, { signal }) {
       signal?.throwIfAborted();
       if (options.getDisabled()) throw new Error("当前节点正在处理中，请稍后重试");
       if (!options.getSource()) throw new Error("当前节点没有可调整光线的图片");
       const presetObj = args.preset ? lightingPresets.find(item => item.id === args.preset) : undefined;
       const base = readLightingSettings(node.data.lighting);
+      // ACT: 严格模型指定 preset 时常为未修改的数值/布尔字段填 0 / false 占位，避免归零预设角度、亮度或关闭预设轮廓光。
+      const ignoreKeyZeroPlaceholder = Boolean(presetObj)
+        && args.brightness === 0
+        && (args.azimuth === undefined || args.azimuth === 0)
+        && (args.elevation === undefined || args.elevation === 0);
+      const ignoreRimZeroPlaceholder = Boolean(presetObj?.settings.rimLight)
+        && (args.rimLight === false || args.rimLight === undefined)
+        && (args.rimAzimuth === undefined || args.rimAzimuth === 0)
+        && (args.rimElevation === undefined || args.rimElevation === 0)
+        && (args.rimBrightness === undefined || args.rimBrightness === 0)
+        && (args.rimAzimuth === 0 || args.rimElevation === 0 || args.rimBrightness === 0 || ignoreKeyZeroPlaceholder);
+      const effectiveBrightness = presetObj && args.brightness === 0 ? undefined : args.brightness;
+      const effectiveSmartMode = presetObj && args.smartMode === false && !(args.smartDesc?.trim()) ? undefined : args.smartMode;
       const merged = readLightingSettings({
         ...base,
         ...(presetObj ? { ...presetObj.settings, preset: presetObj.id } : {}),
-        ...(args.azimuth !== undefined ? { azimuth: args.azimuth } : {}),
-        ...(args.elevation !== undefined ? { elevation: args.elevation } : {}),
-        ...(args.brightness !== undefined ? { brightness: args.brightness } : {}),
+        ...(!ignoreKeyZeroPlaceholder && args.azimuth !== undefined ? { azimuth: args.azimuth } : {}),
+        ...(!ignoreKeyZeroPlaceholder && args.elevation !== undefined ? { elevation: args.elevation } : {}),
+        ...(effectiveBrightness !== undefined ? { brightness: effectiveBrightness } : {}),
         ...(args.lightColor !== undefined ? { lightColor: args.lightColor } : {}),
-        ...(args.rimLight !== undefined ? { rimLight: args.rimLight } : {}),
-        ...(args.rimAzimuth !== undefined ? { rimAzimuth: args.rimAzimuth } : {}),
-        ...(args.rimElevation !== undefined ? { rimElevation: args.rimElevation } : {}),
-        ...(args.rimBrightness !== undefined ? { rimBrightness: args.rimBrightness } : {}),
+        ...(!ignoreRimZeroPlaceholder && args.rimLight !== undefined ? { rimLight: args.rimLight } : {}),
+        ...(!ignoreRimZeroPlaceholder && args.rimAzimuth !== undefined ? { rimAzimuth: args.rimAzimuth } : {}),
+        ...(!ignoreRimZeroPlaceholder && args.rimElevation !== undefined ? { rimElevation: args.rimElevation } : {}),
+        ...(!ignoreRimZeroPlaceholder && args.rimBrightness !== undefined ? { rimBrightness: args.rimBrightness } : {}),
         ...(args.rimColor !== undefined ? { rimColor: args.rimColor } : {}),
-        ...(args.smartMode !== undefined ? { smartMode: args.smartMode } : {}),
-        ...(args.smartDesc !== undefined && args.smartDesc.trim() ? { smartDesc: args.smartDesc, smartMode: args.smartMode ?? true } : {}),
+        ...(effectiveSmartMode !== undefined ? { smartMode: effectiveSmartMode } : {}),
+        ...(args.smartDesc !== undefined && args.smartDesc.trim() ? { smartDesc: args.smartDesc, smartMode: effectiveSmartMode ?? true } : {}),
       });
       const resolved = await resolveVariationModelConfig({
         providerId: args.providerId,
@@ -252,18 +265,20 @@ export function registerImageNodeTools(options: {
       size: z.string().min(1).optional(),
       ratio: z.string().min(1).optional(),
       autoGenerate: z.boolean().default(true),
-    }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+    }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
     async execute(args, { signal }) {
       signal?.throwIfAborted();
       if (options.getDisabled()) throw new Error("当前节点正在处理中，请稍后重试");
       if (!options.getSource()) throw new Error("当前节点没有可更换视角的图片");
       const presetObj = args.preset ? multiAnglePresets.find(item => item.id === args.preset) : undefined;
       const base = readMultiAngleSettings(node.data.multiAngle);
+      // ACT: 严格模型选择非正面 preset 时常顺手为可选 azimuth/elevation 填占位 0，避免把预设视角覆盖回正面 (0, 0)。
+      const ignorePresetZeroAngle = Boolean(presetObj && presetObj.id !== "front") && args.azimuth === 0 && args.elevation === 0;
       const merged = readMultiAngleSettings({
         ...base,
         ...(presetObj ? presetObj.settings : {}),
-        ...(args.azimuth !== undefined ? { azimuth: args.azimuth } : {}),
-        ...(args.elevation !== undefined ? { elevation: args.elevation } : {}),
+        ...(!ignorePresetZeroAngle && args.azimuth !== undefined ? { azimuth: args.azimuth } : {}),
+        ...(!ignorePresetZeroAngle && args.elevation !== undefined ? { elevation: args.elevation } : {}),
         ...(args.distance !== undefined ? { distance: args.distance } : {}),
         ...(args.lens !== undefined ? { lens: args.lens } : {}),
         ...(args.viewMode !== undefined ? { viewMode: args.viewMode } : {}),
@@ -305,7 +320,7 @@ export function registerImageNodeTools(options: {
       size: z.string().min(1).optional(),
       ratio: z.string().min(1).optional(),
       autoGenerate: z.boolean().default(true),
-    }).refine(args => (args.providerId === undefined) === (args.modelId === undefined), "providerId 与 modelId 必须同时提供"),
+    }).refine(args => args.providerId === undefined || args.modelId !== undefined, "指定 providerId 时必须同时提供 modelId"),
     async execute(args, { signal }) {
       const editor = options.getSource() ? await waitForValue(() => options.getEditor(), signal) : options.getEditor();
       if (!editor) throw new Error("图片尚未加载，请稍后重试");

@@ -35,6 +35,7 @@ const mediaRequestBaseFields = {
   size: z.string().trim().min(1).max(64).optional().describe("图片尺寸档位（如 1K/2K/4K 或具体宽高，依模型而定；midjourney-v9 首轮为 1K 四宫格，muse-image-2.0 仅支持 2K）"),
   resolution: z.string().trim().min(1).max(64).optional().describe("视频分辨率（如 480p/720p/1080p/4k，具体支持档位以 listModels 返回的 durationResolutionMap 为准）"),
   duration: z.number().finite().positive().max(3600).optional().describe("视频时长（秒），具体支持范围以 listModels 返回的 durationResolutionMap 为准（如 muse-video-2.0 支持 4～30 秒整数）"),
+  generateAudio: z.boolean().optional().describe("视频生成是否同步生成音频（依模型能力而定）"),
   mode: z.union([z.string(), z.array(z.string()).min(1).max(3)]).optional().describe("视频参考模式"),
   images: z.array(mediaRefImage).max(64).optional().describe("工作区参考图数组（图片生成、视频生成及音频 seed-audio-1.5 多模态配音均支持；muse-video-2.0 最多 20 张且与首尾帧互斥；seed-audio-1.5 最多 1 张且与音视频互斥）"),
   videos: z.array(mediaRefVideo).max(64).optional().describe("工作区参考视频数组（视频生成及音频 seed-audio-1.5 多模态视频配音均支持；muse-video-2.0 最多 5 段且与首尾帧互斥；seed-audio-1.5 最多 1 条且与参考图互斥）"),
@@ -132,20 +133,225 @@ const processLocalMediaSchema = z.discriminatedUnion("mediaType", [
   z.strictObject({ mediaType: z.literal("audio"), source: z.string().min(1).max(2048), options: localAudioOptionsSchema }),
 ]);
 
+const placeholderTextPattern = /^(?:\/+|-+|none|null|nil|undefined|n\/a|na|empty|无|空|\(none\)|<none>)$/i;
+const zeroUuid = "00000000-0000-0000-0000-000000000000";
+const mediaAllowedTargetKeys: Record<"image" | "video" | "audio", Set<string>> = {
+  image: new Set(Object.keys((z.toJSONSchema(imageGenerationSchema, { io: "input", target: "draft-07" }) as { properties?: Record<string, unknown> }).properties ?? {})),
+  video: new Set(Object.keys((z.toJSONSchema(videoGenerationSchema, { io: "input", target: "draft-07" }) as { properties?: Record<string, unknown> }).properties ?? {})),
+  audio: new Set(Object.keys((z.toJSONSchema(audioGenerationSchema, { io: "input", target: "draft-07" }) as { properties?: Record<string, unknown> }).properties ?? {})),
+};
+const mediaTopWrapperKeys = new Set(["mediaType", "outputDirectory", "async", "taskId", "videoDurations", "fresh"]);
+const localOperationAllowedKeys = {
+  image: new Map<string, Set<string>>(localImageOptionsSchema.options.map(option => [option.shape.operation.value, new Set(Object.keys(option.shape))])),
+  video: new Map<string, Set<string>>(localVideoOptionsSchema.options.map(option => [option.shape.operation.value, new Set(Object.keys(option.shape))])),
+  audio: new Map<string, Set<string>>(localAudioOptionsSchema.options.map(option => [option.shape.operation.value, new Set(Object.keys(option.shape))])),
+} as const;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isPlaceholderString(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return !trimmed || placeholderTextPattern.test(trimmed);
+}
+
 function isEmptyCrossMediaPlaceholder(value: unknown): boolean {
   if (value === undefined || value === null || value === false || value === 0) return true;
-  if (typeof value === "string") return !value.trim();
+  if (typeof value === "string") return isPlaceholderString(value);
   if (Array.isArray(value)) return value.every(isEmptyCrossMediaPlaceholder);
   if (isPlainObject(value)) return Object.values(value).every(isEmptyCrossMediaPlaceholder);
   return false;
 }
 
+function parseJsonValueIfNeeded(value: unknown, kind: "object" | "array"): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if ((kind === "object" && (!trimmed.startsWith("{") || !trimmed.endsWith("}")))
+    || (kind === "array" && (!trimmed.startsWith("[") || !trimmed.endsWith("]")))) {
+    return value;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (kind === "object" ? isPlainObject(parsed) : Array.isArray(parsed)) return parsed;
+  } catch { /* 非法 JSON 原样交给校验报错 */ }
+  return value;
+}
+
+function cleanMediaRefItem(item: unknown): unknown {
+  if (item === undefined || item === null || isPlaceholderString(item)) return undefined;
+  if (!isPlainObject(item)) return item;
+  if ((item.path === undefined || item.path === null || isPlaceholderString(item.path))
+    && (item.mimeType === undefined || item.mimeType === null || isPlaceholderString(item.mimeType))) {
+    return undefined;
+  }
+  return item;
+}
+
+function cleanReferenceOrderItem(item: unknown): unknown {
+  if (!isPlainObject(item)) return item;
+  const type = typeof item.type === "string" ? item.type.trim() : "";
+  if (type === "firstFrame" || type === "lastFrame" || type === "text") {
+    const next: Record<string, unknown> = { ...item, type };
+    if (next.index === 0 || next.index === null || isPlaceholderString(next.index)) delete next.index;
+    return next;
+  }
+  return item;
+}
+
+function prepareMediaToolArguments(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const next: Record<string, unknown> = { ...raw };
+  const mediaType = next.mediaType === "image" || next.mediaType === "video" || next.mediaType === "audio" ? next.mediaType : undefined;
+
+  if (next.taskId !== undefined) {
+    if (next.taskId === null || isPlaceholderString(next.taskId)
+      || (typeof next.taskId === "string" && next.taskId.trim().toLowerCase() === zeroUuid)) {
+      delete next.taskId;
+    }
+  }
+  for (const key of ["ratio", "size", "resolution", "voice", "language", "format", "outputDirectory"] as const) {
+    if (key in next && (next[key] === null || isPlaceholderString(next[key]))) delete next[key];
+  }
+  if ("other" in next) {
+    const parsedOther = parseJsonValueIfNeeded(next.other, "object");
+    if (parsedOther === null || isPlaceholderString(parsedOther) || (isPlainObject(parsedOther) && Object.keys(parsedOther).length === 0)) {
+      delete next.other;
+    } else {
+      next.other = parsedOther;
+    }
+  }
+  if ("mode" in next) {
+    const parsedMode = parseJsonValueIfNeeded(next.mode, "array");
+    if (parsedMode === null || isPlaceholderString(parsedMode)) {
+      delete next.mode;
+    } else if (Array.isArray(parsedMode)) {
+      const cleanedMode = parsedMode
+        .map(item => (typeof item === "string" ? item.trim() : item))
+        .filter(item => item !== null && item !== undefined && !isPlaceholderString(item));
+      if (cleanedMode.length) next.mode = cleanedMode;
+      else delete next.mode;
+    } else {
+      next.mode = parsedMode;
+    }
+  }
+  for (const key of ["firstFrame", "lastFrame"] as const) {
+    if (key in next) {
+      const parsedFrame = parseJsonValueIfNeeded(next[key], "object");
+      const cleanedFrame = cleanMediaRefItem(parsedFrame);
+      if (cleanedFrame === undefined || cleanedFrame === null || isPlaceholderString(cleanedFrame)) delete next[key];
+      else next[key] = cleanedFrame;
+    }
+  }
+  for (const key of ["images", "videos", "audios"] as const) {
+    if (key in next) {
+      const parsedList = parseJsonValueIfNeeded(next[key], "array");
+      if (parsedList === null || isPlaceholderString(parsedList)) {
+        delete next[key];
+      } else if (Array.isArray(parsedList)) {
+        const cleanedList = parsedList.map(cleanMediaRefItem).filter(item => item !== undefined);
+        if (cleanedList.length) next[key] = cleanedList;
+        else delete next[key];
+      } else {
+        next[key] = parsedList;
+      }
+    }
+  }
+  if ("referenceOrder" in next) {
+    const parsedOrder = parseJsonValueIfNeeded(next.referenceOrder, "array");
+    if (parsedOrder === null || isPlaceholderString(parsedOrder)) {
+      delete next.referenceOrder;
+    } else if (Array.isArray(parsedOrder)) {
+      const cleanedOrder = parsedOrder.map(cleanReferenceOrderItem);
+      if (cleanedOrder.length) next.referenceOrder = cleanedOrder;
+      else delete next.referenceOrder;
+    } else {
+      next.referenceOrder = parsedOrder;
+    }
+  }
+  if (mediaType) {
+    const allowedKeys = mediaAllowedTargetKeys[mediaType];
+    for (const [key, value] of Object.entries(next)) {
+      if (!allowedKeys.has(key) && !mediaTopWrapperKeys.has(key) && isEmptyCrossMediaPlaceholder(value)) {
+        delete next[key];
+      }
+    }
+  }
+  return next;
+}
+
+function prepareMediaTaskArguments(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const next: Record<string, unknown> = { ...raw };
+  if (typeof next.taskIds === "string") {
+    const parsed = parseJsonValueIfNeeded(next.taskIds, "array");
+    if (Array.isArray(parsed)) next.taskIds = parsed;
+    else if (next.taskIds.trim()) next.taskIds = [next.taskIds.trim()];
+  }
+  return next;
+}
+
+function prepareTranscribeAudioArguments(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const next: Record<string, unknown> = { ...raw };
+  for (const key of ["mimeType", "model", "language", "prompt", "responseFormat"] as const) {
+    if (key in next && (next[key] === null || isPlaceholderString(next[key]))) delete next[key];
+  }
+  return next;
+}
+
+function prepareLocalMediaArguments(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const next: Record<string, unknown> = { ...raw };
+  const optionsValue = parseJsonValueIfNeeded(next.options, "object");
+  if (isPlainObject(optionsValue)) {
+    const mediaType = next.mediaType === "image" || next.mediaType === "video" || next.mediaType === "audio" ? next.mediaType : undefined;
+    const operation = typeof optionsValue.operation === "string" ? optionsValue.operation.trim() : "";
+    const allowedKeys = mediaType ? localOperationAllowedKeys[mediaType].get(operation) : undefined;
+    if (allowedKeys) {
+      const cleanedOptions: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(optionsValue)) {
+        if (key === "operation") {
+          cleanedOptions[key] = operation;
+          continue;
+        }
+        if (!allowedKeys.has(key) && isEmptyCrossMediaPlaceholder(value)) continue;
+        if (key === "pcm" && isEmptyCrossMediaPlaceholder(value)) continue;
+        cleanedOptions[key] = value;
+      }
+      next.options = cleanedOptions;
+    } else {
+      next.options = optionsValue;
+    }
+  }
+  return next;
+}
+
+function formatMediaZodError(toolName: string, error: z.ZodError): string {
+  const issues = error.issues.slice(0, 6).map(issue => {
+    const path = issue.path.length ? issue.path.join(".") : "参数";
+    switch (issue.code) {
+      case "custom": return `${path}：${issue.message}`;
+      case "unrecognized_keys": return `${path} 包含不支持的字段：${issue.keys.join("、")}`;
+      case "invalid_type": return `${path} 类型无效（应为 ${issue.expected}）`;
+      case "invalid_value": return `${path} 只能取 ${issue.values.map(value => JSON.stringify(value)).join(" / ")}`;
+      case "too_small": return issue.origin === "string" ? `${path} 不能为空` : issue.origin === "array" ? `${path} 至少 ${issue.minimum} 项` : `${path} 不能小于 ${issue.minimum}`;
+      case "too_big": return issue.origin === "string" ? `${path} 长度不能超过 ${issue.maximum}` : issue.origin === "array" ? `${path} 最多 ${issue.maximum} 项` : `${path} 不能超过 ${issue.maximum}`;
+      default: return `${path}：${issue.message}`;
+    }
+  });
+  return `${toolName} 参数不符合要求：${issues.join("；")}${error.issues.length > 6 ? " 等" : ""}`;
+}
+
+function parseMediaInput<Schema extends z.ZodType>(toolName: string, schema: Schema, input: unknown): z.output<Schema> {
+  const parsed = schema.safeParse(input);
+  if (parsed.success) return parsed.data;
+  throw new Error(formatMediaZodError(toolName, parsed.error));
+}
+
 function prepareMediaRequest(rawRequest: Record<string, unknown>, targetSchema: z.ZodType) {
-  const jsonSchema = z.toJSONSchema(targetSchema, { io: "input" }) as { properties?: Record<string, unknown> };
+  const jsonSchema = z.toJSONSchema(targetSchema, { io: "input", target: "draft-07" }) as { properties?: Record<string, unknown> };
   const allowedKeys = new Set(Object.keys(jsonSchema.properties ?? {}));
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(rawRequest)) {
@@ -157,8 +363,13 @@ function prepareMediaRequest(rawRequest: Record<string, unknown>, targetSchema: 
     }
     if (key !== "prompt") {
       if (value === undefined || value === null) continue;
-      if (typeof value === "string" && !value.trim()) continue;
-      if (Array.isArray(value) && value.length === 0) continue;
+      if (typeof value === "string" && isPlaceholderString(value)) continue;
+      if (Array.isArray(value)) {
+        const filtered = key === "mode" ? value.filter(item => !isPlaceholderString(item)) : value;
+        if (filtered.length === 0) continue;
+        cleaned[key] = filtered;
+        continue;
+      }
       if (isPlainObject(value) && Object.keys(value).length === 0) continue;
     }
     cleaned[key] = value;
@@ -181,6 +392,7 @@ export type SharedMediaToolSpec = {
   promptGuidelines?: string[];
   schema: z.ZodType;
   mcpSchema?: z.ZodType;
+  prepareArguments?: (input: unknown) => unknown;
   executionMode: "parallel" | "sequential";
   execute: (input: unknown, context: SharedMediaToolContext) => Promise<unknown>;
 };
@@ -194,7 +406,7 @@ export const sharedMediaToolSpecs: readonly SharedMediaToolSpec[] = [
     schema: listModelsSchema,
     executionMode: "parallel",
     async execute(input) {
-      const { kind, fresh } = listModelsSchema.parse(input);
+      const { kind, fresh } = parseMediaInput("listModels", listModelsSchema, input);
       const wantText = kind === "all" || kind === "text";
       const wantMedia = kind !== "text";
       const [textModels, allMedia] = await Promise.all([
@@ -216,15 +428,16 @@ export const sharedMediaToolSpecs: readonly SharedMediaToolSpec[] = [
     description: "按图片、视频或音频模型及参数向云端网关查询预估生成费用（支持 midjourney-v9 首轮四宫格与二阶段 other: { action: 'upscale', source_task_id, upscale_index } 4K 放大询价，以及 suno-v6/suno-v6.1 音乐生成按次询价）。若参数包含工作区参考素材（images/videos/audios/firstFrame/lastFrame），须提供工作区目录或打开项目；纯文本或放大询价无需工作区。",
     promptSnippet: "按图片、视频或音频模型及参数查询云端预估生成费用。",
     schema: mediaPriceSchema,
+    prepareArguments: prepareMediaToolArguments,
     executionMode: "parallel",
     async execute(input, { resolveDirectory, signal }) {
-      const { mediaType, fresh, videoDurations, ...rawRequest } = mediaPriceSchema.parse(input);
+      const { mediaType, fresh, videoDurations, ...rawRequest } = parseMediaInput("getMediaPrice", mediaPriceSchema, prepareMediaToolArguments(input));
       const schema = mediaType === "image"
         ? imagePriceSchema
         : mediaType === "audio"
           ? audioPriceSchema
           : videoGenerationSchema.extend({ prompt: z.string().trim().max(100000) });
-      const parsed = schema.parse(prepareMediaRequest(rawRequest, schema));
+      const parsed = parseMediaInput("getMediaPrice", schema, prepareMediaRequest(rawRequest, schema));
       const hasWorkspaceRefs = Boolean(
         ("images" in parsed && parsed.images?.length)
         || ("videos" in parsed && parsed.videos?.length)
@@ -246,12 +459,13 @@ export const sharedMediaToolSpecs: readonly SharedMediaToolSpec[] = [
       "在画布中制作作品时默认通过画布生成节点呈现结果；仅当用户要求直接生成到工作区、当前无画布或批量离线处理时，才直接使用 generateMedia / processLocalMedia / transcribeAudio。",
     ],
     schema: generateMediaSchema,
+    prepareArguments: prepareMediaToolArguments,
     executionMode: "parallel",
     async execute(input, { resolveDirectory, signal, checkGenerationPermission }) {
-      const { mediaType, async: isAsync, taskId: providedTaskId, ...rawRequest } = generateMediaSchema.parse(input);
+      const { mediaType, async: isAsync, taskId: providedTaskId, ...rawRequest } = parseMediaInput("generateMedia", generateMediaSchema, prepareMediaToolArguments(input));
       checkGenerationPermission?.(mediaType);
       const schema = mediaType === "image" ? imageGenerationSchema : mediaType === "video" ? videoGenerationSchema : audioGenerationSchema;
-      const parsed = schema.parse(prepareMediaRequest(rawRequest, schema));
+      const parsed = parseMediaInput("generateMedia", schema, prepareMediaRequest(rawRequest, schema));
       const directory = await resolveDirectory(true);
       if (isAsync || providedTaskId) {
         const taskId = providedTaskId ?? randomUUID();
@@ -282,9 +496,10 @@ export const sharedMediaToolSpecs: readonly SharedMediaToolSpec[] = [
     description: "查询、恢复或取消目标工作区内的持久化异步媒体生成任务（适用于 generateMedia(async: true) 或画布生成节点启动的任务）；status 返回进度、结果及脱敏 providerData（含 midjourney-v9 的 remoteTaskId/midjourney 及 suno-v6/suno-v6.1 的 music.tracks 元数据）。",
     promptSnippet: "查询、恢复或取消工作区内的持久化异步媒体生成任务。",
     schema: mediaTaskSchema,
+    prepareArguments: prepareMediaTaskArguments,
     executionMode: "parallel",
     async execute(input, { resolveDirectory }) {
-      const { action, taskIds, resume } = mediaTaskSchema.parse(input);
+      const { action, taskIds, resume } = parseMediaInput("mediaTask", mediaTaskSchema, prepareMediaTaskArguments(input));
       const directory = await resolveDirectory(true);
       if (action === "cancel") {
         await cancelMediaTasks(directory!, taskIds);
@@ -299,9 +514,10 @@ export const sharedMediaToolSpecs: readonly SharedMediaToolSpec[] = [
     description: "将工作区内的音频文件通过 WauleFlow 云端语音识别服务转写为文本或字幕（支持 json/text/srt/vtt/verbose_json），无需打开画布界面。若需本地离线转写，可使用 processLocalMedia(mediaType='audio', options={operation:'transcribe'})。",
     promptSnippet: "调用云端语音识别将工作区音频转写为文本或字幕。",
     schema: transcribeAudioSchema,
+    prepareArguments: prepareTranscribeAudioArguments,
     executionMode: "parallel",
     async execute(input, { resolveDirectory, signal }) {
-      const args = transcribeAudioSchema.parse(input);
+      const args = parseMediaInput("transcribeAudio", transcribeAudioSchema, prepareTranscribeAudioArguments(input));
       await getValidAccessToken({ signal });
       const directory = await resolveDirectory(true);
       const resolved = await resolveWorkspacePath(directory!, args.path);
@@ -333,9 +549,10 @@ export const sharedMediaToolSpecs: readonly SharedMediaToolSpec[] = [
     promptSnippet: "对工作区图片、视频或音频运行本机 AI 工具箱（超分、线稿、抠像、去字幕、分离人声、离线转写等）。",
     schema: processLocalMediaToolSchema,
     mcpSchema: processLocalMediaSchema,
+    prepareArguments: prepareLocalMediaArguments,
     executionMode: "parallel",
     async execute(input, { resolveDirectory, signal }) {
-      const args = processLocalMediaSchema.parse(input);
+      const args = parseMediaInput("processLocalMedia", processLocalMediaSchema, prepareLocalMediaArguments(input));
       const directory = await resolveDirectory(true);
       const folderRel = `assets/${randomUUID()}`;
       const folderResolved = await resolveWorkspacePath(directory!, folderRel, true);
@@ -402,6 +619,7 @@ export function createBuiltinMediaTools(cwd: string): ToolDefinition[] {
     promptSnippet: spec.promptSnippet,
     ...(spec.promptGuidelines ? { promptGuidelines: spec.promptGuidelines } : {}),
     parameters: z.toJSONSchema(spec.schema, { io: "input", target: "draft-07" }),
+    ...(spec.prepareArguments ? { prepareArguments: spec.prepareArguments } : {}),
     executionMode: spec.executionMode,
     async execute(_id, params, signal) {
       signal?.throwIfAborted();

@@ -670,12 +670,38 @@ function readCanvasErrorMessage(error: unknown) {
   return error instanceof Error && error.message ? error.message : translate("画布操作失败");
 }
 
-async function sendCanvasResult(event: Extract<AgentEvent, { type: "canvasCall" }>, canvasContext: CanvasContext | undefined, signal: AbortSignal) {
+async function sendCanvasResult(
+  event: Extract<AgentEvent, { type: "canvasCall" }>,
+  canvasContextRef: { current: CanvasContext | undefined },
+  rebindCanvasContext: () => CanvasContext | undefined,
+  signal: AbortSignal,
+) {
   let body: string;
   try {
     signal.throwIfAborted();
-    if (!canvasContext) throw Object.assign(new Error("当前页面没有激活的画布"), { code: "CANVAS_UNAVAILABLE" });
-    const result = await canvasContext.call(event, signal);
+    if (!canvasContextRef.current && workspaceStore.project?.directory === directory) {
+      canvasContextRef.current = rebindCanvasContext();
+    }
+    const activeContext = canvasContextRef.current;
+    if (!activeContext) throw Object.assign(new Error("当前页面没有激活的画布"), { code: "CANVAS_UNAVAILABLE" });
+    let result: unknown;
+    try {
+      result = await activeContext.call(event, signal);
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      const canvasAborted = (error as { canvasAborted?: boolean })?.canvasAborted === true;
+      if (code === "CANVAS_UNAVAILABLE" && canvasAborted && !signal.aborted && workspaceStore.project?.directory === directory) {
+        const freshContext = rebindCanvasContext();
+        if (freshContext && freshContext !== activeContext && (freshContext.id || ["getCanvas", "addCanvas", "switchCanvas"].includes(event.name))) {
+          canvasContextRef.current = freshContext;
+          result = await freshContext.call(event, signal);
+        } else {
+          throw error;
+        }
+      } else {
+        throw error;
+      }
+    }
     body = JSON.stringify({ directory, callId: event.callId, result: result ?? null });
   } catch (error) {
     body = JSON.stringify({
@@ -734,7 +760,8 @@ async function sendMessage(source?: AgentMessage, command?: { prompt: string; go
   const initialSessionRunId = lastSessionRunId;
   const isSuperseded = () => lastSessionRunId !== initialSessionRunId && lastSessionRunId !== requestRunId;
   const focusNodeIds = mentions.flatMap(mention => mention.source.kind === "canvas" ? [mention.source.nodeId] : []);
-  const canvasContext = createCanvasContext?.(focusNodeIds);
+  const rebindCanvasContext = () => createCanvasContext?.(focusNodeIds);
+  const canvasContextRef = { current: rebindCanvasContext() };
   controller = requestController;
   if (!remoteRunning.value) runId = requestRunId;
   connected = false;
@@ -776,7 +803,7 @@ async function sendMessage(source?: AgentMessage, command?: { prompt: string; go
     const response = await fetch("/api/agent", {
       method: "POST",
       headers: { "Accept-Language": locale.value, "Content-Type": "application/json", "x-wauleflow-workspace": "1" },
-      body: JSON.stringify({ prompt, mentions, attachments: attachments.map(({ name, path, mimeType }) => ({ name, path, mimeType })), directory, runId: requestRunId, providerId: currentModel.providerId, modelId: currentModel.modelId, thinkingLevel: reasoningEffort.value || undefined, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, sessionFile: props.sessionFile, resendFrom, goalStart: command?.goalStart, canvas: canvasContext ? { id: canvasContext.id, tools: canvasContext.tools, ...(canvasContext.snapshot ? { snapshot: canvasContext.snapshot } : {}) } : undefined }),
+      body: JSON.stringify({ prompt, mentions, attachments: attachments.map(({ name, path, mimeType }) => ({ name, path, mimeType })), directory, runId: requestRunId, providerId: currentModel.providerId, modelId: currentModel.modelId, thinkingLevel: reasoningEffort.value || undefined, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, sessionFile: props.sessionFile, resendFrom, goalStart: command?.goalStart, canvas: canvasContextRef.current ? { id: canvasContextRef.current.id, tools: canvasContextRef.current.tools, ...(canvasContextRef.current.snapshot ? { snapshot: canvasContextRef.current.snapshot } : {}) } : undefined }),
       signal: requestController.signal,
     });
     connected = response.ok;
@@ -833,7 +860,7 @@ async function sendMessage(source?: AgentMessage, command?: { prompt: string; go
         if (canvasRunIds.some(id => stoppedRunIds.has(id))) callController.abort();
         const callSignal = AbortSignal.any([requestController.signal, callController.signal,
           ...(toolEvent.name === "transcribeAudio" ? [] : [AbortSignal.timeout(toolEvent.name === "developPlugin" ? 360000 : 120000)])]);
-        const promise = sendCanvasResult(toolEvent, canvasContext, callSignal)
+        const promise = sendCanvasResult(toolEvent, canvasContextRef, rebindCanvasContext, callSignal)
           .catch(error => {
             if (requestController.signal.aborted) return;
             canvasError = error instanceof Error ? error : new Error("画布操作结果回传失败");

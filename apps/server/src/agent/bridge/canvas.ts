@@ -1,4 +1,5 @@
-import { canvasOperations } from "@wauleflow/tool-canvas/runtime";
+import { z } from "zod";
+import { canvasOperations, formatCanvasZodError } from "@wauleflow/tool-canvas/runtime";
 import { pluginDevelopmentSchema } from "@/lib/pluginDevelopment";
 import type { CanvasInfo, CanvasContext } from "@wauleflow/tools-scaffold/runtime";
 import { asrRequestSchema } from "@wauleflow/tools-scaffold/runtime";
@@ -6,6 +7,10 @@ import type { AgentEvent } from "@/agent/runtime/types";
 
 type CanvasResult = { result?: unknown; error?: string; cancelled?: boolean; unavailable?: boolean; workspaceUnavailable?: boolean };
 type PendingCall = { cwd: string; finish(response: CanvasResult): void };
+
+function normalizeCanvasQueueKey(value: string) {
+  return value.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+/g, "/");
+}
 
 // ACT: 回传仅在当前 Server 进程存活期间有效；多进程部署需共享请求通道。
 const pendingCalls = new Map<string, PendingCall>();
@@ -23,8 +28,15 @@ export function createCanvasContext(cwd: string, canvas: CanvasInfo, send: (even
       const schema = request.name === "developPlugin" ? pluginDevelopmentSchema
         : request.name === "transcribeAudio" ? asrRequestSchema : canvasOperations.find(item => item.name === request.name)?.parameters;
       if (!schema) throw new Error("画布操作不存在");
-      const args = schema.parse(request.args);
-      const canvasId = "canvasId" in args && typeof args.canvasId === "string" ? args.canvasId : defaultCanvasId;
+      let args: Record<string, unknown>;
+      try {
+        args = schema.parse(request.args) as Record<string, unknown>;
+      } catch (error) {
+        if (error instanceof z.ZodError) throw new Error(formatCanvasZodError(error), { cause: error });
+        throw error;
+      }
+      const rawCanvasId = "canvasId" in args && typeof args.canvasId === "string" ? args.canvasId : defaultCanvasId;
+      const canvasId = normalizeCanvasQueueKey(rawCanvasId);
       const isExclusive = ["addCanvas", "switchCanvas", "renameCanvas", "developPlugin", "transcribeAudio"].includes(request.name);
       // ACT: 同画布等待前一调用完成再发送和计时；跨对话的互斥由前端画布实例统一负责。
       const previous = isExclusive ? Promise.all([exclusive, ...queues.values()]) : Promise.all([exclusive, queues.get(canvasId)]);

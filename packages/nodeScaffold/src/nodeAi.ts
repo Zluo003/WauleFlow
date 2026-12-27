@@ -6,6 +6,7 @@ import type { AudioMusicLimits, AudioScenario, AudioScenarioLimit, MediaGenerati
 export type { AudioMusicLimits, AudioScenario, AudioScenarioLimit, MediaModelVoice } from "@wauleflow/tools-scaffold/runtime";
 import type { NodeOutput } from "./values";
 import { readNodeModels, subscribeNodeModels } from "./modelCatalog";
+import { sanitizeNodeToolArgs } from "./nodeTools";
 export { invalidateNodeModels, readNodeModels, subscribeNodeModels } from "./modelCatalog";
 
 export type NodeAiModel = {
@@ -38,17 +39,25 @@ export function getNodeModelKey(model: ModelIdentity) {
   return JSON.stringify([identity.providerId, identity.modelId]);
 }
 
-export function findNodeModel<T extends ModelIdentity>(models: readonly T[], selection: string | Pick<ModelIdentity, "providerId" | "modelId">): T | undefined {
-  let identity: Pick<ModelIdentity, "providerId" | "modelId">;
+export function findNodeModel<T extends ModelIdentity>(models: readonly T[], selection: string | { providerId?: string; modelId: string }): T | undefined {
+  let identity: { providerId?: string; modelId: string };
+  let requireProvider = false;
   if (typeof selection === "string") {
     let value: unknown;
     try { value = JSON.parse(selection); } catch { return; }
     if (!Array.isArray(value) || value.length !== 2 || !value.every(item => typeof item === "string")) return;
     identity = { providerId: value[0], modelId: value[1] };
+    requireProvider = true;
   } else identity = selection;
-  if (!identity || typeof identity.providerId !== "string" || !identity.providerId
-    || typeof identity.modelId !== "string" || !identity.modelId) return;
-  return models.find(model => model.providerId === identity.providerId && model.modelId === identity.modelId)
+  if (!identity || typeof identity.modelId !== "string" || !identity.modelId) return;
+  const providerId = typeof identity.providerId === "string" ? identity.providerId.trim() : "";
+  if (!providerId) {
+    if (requireProvider) return;
+    // 仅传 modelId 未传 providerId 时，若在可用模型中唯一匹配则自动补全，避免单网关模式下因省略 providerId 拒单。
+    const matches = models.filter(model => model.modelId === identity.modelId);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  return models.find(model => model.providerId === providerId && model.modelId === identity.modelId)
     ?? models.find(model => ["wauleflow", "yingzo", "newyingzo"].includes(model.providerId.toLowerCase()) && model.modelId === identity.modelId);
 }
 
@@ -482,6 +491,7 @@ export function useNodeAi(options: { onModelsChanged?: () => unknown } = {}) {
     };
     const tools: AgentTool[] = definitions.map(tool => ({
       name: tool.name, label: tool.name, description: tool.description, parameters: tool.parameters,
+      prepareArguments: args => sanitizeNodeToolArgs(tool.parameters, args),
       async execute(_id, args, toolSignal) {
         callSignal.throwIfAborted();
         if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("工具参数格式错误：必须是对象。");

@@ -83,24 +83,79 @@ function canonicalCanvasPath(path: string) {
   return paths.find(candidate => candidate?.replaceAll("\\", "/").toLowerCase() === path.toLowerCase()) ?? path;
 }
 
+function isNotFoundFileError(error: unknown) {
+  const response = (error as { response?: { status?: number; data?: { data?: { code?: string } } } } | undefined)?.response;
+  return response?.status === 404 || response?.data?.data?.code === "ENOENT";
+}
+
+function resolveCanvasIdAlias(fileName: string): string | undefined {
+  if (!/\.json$/i.test(fileName)) {
+    const withJson = canonicalCanvasPath(`${fileName}.json`);
+    if (canvases.value.some(canvas => canvas.id === withJson)) return withJson;
+  }
+  const exactNameMatches = canvases.value.filter(canvas => canvas.name === fileName);
+  if (exactNameMatches.length === 1) return exactNameMatches[0]!.id;
+  if (exactNameMatches.length > 1) {
+    throw new Error(`画布名称 "${fileName}" 匹配到多个画布，请传完整路径：${exactNameMatches.map(canvas => canvas.id).join("、")}`);
+  }
+  const lower = fileName.toLowerCase();
+  const caseMatches = canvases.value.filter(canvas => canvas.name.toLowerCase() === lower);
+  if (caseMatches.length === 1) return caseMatches[0]!.id;
+  if (caseMatches.length > 1) {
+    throw new Error(`画布名称 "${fileName}" 匹配到多个画布，请传完整路径：${caseMatches.map(canvas => canvas.id).join("、")}`);
+  }
+  return undefined;
+}
+
 async function ensureCanvas(fileName: string, signal?: AbortSignal, activate = false) {
   const directory = workspaceStore.project?.directory ?? "";
   checkDirectory(directory);
   const callSignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(120000), ...(signal ? [signal] : [])]);
   callSignal.throwIfAborted();
+  const rawFileName = fileName;
   fileName = relativePath(fileName);
   if (!canvases.value.length && entries.value.some(entry => entry.fileName === undefined)) {
     await waitForControlValue(() => activeInstance.value?.canvasListReady || activeInstance.value?.loadError || undefined, callSignal);
   }
   fileName = canonicalCanvasPath(fileName);
   if (!canvases.value.some(canvas => canvas.id === fileName)) {
-    const data = await useWorkspaceFiles(directory).readJson<{ wauleflowCanvas?: boolean; yingflowCanvas?: boolean; toonflowCanvas?: boolean; nodes?: unknown[]; edges?: unknown[]; viewport?: { x: number; y: number; zoom: number } }>(fileName);
-    checkDirectory(directory);
-    callSignal.throwIfAborted();
-    if (!hasCanvasMarker(data) || !Array.isArray(data.nodes) || !Array.isArray(data.edges) || !data.viewport
-      || ![data.viewport.x, data.viewport.y, data.viewport.zoom].every(Number.isFinite) || data.viewport.zoom <= 0) throw new Error("画布文件格式无效");
-    fileName = canonicalCanvasPath(fileName);
-    if (!canvases.value.some(canvas => canvas.id === fileName)) canvases.value = [...canvases.value, { id: fileName, name: canvasName(fileName) }];
+    const aliasId = resolveCanvasIdAlias(fileName);
+    if (aliasId) {
+      fileName = aliasId;
+    } else {
+      type StoredCanvas = { wauleflowCanvas?: boolean; yingflowCanvas?: boolean; toonflowCanvas?: boolean; nodes?: unknown[]; edges?: unknown[]; viewport?: { x: number; y: number; zoom: number } };
+      const workspaceFiles = useWorkspaceFiles(directory);
+      let data: StoredCanvas;
+      try {
+        data = await workspaceFiles.readJson<StoredCanvas>(fileName);
+      } catch (error) {
+        if (isNotFoundFileError(error) && !/\.json$/i.test(fileName)) {
+          const withJson = `${fileName}.json`;
+          try {
+            data = await workspaceFiles.readJson<StoredCanvas>(withJson);
+            fileName = withJson;
+          } catch (retryError) {
+            if (isNotFoundFileError(retryError) && canvases.value.length) {
+              const availableIds = canvases.value.slice(0, 20).map(canvas => canvas.id).join("、");
+              throw new Error(`画布 "${rawFileName}" 不存在。当前可用画布：${availableIds}`);
+            }
+            throw retryError;
+          }
+        } else {
+          if (isNotFoundFileError(error) && canvases.value.length) {
+            const availableIds = canvases.value.slice(0, 20).map(canvas => canvas.id).join("、");
+            throw new Error(`画布 "${rawFileName}" 不存在。当前可用画布：${availableIds}`);
+          }
+          throw error;
+        }
+      }
+      checkDirectory(directory);
+      callSignal.throwIfAborted();
+      if (!hasCanvasMarker(data) || !Array.isArray(data.nodes) || !Array.isArray(data.edges) || !data.viewport
+        || ![data.viewport.x, data.viewport.y, data.viewport.zoom].every(Number.isFinite) || data.viewport.zoom <= 0) throw new Error("画布文件格式无效");
+      fileName = canonicalCanvasPath(fileName);
+      if (!canvases.value.some(canvas => canvas.id === fileName)) canvases.value = [...canvases.value, { id: fileName, name: canvasName(fileName) }];
+    }
   }
   checkDirectory(directory);
   callSignal.throwIfAborted();

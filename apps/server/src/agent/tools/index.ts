@@ -21,7 +21,7 @@ import { listNodeServerTools, loadNodeServerTool } from "@/utils/plugins/nodes";
 import { createPluginModelContext } from "@/utils/plugins/modelContext";
 import { createSkillContext } from "@/agent/skills";
 import { createAssetContext } from "@/agent/assets";
-import { sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments } from "./sanitizeToolArguments";
+import { formatZodError, parseToolInput, sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments } from "./sanitizeToolArguments";
 import { readDocument } from "@/utils/documents";
 import { createMcpAgentTools } from "@/utils/mcp/servers";
 import { createBuiltinMediaTools } from "@/utils/media/agentTools";
@@ -32,18 +32,19 @@ export function createAgentToolContext(cwd: string, config: Record<string, unkno
   if (sourceCanvas) {
     canvas = {
       get id() { return sourceCanvas.id; },
+      get snapshot() { return sourceCanvas.snapshot; },
       get tools() { return sourceCanvas.tools; },
       getNodeLabel: sourceCanvas.getNodeLabel?.bind(sourceCanvas),
       call(request, signal) {
         if (request.name === "nodeTools") {
-          const { name } = canvasSchemas.nodeTools.parse(request.args);
-          const permissions = nodeToolPermissionsSchema.parse(conf.get("settings", {}).agentNodeTools ?? {});
+          const { name } = parseToolInput("nodeTools", canvasSchemas.nodeTools, request.args);
+          const permissions = parseToolInput("agentNodeTools", nodeToolPermissionsSchema, conf.get("settings", {}).agentNodeTools ?? {});
           if (!isNodeToolAllowed(name, permissions)) {
             throw new Error(t`Agent 已禁用节点函数 ${name}，请在顶部节点工具控制中开启后再调用`);
           }
         } else if (request.name === "batchCanvas") {
-          const { steps } = canvasSchemas.batchCanvas.parse(request.args);
-          const permissions = nodeToolPermissionsSchema.parse(conf.get("settings", {}).agentNodeTools ?? {});
+          const { steps } = parseToolInput("batchCanvas", canvasSchemas.batchCanvas, request.args);
+          const permissions = parseToolInput("agentNodeTools", nodeToolPermissionsSchema, conf.get("settings", {}).agentNodeTools ?? {});
           for (const step of steps) {
             if (step.op === "nodeTools" && !isNodeToolAllowed(step.name, permissions)) {
               throw new Error(t`Agent 已禁用节点函数 ${step.name}，请在顶部节点工具控制中开启后再调用`);
@@ -131,7 +132,7 @@ export function createAgentToolContext(cwd: string, config: Record<string, unkno
         options.signal?.throwIfAborted();
         if (!canvas) throw new Error("当前对话未连接画布，无法使用浏览器语音识别");
         const source = await resolvePath(path);
-        const args = asrRequestSchema.parse({ path: relative(cwd, source).replaceAll("\\", "/"), lang: options.lang });
+        const args = parseToolInput("transcribeAudio", asrRequestSchema, { path: relative(cwd, source).replaceAll("\\", "/"), lang: options.lang });
         options.signal?.throwIfAborted();
         const result = await canvas.call({ name: "transcribeAudio", args }, options.signal);
         if (typeof result !== "string") throw new Error("语音识别返回了无效的文本");
@@ -200,21 +201,27 @@ export async function createAgentTools(cwd: string, canvas?: CanvasContext, ques
   const names = new Map<string, string>();
   const context = createAgentToolContext(cwd, {}, canvas, question);
   function appendTools(definitions: ToolDefinition[], prompt: string, label: string) {
+    const seen = new Set<string>();
     for (const tool of definitions) {
       if (!tool.name || typeof tool.execute !== "function") throw new Error(t`${label} 返回了无效的工具`);
-      const owner = names.get(tool.name);
+      const owner = names.get(tool.name) ?? (seen.has(tool.name) ? label : undefined);
       const duplicate = `${tool.name} ("${owner}", "${label}")`;
       if (owner) throw new Error(t`工具名称重复：${duplicate}`);
+      seen.add(tool.name);
+    }
+    for (const tool of definitions) {
       names.set(tool.name, label);
       tools.push(wrapToolArguments({ ...tool, promptGuidelines: [...(prompt ? [prompt] : []), ...(tool.promptGuidelines ?? [])] }));
     }
   }
-  // 第三方插件的原始异常（如 Invalid URL）不带来源，补上插件名称再抛出，便于用户定位后禁用或修复。
+  // 单插件加载隔离：单个插件异常或重名时记录告警并跳过，避免拖垮其余正常工具。
   async function appendPluginTools(label: string, load: () => Promise<{ definitions: ToolDefinition[]; prompt?: string }>) {
-    let result: { definitions: ToolDefinition[]; prompt?: string };
-    try { result = await load(); }
-    catch (error) { throw new Error(`${label}：${translateError(error)}`, { cause: error }); }
-    appendTools(result.definitions, result.prompt ?? "", label);
+    try {
+      const result = await load();
+      appendTools(result.definitions, result.prompt ?? "", label);
+    } catch (error) {
+      console.warn(`[agentTools] 跳过加载失败的工具插件 "${label}"：${translateError(error)}`);
+    }
   }
   const nodeServices = await listNodeServerTools();
   for (const item of nodeServices) {
@@ -226,7 +233,10 @@ export async function createAgentTools(cwd: string, canvas?: CanvasContext, ques
   for (const item of await listTools()) {
     if (nodeServices.some(node => node.name === item.name)) continue;
     if (!item.enabled) continue;
-    if (item.loadError) throw new Error(`${item.displayName}：${item.loadError}`);
+    if (item.loadError) {
+      console.warn(`[agentTools] 跳过存在加载错误的工具插件 "${item.displayName}"：${item.loadError}`);
+      continue;
+    }
     await appendPluginTools(item.displayName, async () => {
       const { plugin, metadata } = await loadTool(item.name);
       const config = validateToolConfig(plugin, item.config);
@@ -238,4 +248,4 @@ export async function createAgentTools(cwd: string, canvas?: CanvasContext, ques
   return tools;
 }
 
-export { sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments };
+export { formatZodError, parseToolInput, sanitizeToolArguments, unwrapToolArgumentsEnvelope, wrapToolArguments };

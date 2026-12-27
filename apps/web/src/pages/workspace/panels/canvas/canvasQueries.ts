@@ -1,4 +1,4 @@
-import { canvasSchemas, isNodeToolAllowed, type CanvasToolCall, type NodeToolPermissions } from "@wauleflow/tool-canvas/runtime";
+import { canvasSchemas, isCursorPlaceholder, isNodeToolAllowed, type CanvasToolCall, type NodeToolPermissions } from "@wauleflow/tool-canvas/runtime";
 import type { NodeToolsContext } from "@wauleflow/tools-scaffold/runtime";
 
 type CanvasNode = { id: string; type?: string; label?: unknown; position: { x: number; y: number }; selected?: boolean; data: Record<string, unknown> };
@@ -75,7 +75,9 @@ function projectValue(value: unknown, options: ValueOptions, path: string[] = []
     if (remaining < reserve || ++visited > 256) return omit(path, "budget");
     if (typeof value === "string") {
       const offset = options.textOffset;
-      const end = Math.min(value.length, offset + options.textLimit, offset + Math.floor((remaining - reserve) / 6));
+      const maxChars = Math.floor((remaining - reserve) / 6);
+      if (value.length > offset && maxChars <= 0) return omit(path, "budget");
+      const end = Math.min(value.length, offset + options.textLimit, offset + maxChars);
       const text = value.slice(offset, end);
       remaining -= jsonSize(text);
       if (offset > 0 || end < value.length) omit(path, "text", { total: value.length, ...(end < value.length ? { nextOffset: end } : {}) });
@@ -122,6 +124,28 @@ function projectValue(value: unknown, options: ValueOptions, path: string[] = []
   return { value: copy(value, path, 0), truncated };
 }
 
+function sortJsonKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortJsonKeys);
+  if (!value || typeof value !== "object") return value;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return Object.fromEntries(entries.map(([key, item]) => [key, sortJsonKeys(item)]));
+}
+
+function canonicalizeFilters(name: string, filters: Record<string, unknown>) {
+  const normalized: Record<string, unknown> = { ...filters };
+  if (name === "findCanvasNodes") {
+    if (normalized.selectedOnly === false) delete normalized.selectedOnly;
+    if (typeof normalized.query === "string") {
+      const trimmed = normalized.query.trim();
+      if (trimmed) normalized.query = trimmed;
+      else delete normalized.query;
+    }
+  }
+  return sortJsonKeys(normalized);
+}
+
 export function canvasNodeSummary(node: CanvasNode) {
   const label = typeof node.data.label === "string" ? node.data.label : typeof node.label === "string" ? node.label : node.id;
   return { id: node.id, type: node.type, label: label.slice(0, 512), ...(label.length > 512 ? { labelTruncated: true } : {}), selected: !!node.selected };
@@ -162,21 +186,29 @@ export function createCanvasQueries(source: {
       types: (args as { include?: string[] }).include?.includes("nodeTypes") ? source.nodeTypes() : [],
     } : undefined;
     const permissions = name === "getNodeTools" ? source.nodeToolPermissions() : undefined;
-    const digest = await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify([name, filters, metadata, permissions])));
+    const normalizedFilters = canonicalizeFilters(name, filters as Record<string, unknown>);
+    const digest = await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify([name, normalizedFilters, metadata, permissions])));
     signal.throwIfAborted();
     const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     const revision = name === "getCanvasEdges" ? source.edgeRevision() : name === "getNodeTools" ? `${source.nodeRevision()}:${source.nodeTools().version}` : source.nodeRevision();
     let offset = 0;
+    let cursorWarning: string | undefined;
     if (cursor) {
-      let page: unknown;
-      try { page = JSON.parse(cursor); } catch { page = null; }
-      if (!Array.isArray(page) || page.length !== 6 || !Number.isSafeInteger(page[4]) || page[4] < 0) {
-        throw new Error("分页游标无效。首次查询请省略 cursor；续页时请原样传入上次返回的 nextCursor。");
+      const trimmedCursor = cursor.trim();
+      if (!trimmedCursor || isCursorPlaceholder(trimmedCursor) || (!trimmedCursor.startsWith("[") && trimmedCursor.length <= 64)) {
+        cursorWarning = "已忽略无效占位 cursor，按首页返回；首次查询请省略 cursor，续页请原样传入 nextCursor。";
+      } else {
+        let page: unknown;
+        try { page = JSON.parse(trimmedCursor); } catch { page = null; }
+        if (!Array.isArray(page) || page.length !== 6 || !Number.isSafeInteger(page[4]) || page[4] < 0) {
+          const example = name === "getCanvasNodes" || name === "getNodeTools" ? "{ \"nodeIds\": [...] }" : "{}";
+          throw new Error(`分页游标无效。首次查询请省略 cursor（不要传 cursor 键，例如 ${example}）；续页时请原样传入上次返回的 nextCursor。`);
+        }
+        if (page[0] !== sessionId || page[1] !== canvasId || page[2] !== revision || page[3] !== key || page[5] !== name) {
+          throw new Error("画布或查询已变化，分页游标已失效。请省略 cursor 重新查询；续页时请原样传入上次返回的 nextCursor。");
+        }
+        offset = page[4];
       }
-      if (page[0] !== sessionId || page[1] !== canvasId || page[2] !== revision || page[3] !== key || page[5] !== name) {
-        throw new Error("画布或查询已变化，分页游标已失效。请省略 cursor 重新查询；续页时请原样传入上次返回的 nextCursor。");
-      }
-      offset = page[4];
     }
     const items: unknown[] = [];
     let bytes = 0;
@@ -191,7 +223,14 @@ export function createCanvasQueries(source: {
       return true;
     }
     function finish(field: string, hasMore: boolean, extra: Record<string, unknown> = {}) {
-      const result = { canvasId, ...(field ? { [field]: items } : {}), ...extra, hasMore, nextCursor: hasMore ? JSON.stringify([sessionId, canvasId, revision, key, offset, name]) : null };
+      const result = {
+        canvasId,
+        ...(field ? { [field]: items } : {}),
+        ...extra,
+        ...(cursorWarning ? { warning: cursorWarning } : {}),
+        hasMore,
+        nextCursor: hasMore ? JSON.stringify([sessionId, canvasId, revision, key, offset, name]) : null,
+      };
       if (jsonSize(result) > responseBytes) throw new Error("读取结果超过 64 KiB，请缩小查询范围");
       return result;
     }
@@ -224,7 +263,20 @@ export function createCanvasQueries(source: {
         const args = canvasSchemas.findCanvasNodes.parse(request.args);
         const nodes = source.nodes();
         const keyword = args.query?.trim().toLocaleLowerCase();
-        const types = args.types?.length ? new Set(args.types) : undefined;
+        let types: Set<string> | undefined;
+        if (args.types?.length) {
+          const knownTypes = new Set<string>([
+            ...source.nodeTypes().map(item => item.type),
+            ...nodes.map(node => node.type).filter((type): type is string => typeof type === "string" && !!type),
+          ]);
+          types = new Set(args.types.map(rawType => {
+            if (!knownTypes.has(rawType) && !rawType.startsWith("remote-") && rawType !== "canvasGroup") {
+              const remoteType = `remote-${rawType}`;
+              if (knownTypes.has(remoteType)) return remoteType;
+            }
+            return rawType;
+          }));
+        }
         const start = offset;
         // ACT: ID 读取复用原生索引；关键词检索按 2000 条分段扫描，频繁全图检索时再维护名称索引。
         while (offset < nodes.length && offset - start < scanLimit && items.length < args.limit) {
@@ -245,7 +297,7 @@ export function createCanvasQueries(source: {
           const node = findNode(ids[offset]!);
           const summary = canvasNodeSummary(node);
           const fields: Record<string, unknown> = {
-            label: typeof node.data.label === "string" ? node.data.label : node.label ?? node.id,
+            label: typeof node.data.label === "string" ? node.data.label : typeof node.label === "string" ? node.label : node.id,
             type: node.type, position: { x: node.position.x, y: node.position.y },
             ports: node.data.handles ?? [], outputs: node.data.outputs ?? {}, data: node.data,
           };
@@ -255,7 +307,12 @@ export function createCanvasQueries(source: {
             path = args.path;
             projected = fields;
             for (const part of path) {
-              if (!projected || typeof projected !== "object" || !Object.hasOwn(projected, part)) throw new Error(`节点 ${node.id} 不存在路径 ${path.join(".")}`);
+              if (!projected || typeof projected !== "object" || !Object.hasOwn(projected, part)) {
+                if (path[0] === "data" && path[1] === "ports") {
+                  throw new Error(`节点 ${node.id} 不存在路径 ${path.join(".")}；端口信息请改用 path: ["ports"] 或 ["data", "handles"]`);
+                }
+                throw new Error(`节点 ${node.id} 不存在路径 ${path.join(".")}`);
+              }
               projected = Reflect.get(projected, part);
             }
             if (args.textOffset > 0 && typeof projected !== "string") throw new Error("textOffset 仅用于字符串路径");

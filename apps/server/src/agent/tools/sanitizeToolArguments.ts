@@ -1,4 +1,5 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { z } from "zod";
 
 type JsonSchema = {
   type?: string | string[];
@@ -46,6 +47,9 @@ const envelopeNameKeys = ["name", "tool", "toolName", "tool_name"] as const;
 const envelopePayloadKeys = ["parameters", "arguments", "args", "input", "params"] as const;
 const envelopeTypeValues = new Set(["function", "tool", "tool_call", "toolCall"]);
 const wrappedPrepareArguments = new WeakSet<NonNullable<ToolDefinition["prepareArguments"]>>();
+// ACT: 严格 JSON Schema / 约束采样模型面对 minLength:1 / pattern / format / enum 的可选字段时，常填语义占位词或全零 UUID 表示留空。
+const semanticNullPlaceholderPattern = /^(?:null|undefined|none|nil|n\/a|-+|\/+)$/i;
+const zeroUuidPlaceholder = "00000000-0000-0000-0000-000000000000";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -210,7 +214,7 @@ function classifyLocalPlaceholder(value: unknown, kind: PlaceholderKind, schema:
   if (kind === "string" && typeof value === "string") {
     if ("const" in schema) return schema.const === value ? "accept" : "drop";
     if (Array.isArray(schema.enum)) return schema.enum.includes(value) ? "accept" : "drop";
-    if (typeof schema.minLength === "number" && schema.minLength >= 1 && value.length < schema.minLength) return "drop";
+    if (typeof schema.minLength === "number" && schema.minLength >= 1 && value.trim().length < schema.minLength) return "drop";
     if (typeof schema.pattern === "string") {
       const matched = matchesPattern(schema.pattern, value);
       if (matched === false) return "drop";
@@ -542,11 +546,82 @@ function classifyNonEmptyObjectPlaceholder(value: Record<string, unknown>, schem
   return combineUnionDecisions(rules.map(rule => classifyObjectRulePlaceholder(value, rule, root, depth)));
 }
 
+function classifyLocalSemanticStringPlaceholder(value: string, schema: JsonSchema): PlaceholderDecision {
+  const allowedTypes = getLocalAllowedTypes(schema);
+  if (allowedTypes !== undefined && !allowedTypes.has("string")) return "mismatch";
+  if ("const" in schema) return schema.const === value ? "accept" : "drop";
+  if (Array.isArray(schema.enum)) return schema.enum.includes(value) ? "accept" : "drop";
+  const trimmed = value.trim();
+  if (schema.format === "uuid" && trimmed.toLowerCase() === zeroUuidPlaceholder) return "drop";
+  if (semanticNullPlaceholderPattern.test(trimmed)) {
+    if (
+      (typeof schema.minLength === "number" && schema.minLength >= 1)
+      || typeof schema.pattern === "string"
+      || (typeof schema.format === "string" && schema.format.length > 0)
+    ) {
+      return "drop";
+    }
+  }
+  return "accept";
+}
+
+function classifySemanticStringPlaceholder(value: string, schema: JsonSchema, root: JsonSchema, visited: Set<string>): PlaceholderDecision {
+  const resolved = resolveSchema(schema, root, visited);
+  if (resolved.status === "cycle") return "mismatch";
+  if (resolved.status === "unresolved") return "accept";
+  const current = resolved.schema;
+  const nextVisited = resolved.visited;
+
+  const decisions: PlaceholderDecision[] = [];
+  if (Array.isArray(current.anyOf) && current.anyOf.length > 0) {
+    decisions.push(combineUnionDecisions(current.anyOf.map(branch => classifySemanticStringPlaceholder(value, branch, root, nextVisited))));
+  }
+  if (Array.isArray(current.oneOf) && current.oneOf.length > 0) {
+    decisions.push(combineUnionDecisions(current.oneOf.map(branch => classifySemanticStringPlaceholder(value, branch, root, nextVisited))));
+  }
+  if (Array.isArray(current.allOf) && current.allOf.length > 0) {
+    decisions.push(combineIntersectionDecisions(current.allOf.map(branch => classifySemanticStringPlaceholder(value, branch, root, nextVisited))));
+  }
+  if (hasLocalConstraints(current) || decisions.length === 0) {
+    decisions.push(classifyLocalSemanticStringPlaceholder(value, current));
+  }
+  return combineIntersectionDecisions(decisions);
+}
+
+function shouldDropCrossTypeOptionalPlaceholder(value: unknown, schema: JsonSchema, root: JsonSchema): boolean {
+  if (typeof value === "string") {
+    if (allowsType("string", schema, root, new Set())) return false;
+    const trimmed = value.trim();
+    if (trimmed === "" || semanticNullPlaceholderPattern.test(trimmed)) return true;
+    if (
+      trimmed === "0"
+      && allowsType("number", schema, root, new Set())
+      && classifyPlaceholder(0, "number", schema, root, new Set()) === "drop"
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (value === false) return !allowsType("boolean", schema, root, new Set());
+  if (value === 0) return !allowsType("number", schema, root, new Set()) && !allowsType("boolean", schema, root, new Set());
+  if (Array.isArray(value) && value.length === 0) return !allowsType("array", schema, root, new Set());
+  if (isPlainObject(value) && Object.keys(value).length === 0) return !allowsType("object", schema, root, new Set());
+  return false;
+}
+
 function shouldDropOptionalValue(value: unknown, schema: JsonSchema, root: JsonSchema, depth = 0): boolean {
   if (depth > maxDepth) return false;
+  if (value === undefined) return true;
   if (value === null) return !allowsNull(schema, root, new Set());
+  if (shouldDropCrossTypeOptionalPlaceholder(value, schema, root)) return true;
   const kind = getPlaceholderKind(value);
   if (kind) return classifyPlaceholder(value, kind, schema, root, new Set()) === "drop";
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (semanticNullPlaceholderPattern.test(trimmed) || trimmed.toLowerCase() === zeroUuidPlaceholder) {
+      return classifySemanticStringPlaceholder(value, schema, root, new Set()) === "drop";
+    }
+  }
   if (Array.isArray(value) && value.length > 0) {
     return classifyNonEmptyArrayPlaceholder(value, schema, root, new Set(), depth) === "drop";
   }
@@ -580,7 +655,41 @@ function sanitizeArray(value: unknown[], schema: JsonSchema, root: JsonSchema, d
   return changed ? next : value;
 }
 
-function sanitizeObjectWithRule(value: Record<string, unknown>, rule: ObjectRule, root: JsonSchema, depth: number): Record<string, unknown> {
+function collectSiblingProperties(activeRule: ObjectRule, allRules: ObjectRule[]): Map<string, JsonSchema[]> {
+  const siblings = new Map<string, JsonSchema[]>();
+  for (const rule of allRules) {
+    if (rule === activeRule) continue;
+    for (const [key, schemas] of rule.properties) {
+      if (activeRule.properties.has(key)) continue;
+      const existing = siblings.get(key);
+      if (existing) existing.push(...schemas);
+      else siblings.set(key, [...schemas]);
+    }
+  }
+  return siblings;
+}
+
+function isSiblingPlaceholderValue(value: unknown, siblingSchemas: JsonSchema[], root: JsonSchema, depth: number): boolean {
+  if (value === undefined || value === null || value === false || value === 0) return true;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed === "" || semanticNullPlaceholderPattern.test(trimmed) || trimmed.toLowerCase() === zeroUuidPlaceholder;
+  }
+  if (Array.isArray(value) && value.length === 0) return true;
+  if (isPlainObject(value) && Object.keys(value).length === 0) return true;
+  return siblingSchemas.some(siblingSchema =>
+    shouldDropOptionalValue(value, siblingSchema, root, depth + 1)
+    || isCompanionPlaceholder(value, siblingSchema, root, depth + 1),
+  );
+}
+
+function sanitizeObjectWithRule(
+  value: Record<string, unknown>,
+  rule: ObjectRule,
+  root: JsonSchema,
+  depth: number,
+  siblingProperties?: Map<string, JsonSchema[]>,
+): Record<string, unknown> {
   const additionalSchemas = rule.additionalProperties.filter(isSchemaObject);
   const additionalSchema = additionalSchemas.length > 0 ? combineSchemas(additionalSchemas) : undefined;
   let changed = false;
@@ -602,6 +711,11 @@ function sanitizeObjectWithRule(value: Record<string, unknown>, rule: ObjectRule
       }
       if (sanitizedValue !== rawValue) changed = true;
       next[key] = sanitizedValue;
+      continue;
+    }
+    const siblingSchemas = siblingProperties?.get(key);
+    if (siblingSchemas && siblingSchemas.length > 0 && isSiblingPlaceholderValue(rawValue, siblingSchemas, root, depth)) {
+      changed = true;
       continue;
     }
     if (additionalSchema) {
@@ -640,14 +754,41 @@ function sanitizeObjectWithMultipleRules(value: Record<string, unknown>, rules: 
 }
 
 function sanitizeObject(value: Record<string, unknown>, schema: JsonSchema, root: JsonSchema, depth: number): Record<string, unknown> {
-  const rules = selectObjectRules(value, collectObjectRules(schema, root, new Set()), root);
+  const allRules = collectObjectRules(schema, root, new Set());
+  const rules = selectObjectRules(value, allRules, root);
   if (rules.length === 0) return value;
-  if (rules.length === 1) return sanitizeObjectWithRule(value, rules[0]!, root, depth);
+  if (rules.length === 1) {
+    const siblingProperties = allRules.length > 1 ? collectSiblingProperties(rules[0]!, allRules) : undefined;
+    return sanitizeObjectWithRule(value, rules[0]!, root, depth, siblingProperties);
+  }
   return sanitizeObjectWithMultipleRules(value, rules, root, depth);
+}
+
+function parseJsonContainer(value: string, expected: "object" | "array"): unknown {
+  const trimmed = value.trim();
+  if (expected === "object" && (!trimmed.startsWith("{") || !trimmed.endsWith("}"))) return undefined;
+  if (expected === "array" && (!trimmed.startsWith("[") || !trimmed.endsWith("]"))) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (expected === "object") return isPlainObject(parsed) ? parsed : undefined;
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function sanitizeValue(value: unknown, schema: JsonSchema, root: JsonSchema, depth: number): unknown {
   if (depth > maxDepth) return value;
+  if (typeof value === "string" && !allowsType("string", schema, root, new Set())) {
+    if (allowsType("object", schema, root, new Set())) {
+      const parsedObject = parseJsonContainer(value, "object");
+      if (parsedObject !== undefined) return sanitizeObject(parsedObject as Record<string, unknown>, schema, root, depth);
+    }
+    if (allowsType("array", schema, root, new Set())) {
+      const parsedArray = parseJsonContainer(value, "array");
+      if (parsedArray !== undefined) return sanitizeArray(parsedArray as unknown[], schema, root, depth);
+    }
+  }
   if (Array.isArray(value)) return sanitizeArray(value, schema, root, depth);
   if (isPlainObject(value)) return sanitizeObject(value, schema, root, depth);
   return value;
@@ -757,6 +898,14 @@ function unwrapSingleEnvelopeStep(
 export function unwrapToolArgumentsEnvelope(args: unknown, toolName?: string, schema?: unknown): unknown {
   const schemaObject = isSchemaObject(schema) ? schema : undefined;
   let initial: unknown = args;
+  const expectsObject = !schemaObject || (
+    allowsType("object", schemaObject, schemaObject, new Set())
+    && !allowsType("string", schemaObject, schemaObject, new Set())
+    && !allowsNull(schemaObject, schemaObject, new Set())
+  );
+  if ((initial === null || initial === undefined || (typeof initial === "string" && initial.trim() === "")) && expectsObject) {
+    return {};
+  }
   if (typeof initial === "string" && (!schemaObject || allowsType("object", schemaObject, schemaObject, new Set()))) {
     const parsed = parseJsonObject(initial);
     if (parsed) initial = parsed;
@@ -770,6 +919,42 @@ export function unwrapToolArgumentsEnvelope(args: unknown, toolName?: string, sc
     current = next;
   }
   return current;
+}
+
+export function formatZodError(error: z.ZodError, toolName?: string): string {
+  const issues = error.issues.slice(0, 6).map(issue => {
+    const path = issue.path.length ? issue.path.join(".") : "参数";
+    switch (issue.code) {
+      case "custom":
+        return path === "参数" ? issue.message : `${path}：${issue.message}`;
+      case "unrecognized_keys":
+        return `${path}包含不支持的字段：${issue.keys.join("、")}`;
+      case "invalid_type":
+        return `${path}类型无效，应为 ${issue.expected}`;
+      case "invalid_value":
+        return `${path}只能取 ${issue.values.map(value => JSON.stringify(value)).join(" / ")}`;
+      case "too_small":
+        if (issue.origin === "string") return issue.minimum === 1 ? `${path}不能为空` : `${path}至少需要 ${issue.minimum} 个字符`;
+        if (issue.origin === "array" || issue.origin === "set") return `${path}至少需要 ${issue.minimum} 项`;
+        return `${path}不能小于 ${issue.minimum}`;
+      case "too_big":
+        if (issue.origin === "string") return `${path}最多 ${issue.maximum} 个字符`;
+        if (issue.origin === "array" || issue.origin === "set") return `${path}最多 ${issue.maximum} 项`;
+        return `${path}不能超过 ${issue.maximum}`;
+      case "invalid_format":
+        return `${path}格式无效（${issue.message}）`;
+      default:
+        return `${path}：${issue.message}`;
+    }
+  });
+  const prefix = toolName ? `${toolName} 参数不符合要求` : "参数不符合要求";
+  return `${prefix}：${issues.join("；")}${error.issues.length > 6 ? "等" : ""}`;
+}
+
+export function parseToolInput<Schema extends z.ZodType>(toolName: string, schema: Schema, input: unknown): z.output<Schema> {
+  const parsed = schema.safeParse(input);
+  if (parsed.success) return parsed.data;
+  throw new Error(formatZodError(parsed.error, toolName));
 }
 
 export function sanitizeToolArguments(args: unknown, schema: unknown): unknown {

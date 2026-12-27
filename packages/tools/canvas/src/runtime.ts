@@ -53,9 +53,9 @@ const position = z.strictObject({ x: z.number().finite(), y: z.number().finite()
 const nodeLabel = z.string().trim().min(1).max(200);
 const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/, "颜色需使用 #RRGGBB 格式");
 const nodeToolName = z.templateLiteral(["node:", z.string().regex(/^[a-z][a-zA-Z0-9]{0,63}$/)]);
-const canvasId = nodeId.optional().describe("目标画布的工作区相对路径，例如画布1.json。指定后操作该画布，不切换界面；省略时使用本轮绑定的画布。");
-const cursor = z.string().min(1).max(4096).optional()
-  .describe("首次查询请省略 cursor。续页时保持其他参数不变，将上一次返回的 nextCursor 原样传入 cursor。");
+const canvasId = nodeId.optional().describe("目标画布的工作区相对路径，例如画布1.json。指定后操作该画布，不切换界面；省略时使用本轮绑定的画布，勿传 null/none/current 等占位值。");
+const cursor = z.string().max(4096).optional()
+  .describe("首次查询请省略 cursor，不要传 null、\"null\"、\"none\"、\"0\"、\"\" 等占位值。续页时保持其他参数不变，将上一次返回的 nextCursor 原样传入 cursor。");
 const nodeIds = z.array(nodeId).min(1).max(20);
 const batchNodeIds = z.array(nodeId).min(1).max(64);
 const batchNodeRefIds = z.array(nodeRefId).min(1).max(64);
@@ -132,8 +132,42 @@ const batchStepAllowedKeys = new Map<string, Set<string>>(
   batchStepSchema.options.map(option => [option.shape.op.value, new Set(Object.keys(option.shape))]),
 );
 
+const cursorPlaceholderWords = new Set([
+  "null", "none", "undefined", "nil", "0", "false", "-", "/", "n/a", "na", "start", "first", "initial", "empty", "[]", "{}",
+]);
+const canvasIdPlaceholderWords = new Set([
+  "null", "none", "undefined", "current", "default", "active",
+]);
+const bareNodeToolNamePattern = /^[a-z][a-zA-Z0-9]{0,63}$/;
+
 function isBlank(value: unknown) {
   return value === null || (typeof value === "string" && !value.trim());
+}
+
+function isPlainEmptyObject(value: unknown) {
+  return !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value as Record<string, unknown>).length === 0;
+}
+
+export function isCursorPlaceholder(value: unknown): boolean {
+  if (value === undefined || value === null || value === 0 || value === false) return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (isPlainEmptyObject(value)) return true;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return !trimmed || cursorPlaceholderWords.has(trimmed.toLowerCase());
+  }
+  return false;
+}
+
+function isCanvasIdPlaceholder(value: unknown): boolean {
+  if (value === undefined || value === null || value === 0 || value === false) return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (isPlainEmptyObject(value)) return true;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return !trimmed || canvasIdPlaceholderWords.has(trimmed.toLowerCase());
+  }
+  return false;
 }
 
 function isEmptyPlaceholder(value: unknown) {
@@ -151,16 +185,153 @@ function deleteIfBlank(target: Record<string, unknown>, keys: readonly string[])
 
 function deleteIfZeroOrBlank(target: Record<string, unknown>, keys: readonly string[]) {
   for (const key of keys) {
-    if (key in target && (target[key] === 0 || isBlank(target[key]))) delete target[key];
+    if (!(key in target)) continue;
+    const value = target[key];
+    if (value === 0 || value === false || isBlank(value) || (typeof value === "string" && value.trim() === "0")) delete target[key];
   }
 }
 
-function deleteIfEmptyArrayOrBlank(target: Record<string, unknown>, keys: readonly string[]) {
-  for (const key of keys) {
-    if (!(key in target)) continue;
-    const value = target[key];
-    if (isBlank(value) || (Array.isArray(value) && value.length === 0)) delete target[key];
+function cleanOptionalCanvasId(target: Record<string, unknown>) {
+  if (!("canvasId" in target)) return;
+  const value = target.canvasId;
+  if (isCanvasIdPlaceholder(value)) {
+    delete target.canvasId;
+  } else if (typeof value === "string") {
+    target.canvasId = value.trim();
   }
+}
+
+function cleanOptionalCursor(target: Record<string, unknown>) {
+  if (!("cursor" in target)) return;
+  const value = target.cursor;
+  if (isCursorPlaceholder(value)) {
+    delete target.cursor;
+  } else if (typeof value === "string") {
+    target.cursor = value.trim();
+  }
+}
+
+function normalizePositiveLimit(target: Record<string, unknown>, key: string, max: number) {
+  if (!(key in target)) return;
+  deleteIfZeroOrBlank(target, [key]);
+  if (!(key in target)) return;
+  const raw = target[key];
+  const parsed = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : undefined;
+  if (parsed !== undefined && Number.isInteger(parsed) && parsed >= 1) {
+    target[key] = Math.min(parsed, max);
+  }
+}
+
+function normalizeNodeToolNameValue(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (bareNodeToolNamePattern.test(trimmed)) return `node:${trimmed}`;
+  return trimmed;
+}
+
+function normalizeNodeToolArgsValue(value: unknown): unknown {
+  if (value === null || value === undefined) return {};
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return {};
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      } catch { /* 非法 JSON 字符串留给校验报错 */ }
+    }
+  }
+  return value;
+}
+
+function normalizeStringArrayField(
+  target: Record<string, unknown>,
+  key: string,
+  options: { dedupe?: boolean; deleteIfEmpty?: boolean; mapItem?: (item: unknown) => unknown } = {},
+) {
+  if (!(key in target)) return;
+  const raw = target[key];
+  if (raw === undefined || raw === null || raw === false || raw === 0) {
+    if (options.deleteIfEmpty) delete target[key];
+    return;
+  }
+  let list: unknown[];
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    list = trimmed ? [trimmed] : [];
+  } else if (Array.isArray(raw)) {
+    list = raw;
+  } else {
+    return;
+  }
+  const seen = new Set<string>();
+  const cleaned: unknown[] = [];
+  for (const entry of list) {
+    if (entry === null || entry === undefined) continue;
+    let item: unknown = typeof entry === "string" ? entry.trim() : entry;
+    if (typeof item === "string" && !item) continue;
+    if (options.mapItem) item = options.mapItem(item);
+    if (typeof item === "string") {
+      if (!item) continue;
+      if (options.dedupe) {
+        if (seen.has(item)) continue;
+        seen.add(item);
+      }
+    }
+    cleaned.push(item);
+  }
+  if (!cleaned.length && options.deleteIfEmpty) {
+    delete target[key];
+  } else {
+    target[key] = cleaned;
+  }
+}
+
+function normalizePathField(target: Record<string, unknown>) {
+  if (!("path" in target)) return;
+  const raw = target.path;
+  if (raw === undefined || raw === null || raw === false || raw === 0) {
+    delete target.path;
+    return;
+  }
+  if (typeof raw === "string") {
+    const parts = raw.trim().split(".").map(part => part.trim()).filter(Boolean);
+    if (parts.length) target.path = parts;
+    else delete target.path;
+    return;
+  }
+  if (Array.isArray(raw)) {
+    const parts: unknown[] = [];
+    for (const entry of raw) {
+      if (entry === null || entry === undefined) continue;
+      if (typeof entry === "string") {
+        const trimmed = entry.trim();
+        if (trimmed) parts.push(trimmed);
+      } else {
+        parts.push(entry);
+      }
+    }
+    if (parts.length) target.path = parts;
+    else delete target.path;
+  }
+}
+
+function normalizeRenamesArray(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map(item => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const record = item as Record<string, unknown>;
+    if (typeof record.label === "string") return { ...record, label: record.label.trim() };
+    return item;
+  });
+}
+
+export function formatCanvasZodError(error: z.ZodError): string {
+  const details = error.issues.slice(0, 6).map(issue => {
+    const path = issue.path.length ? `${issue.path.join(".")}：` : "";
+    return `${path}${issue.message}`;
+  }).join("；");
+  return details ? `参数校验失败：${details}` : "参数校验失败";
 }
 
 function prepareBatchStep(step: unknown): unknown {
@@ -175,11 +346,19 @@ function prepareBatchStep(step: unknown): unknown {
   }
   if (op === "addNode") {
     deleteIfBlank(record, ["alias", "label"]);
+  } else if (op === "renameNodes") {
+    record.renames = normalizeRenamesArray(record.renames);
+  } else if (op === "deleteNodes" || op === "arrangeNodes") {
+    normalizeStringArrayField(record, "nodeIds", { dedupe: true });
+  } else if (op === "ungroupNodes") {
+    normalizeStringArrayField(record, "groupIds", { dedupe: true });
   } else if (op === "groupNodes") {
+    normalizeStringArrayField(record, "nodeIds", { dedupe: true });
     deleteIfBlank(record, ["alias", "label", "color"]);
     deleteIfZeroOrBlank(record, ["opacity"]);
   } else if (op === "nodeTools") {
-    if (record.args === null || record.args === undefined) record.args = {};
+    if ("name" in record) record.name = normalizeNodeToolNameValue(record.name);
+    record.args = normalizeNodeToolArgsValue(record.args);
   }
   return record;
 }
@@ -201,10 +380,10 @@ export const canvasSchemas = {
   }),
   getCanvasNodes: z.strictObject({
     canvasId,
-    nodeIds: nodeIds.refine(value => new Set(value).size === value.length, "nodeIds 不能重复，请先去重"),
+    nodeIds,
     fields: z.array(z.enum(["label", "type", "position", "ports", "data", "outputs"])).max(6).default(["label", "type", "position"]),
     dataKeys: z.array(nodeId).min(1).max(20).optional(),
-    path: z.array(z.string().max(256)).min(1).max(64)
+    path: z.array(z.string().min(1).max(256)).min(1).max(64)
       .refine(value => ["label", "type", "position", "ports", "data", "outputs"].includes(value[0]!), "path 必须从节点投影字段开始")
       .refine(value => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 2048, "path 的 JSON UTF-8 长度不能超过 2048 字节").optional(),
     valueOffset: z.number().int().min(0).default(0),
@@ -222,7 +401,7 @@ export const canvasSchemas = {
   }),
   getNodeTools: z.strictObject({
     canvasId,
-    nodeIds: nodeIds.refine(value => new Set(value).size === value.length, "nodeIds 不能重复，请先去重"),
+    nodeIds,
     names: z.array(nodeId).min(1).max(20).optional(),
     cursor,
     limit: z.number().int().min(1).max(100).default(50),
@@ -322,81 +501,134 @@ export function prepareCanvasArguments(name: CanvasOperationName, input: unknown
   const args = { ...(input as Record<string, unknown>) };
   switch (name) {
     case "getCanvas":
-      deleteIfBlank(args, ["canvasId", "cursor"]);
-      deleteIfEmptyArrayOrBlank(args, ["include"]);
-      deleteIfZeroOrBlank(args, ["limit"]);
+      cleanOptionalCanvasId(args);
+      cleanOptionalCursor(args);
+      normalizeStringArrayField(args, "include", { dedupe: true, deleteIfEmpty: true });
+      normalizePositiveLimit(args, "limit", 100);
       break;
     case "findCanvasNodes":
-      deleteIfBlank(args, ["canvasId", "query", "cursor", "selectedOnly"]);
-      deleteIfEmptyArrayOrBlank(args, ["types"]);
-      deleteIfZeroOrBlank(args, ["limit"]);
+      cleanOptionalCanvasId(args);
+      cleanOptionalCursor(args);
+      deleteIfZeroOrBlank(args, ["query"]);
+      deleteIfBlank(args, ["selectedOnly"]);
+      normalizeStringArrayField(args, "types", { dedupe: true, deleteIfEmpty: true });
+      normalizePositiveLimit(args, "limit", 100);
       break;
     case "getCanvasNodes":
-      deleteIfBlank(args, ["canvasId", "cursor", "valueOffset", "textOffset"]);
-      deleteIfEmptyArrayOrBlank(args, ["fields", "dataKeys", "path"]);
-      deleteIfZeroOrBlank(args, ["valueLimit", "textLimit"]);
+      cleanOptionalCanvasId(args);
+      cleanOptionalCursor(args);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true });
+      normalizeStringArrayField(args, "fields", { dedupe: true, deleteIfEmpty: true });
+      normalizeStringArrayField(args, "dataKeys", { dedupe: true, deleteIfEmpty: true });
+      normalizePathField(args);
+      if (Array.isArray(args.dataKeys) && args.dataKeys.length > 0 && !("path" in args)) {
+        if (!("fields" in args)) {
+          args.fields = ["label", "type", "position", "data"];
+        } else if (Array.isArray(args.fields) && !args.fields.includes("data")) {
+          args.fields = [...args.fields, "data"];
+        }
+      }
+      if ("valueOffset" in args && (args.valueOffset === false || isBlank(args.valueOffset))) delete args.valueOffset;
+      if ("textOffset" in args && (args.textOffset === false || isBlank(args.textOffset))) delete args.textOffset;
+      normalizePositiveLimit(args, "valueLimit", 100);
+      normalizePositiveLimit(args, "textLimit", 4000);
       break;
     case "getCanvasEdges":
-      deleteIfBlank(args, ["canvasId", "direction", "cursor"]);
-      deleteIfEmptyArrayOrBlank(args, ["nodeIds"]);
-      deleteIfZeroOrBlank(args, ["limit"]);
+      cleanOptionalCanvasId(args);
+      cleanOptionalCursor(args);
+      deleteIfZeroOrBlank(args, ["direction"]);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true, deleteIfEmpty: true });
+      normalizePositiveLimit(args, "limit", 200);
       break;
     case "getNodeTools":
-      deleteIfBlank(args, ["canvasId", "cursor"]);
-      deleteIfEmptyArrayOrBlank(args, ["names"]);
-      deleteIfZeroOrBlank(args, ["limit"]);
+      cleanOptionalCanvasId(args);
+      cleanOptionalCursor(args);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true });
+      normalizeStringArrayField(args, "names", { dedupe: true, deleteIfEmpty: true, mapItem: normalizeNodeToolNameValue });
+      normalizePositiveLimit(args, "limit", 100);
       break;
     case "addCanvas":
-      deleteIfBlank(args, ["name"]);
+      deleteIfZeroOrBlank(args, ["name"]);
       break;
     case "switchCanvas":
+      if (typeof args.canvasId === "string") args.canvasId = args.canvasId.trim();
       break;
     case "renameCanvas":
-    case "deleteNodes":
     case "moveNodes":
-    case "renameNodes":
     case "connectNodes":
     case "deleteEdges":
-    case "selectNodes":
     case "arrangeCanvas":
-    case "ungroupNodes":
-    case "arrangeNodes":
     case "resizeNodes":
     case "canvasHistory":
-      deleteIfBlank(args, ["canvasId"]);
+      cleanOptionalCanvasId(args);
+      break;
+    case "deleteNodes":
+    case "arrangeNodes":
+      cleanOptionalCanvasId(args);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true });
+      break;
+    case "renameNodes":
+      cleanOptionalCanvasId(args);
+      args.renames = normalizeRenamesArray(args.renames);
+      break;
+    case "selectNodes":
+      cleanOptionalCanvasId(args);
+      if (args.nodeIds === null || args.nodeIds === undefined || args.nodeIds === false || args.nodeIds === 0) {
+        args.nodeIds = [];
+      } else {
+        normalizeStringArrayField(args, "nodeIds", { dedupe: true });
+      }
+      break;
+    case "ungroupNodes":
+      cleanOptionalCanvasId(args);
+      normalizeStringArrayField(args, "groupIds", { dedupe: true });
       break;
     case "addNode":
+      cleanOptionalCanvasId(args);
+      deleteIfBlank(args, ["label"]);
+      break;
     case "mergeGroups":
-      deleteIfBlank(args, ["canvasId", "label"]);
+      cleanOptionalCanvasId(args);
+      normalizeStringArrayField(args, "groupIds", { dedupe: true });
+      deleteIfBlank(args, ["label"]);
       break;
     case "fitCanvas":
-      deleteIfBlank(args, ["canvasId"]);
-      deleteIfEmptyArrayOrBlank(args, ["nodeIds"]);
+      cleanOptionalCanvasId(args);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true, deleteIfEmpty: true });
       break;
     case "nodeTools":
-      deleteIfBlank(args, ["canvasId"]);
-      if (args.args === null || args.args === undefined) args.args = {};
+      cleanOptionalCanvasId(args);
+      if ("name" in args) args.name = normalizeNodeToolNameValue(args.name);
+      args.args = normalizeNodeToolArgsValue(args.args);
       break;
     case "batchCanvas":
-      deleteIfBlank(args, ["canvasId", "fitView"]);
+      cleanOptionalCanvasId(args);
+      deleteIfBlank(args, ["fitView"]);
       if (Array.isArray(args.steps)) args.steps = args.steps.map(prepareBatchStep);
       break;
     case "duplicateNodes":
-      deleteIfBlank(args, ["canvasId", "withEdges", "offset"]);
+      cleanOptionalCanvasId(args);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true });
+      deleteIfBlank(args, ["withEdges", "offset"]);
       break;
     case "groupNodes":
-      deleteIfBlank(args, ["canvasId", "label", "color"]);
+      cleanOptionalCanvasId(args);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true });
+      deleteIfBlank(args, ["label", "color"]);
       deleteIfZeroOrBlank(args, ["opacity"]);
       break;
     case "setGroupStyle":
-      deleteIfBlank(args, ["canvasId", "label", "color"]);
+      cleanOptionalCanvasId(args);
+      deleteIfBlank(args, ["label", "color"]);
       deleteIfZeroOrBlank(args, ["opacity", "width", "height"]);
       break;
     case "saveNodesToAssets":
-      deleteIfBlank(args, ["canvasId", "folder"]);
+      cleanOptionalCanvasId(args);
+      normalizeStringArrayField(args, "nodeIds", { dedupe: true });
+      deleteIfBlank(args, ["folder"]);
       break;
     case "importToCanvas":
-      deleteIfBlank(args, ["canvasId"]);
+      cleanOptionalCanvasId(args);
       if (Array.isArray(args.items)) {
         args.items = args.items.map(item => {
           if (!item || typeof item !== "object" || Array.isArray(item)) return item;

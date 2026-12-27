@@ -52,6 +52,10 @@ const fiveTierWithNoneEfforts: ReasoningEfforts = {
   max: "max",
 };
 
+const openaiResponsesCompat: OpenAIResponsesCompat = {
+  supportsStrictMode: true,
+};
+
 const claudeAdaptiveCompat: AnthropicMessagesCompat = {
   forceAdaptiveThinking: true,
   supportsMidConvoEffort: false,
@@ -129,7 +133,7 @@ function parseNormalizedModel(modelId: string) {
   };
 }
 
-function resolveGpt6Plus(normalized: string): ResolvedModelReasoning | undefined {
+function resolveGpt6Plus(normalized: string, protocol: string): ResolvedModelReasoning | undefined {
   const match = normalized.match(/^gpt-(\d+)(?:[.-](\d+))?(?:-(.+))?$/);
   if (!match) return undefined;
   const major = Number(match[1]);
@@ -142,7 +146,10 @@ function resolveGpt6Plus(normalized: string): ResolvedModelReasoning | undefined
   const supportsOff = (major === 6 && minor === 0 && /^(?:sol|luna)(?:-|$)/.test(rest))
     || (major === 6 && minor === 1 && /^terra(?:-|$)/.test(rest))
     || /(?:^|-)(?:luna|terra|mini|nano)(?:-|$)/.test(rest);
-  return { efforts: supportsOff ? fiveTierWithNoneEfforts : fiveTierEfforts };
+  return {
+    efforts: supportsOff ? fiveTierWithNoneEfforts : fiveTierEfforts,
+    ...(protocol === "openai-responses" ? { compat: openaiResponsesCompat } : {}),
+  };
 }
 
 function resolveClaude5Plus(normalized: string, protocol: string): ResolvedModelReasoning | undefined {
@@ -230,7 +237,7 @@ function resolveDeepSeek4Plus(normalized: string, protocol: string): ResolvedMod
 // ACT: 五大最新模型系列与同代版本前向规则；未命中时返回 undefined 交给内置模型表兜底。
 export function resolveLatestModelReasoning(modelId: string, protocol: string): ResolvedModelReasoning | undefined {
   const { normalized, lockedTier, explicitNoThinking } = parseNormalizedModel(modelId);
-  const resolved = resolveGpt6Plus(normalized)
+  const resolved = resolveGpt6Plus(normalized, protocol)
     ?? resolveClaude5Plus(normalized, protocol)
     ?? resolveGemini4Plus(normalized)
     ?? resolveGlm52Plus(normalized, protocol)
