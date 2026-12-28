@@ -10,6 +10,7 @@ export default Router().put("/", validateFields({ name: z.string().min(1).max(10
   const release = u.workspaceFile.lockWorkspaceFiles([u.skillFile.directory()]);
   try {
     await u.skillFile.setEnabled(name, enabled);
+    u.mcpRuntime.notifyMcpResourcesChanged();
     res.json(success({ name, enabled }));
   } finally { release(); }
 });

@@ -21,6 +21,7 @@ export default router.put("/", validateFields({
       if ((err as NodeJS.ErrnoException).code === "EEXIST") return res.status(409).json(error("已存在同名文件或目录", null, 409));
       throw err;
     }
+    u.mcpRuntime.notifyMcpResourcesChanged();
     res.json(success(null, "文件已移动"));
   } finally { release(); }
 });

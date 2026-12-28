@@ -28,6 +28,8 @@ export type McpOptions = {
   authorize(request: Request): boolean | Promise<boolean>;
   runInRequest?<T>(request: Request, operation: () => T): T;
   onSessionClose?(sessionId: string): void | Promise<void>;
+  instructions?: string | (() => string | Promise<string>);
+  getInstructions?(): string | Promise<string>;
   translate?(message: string | MessageDescriptor): string;
   translateError?(error: unknown): string;
   resources?: {
@@ -35,6 +37,9 @@ export type McpOptions = {
     read(uri: string, signal: AbortSignal): Promise<ReadResourceResult>;
   };
 };
+
+const defaultBaseInstructions = "先调用 getAppState 获取连接和工作区；调用 listModels 查询云端文本与媒体模型；从 tools/list 读取当前工具参数。业务工具使用 {target: {connectionId, directory, canvasId}, args: {...}}。画布与节点必须使用实时工具（多步优先 batchCanvas），禁止直接修改画布 JSON。支持直接媒体生成（generateMedia/getMediaPrice/mediaTask/transcribeAudio）、本地 AI 媒体处理（processLocalMedia）、Kiln 3D 建模（kilnPrepare/kilnTool/kilnExport）与按需应用管理/协作操作（listAppOperations/appOperation）。";
+const defaultResourcesInstructions = "通过 resources/list 发现使用指南、全局技能及个性化文档，再以返回的 URI 调用 resources/read 读取最新内容。";
 
 function formatIssuePath(path?: readonly (PropertyKey | { readonly key: PropertyKey })[]) {
   if (!path?.length) return "";
@@ -61,12 +66,29 @@ export function createMcpRouter(options: McpOptions) {
   const translateMessage = options.translate ?? ((message: string | MessageDescriptor) => translate(message, undefined,
     detectLocale([Intl.DateTimeFormat().resolvedOptions().locale])));
   const translateError = options.translateError ?? ((error: unknown) => translateMessage(error instanceof Error ? error.message : String(error)));
-  const createServer = (getSessionId: () => string | undefined, registerCleanup: (cleanup: () => void | Promise<void>) => void) => {
+  const resolveInstructions = async () => {
+    const fallback = defaultBaseInstructions + (options.resources ? defaultResourcesInstructions : "");
+    try {
+      if (options.getInstructions) {
+        const dynamic = await options.getInstructions();
+        if (typeof dynamic === "string" && dynamic.trim()) return dynamic;
+      } else if (typeof options.instructions === "function") {
+        const dynamic = await options.instructions();
+        if (typeof dynamic === "string" && dynamic.trim()) return dynamic;
+      } else if (typeof options.instructions === "string" && options.instructions.trim()) {
+        return options.instructions;
+      }
+    } catch (error) {
+      console.warn("动态生成 MCP instructions 失败，已回退默认说明：", error);
+    }
+    return fallback;
+  };
+  const createServer = async (getSessionId: () => string | undefined, registerCleanup: (cleanup: () => void | Promise<void>) => void) => {
     const resources = options.resources;
+    const instructions = await resolveInstructions();
     const server = new McpServer({ name: "wauleflow", version: "0.0.0" }, {
-      capabilities: { tools: { listChanged: false }, ...(resources ? { resources: { subscribe: false, listChanged: false } } : {}) },
-      instructions: "先调用 getAppState 获取连接和工作区；调用 listModels 查询云端文本与媒体模型；从 tools/list 读取当前工具参数。业务工具使用 {target: {connectionId, directory, canvasId}, args: {...}}。画布与节点必须使用实时工具（多步优先 batchCanvas），禁止直接修改画布 JSON。支持直接媒体生成（generateMedia/getMediaPrice/mediaTask/transcribeAudio）、本地 AI 媒体处理（processLocalMedia）、Kiln 3D 建模（kilnPrepare/kilnTool/kilnExport）与按需应用管理/协作操作（listAppOperations/appOperation）。"
-        + (resources ? "通过 resources/list 发现使用指南、全局技能及个性化文档，再以返回的 URI 调用 resources/read 读取最新内容。" : ""),
+      capabilities: { tools: { listChanged: false }, ...(resources ? { resources: { subscribe: false, listChanged: true } } : {}) },
+      instructions,
     });
     if (resources) {
       server.server.setRequestHandler("resources/list", async (_request, context) => ({ resources: await resources.list(context.mcpReq.signal) }));
@@ -109,7 +131,7 @@ export function createMcpRouter(options: McpOptions) {
     return server;
   };
   // ACT: 使用支持取消通知的 Streamable HTTP 会话；单进程宿主不持久化 MCP 会话。
-  const sessions = new Map<string, { transport: NodeStreamableHTTPServerTransport; cleanup: () => Promise<void> }>();
+  const sessions = new Map<string, { server: McpServer; transport: NodeStreamableHTTPServerTransport; cleanup: () => Promise<void> }>();
   const router = Router();
   router.use((request, response) => (options.runInRequest ?? ((_request, operation) => operation()))(request, async () => {
     try {
@@ -137,18 +159,19 @@ export function createMcpRouter(options: McpOptions) {
             if (item.status === "rejected") console.error("清理 MCP 会话资源失败：", item.reason);
           }
         };
+        const server = await createServer(() => initializedId ?? transport?.sessionId, fn => {
+          if (cleaned) void Promise.resolve().then(fn).catch(error => console.error("清理 MCP 会话资源失败：", error));
+          else sessionCleanups.add(fn);
+        });
         transport = new NodeStreamableHTTPServerTransport({
           sessionIdGenerator: randomUUID,
           onsessioninitialized: id => {
             initializedId = id;
-            sessions.set(id, { transport: transport!, cleanup: runCleanup });
+            sessions.set(id, { server, transport: transport!, cleanup: runCleanup });
           },
         });
         transport.onclose = () => { void runCleanup(); };
-        await createServer(() => initializedId ?? transport?.sessionId, fn => {
-          if (cleaned) void Promise.resolve().then(fn).catch(error => console.error("清理 MCP 会话资源失败：", error));
-          else sessionCleanups.add(fn);
-        }).connect(transport);
+        await server.connect(transport);
       }
       if (!transport) {
         response.status(sessionId ? 404 : 400).json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: translateMessage("MCP 会话不存在，请重新连接") } });
@@ -164,10 +187,18 @@ export function createMcpRouter(options: McpOptions) {
       response.status(500).json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: translateError(error) } });
     }
   }));
-  return Object.assign(router, { close: async () => {
-    await Promise.all([...sessions.values()].map(async ({ transport, cleanup }) => {
-      await transport.close();
-      await cleanup();
-    }));
-  } });
+  return Object.assign(router, {
+    sendResourceListChanged: async () => {
+      await Promise.allSettled([...sessions.values()].map(async ({ server }) => {
+        try { await server.server.sendResourceListChanged(); }
+        catch { /* 单个会话断开或未建立独立通知流时忽略，避免影响其余会话。 */ }
+      }));
+    },
+    close: async () => {
+      await Promise.all([...sessions.values()].map(async ({ transport, cleanup }) => {
+        await transport.close();
+        await cleanup();
+      }));
+    },
+  });
 }

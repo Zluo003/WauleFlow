@@ -117,6 +117,11 @@ export async function uninstall(name: string) {
   const marketIdentifiers = { ...conf.get("pluginMarketIdentifiers", {}) };
   delete marketIdentifiers[`skill:${name}`];
   conf.set("pluginMarketIdentifiers", marketIdentifiers);
+  const officialSkills = { ...conf.get("officialSkills", {}) };
+  if (Object.hasOwn(officialSkills, name)) {
+    delete officialSkills[name];
+    conf.set("officialSkills", officialSkills);
+  }
 }
 
 export async function locate(name: string, path?: string) {

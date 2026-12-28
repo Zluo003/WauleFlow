@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { loadSkills, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { SkillContext, SkillInstallRequest, SkillInstallResult, SkillLocation, SkillPatchEdit, SkillPatchResult, SkillScope } from "@wauleflow/tools-scaffold/runtime";
 import conf from "@/utils/conf";
+import { notifyMcpResourcesChanged } from "@/utils/mcp/runtime";
 import { decodeText, downloadSkillSource, recordInstalledAt, skillArchive, skillPath, skillZip } from "@/utils/plugins/install";
 import { directory, isBuiltin, isEnabled, isSafeSegment, maxBytes } from "@/utils/skills/files";
 import { isWithin, lockWorkspaceFiles, resolveWorkspacePath, writeWorkspaceFile } from "@/utils/workspace/files";
@@ -305,6 +306,7 @@ export function createSkillContext(cwd: string): SkillContext {
         recordInstalledAt("skill", request.name);
         enableSkill(request.name);
       }
+      if (document.scope === "global") notifyMcpResourcesChanged();
       return document;
     } finally { release(); }
   }
@@ -351,6 +353,7 @@ export function createSkillContext(cwd: string): SkillContext {
       }
       signal?.throwIfAborted();
       await writeWorkspaceFile(target, current, false);
+      if (document.scope === "global") notifyMcpResourcesChanged();
       return { ...document, appliedEdits: request.edits.length, totalLines: current.split("\n").length };
     } finally { release(); }
   }
@@ -465,6 +468,7 @@ export function createSkillContext(cwd: string): SkillContext {
 
       recordInstalledAt("skill", targetName);
       enableSkill(targetName);
+      notifyMcpResourcesChanged();
       const installedFiles = [...stagedFiles.keys()].sort((left, right) => left === "SKILL.md" ? -1 : right === "SKILL.md" ? 1 : left.localeCompare(right));
       const allLines = normalized.content.split("\n");
       const totalLines = allLines.length;

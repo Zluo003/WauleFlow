@@ -1,10 +1,10 @@
 import { resolveRequestLocale, runWithLocale, t, translateError } from "@/lib/i18n";
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { mkdir, readdir, readFile, realpath, stat } from "@wauleflow/file";
 import { z } from "zod";
-import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { CanvasContext } from "@wauleflow/tools-scaffold/runtime";
 import { canvasOperations } from "@wauleflow/tool-canvas/runtime";
 import type { McpTool, McpToolContext } from "@wauleflow/mcp";
@@ -16,6 +16,8 @@ import { browserRuntime } from "@/utils/browser";
 import { sharedMediaToolSpecs } from "@/utils/media/agentTools";
 import { callControl, getConnection, listConnections } from "@/utils/mcp/control";
 import { appOperations, runAppOperation } from "@/utils/mcp/operations";
+import { listEnabledGlobalSkills } from "@/utils/mcp/resources";
+import * as skillFile from "@/utils/skills/files";
 import { listNodeServerTools, loadNodeServerTool } from "@/utils/plugins/nodes";
 import { listTools, loadTool, validateToolConfig } from "@/utils/plugins/tools";
 import { isWithin, lockWorkspaceFiles, mkdirWorkspaceDirectory, protectWorkspaceRoot, removeWorkspaceFile, renameWorkspaceFile, resolveWorkspacePath, writeWorkspaceFile } from "@/utils/workspace/files";
@@ -389,6 +391,14 @@ async function loadPluginToolForExecution(
 }
 
 const getAppStateInputSchema = { type: "object", properties: {}, additionalProperties: false };
+const readSkillMaxInlineBytes = 200 * 1024;
+const readSkillSchema = z.strictObject({
+  name: z.string().trim().min(1).max(1024),
+  path: z.string().trim().min(1).max(1024).optional(),
+  offset: z.number().int().min(1).optional(),
+  limit: z.number().int().min(1).max(2000).optional(),
+});
+const readSkillJsonSchema = z.toJSONSchema(readSkillSchema, jsonSchemaOptions) as Record<string, unknown>;
 
 function prepareGetAppStateArgs(input: unknown): Record<string, unknown> {
   if (input === null || input === undefined || (typeof input === "string" && !input.trim())) return {};
@@ -403,19 +413,152 @@ function prepareGetAppStateArgs(input: unknown): Record<string, unknown> {
   return sanitizeToolArguments(unwrapped, getAppStateInputSchema) as Record<string, unknown>;
 }
 
+function prepareReadSkillArgs(input: unknown): unknown {
+  if (input === null || input === undefined || (typeof input === "string" && !input.trim())) return {};
+  let candidate: unknown = parseJsonObjectIfNeeded(input) ?? input;
+  if (isPlainObject(candidate) && !("name" in candidate) && "args" in candidate) {
+    const inner = parseJsonObjectIfNeeded(candidate.args) ?? candidate.args;
+    if (isPlainObject(inner)) candidate = inner;
+  }
+  const unwrapped = unwrapToolArgumentsEnvelope(candidate, "readSkill", readSkillJsonSchema);
+  const sanitized = sanitizeToolArguments(unwrapped, readSkillJsonSchema);
+  if (!isPlainObject(sanitized)) return sanitized;
+  const cleaned: Record<string, unknown> = { ...sanitized };
+  if (typeof cleaned.path === "string") {
+    const trimmed = cleaned.path.trim();
+    if (!trimmed || placeholderTextPattern.test(trimmed)) delete cleaned.path;
+    else cleaned.path = trimmed;
+  }
+  if (typeof cleaned.offset === "number" && cleaned.offset <= 0) delete cleaned.offset;
+  if (typeof cleaned.limit === "number" && cleaned.limit <= 0) delete cleaned.limit;
+  return cleaned;
+}
+
+function sliceLinesWithinBytes(lines: string[], startIndex: number, endIndexExclusive: number, maxBytes: number) {
+  const kept: string[] = [];
+  let usedBytes = 0;
+  for (let index = startIndex; index < endIndexExclusive; index++) {
+    const line = lines[index]!;
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    const extra = kept.length > 0 ? 1 + lineBytes : lineBytes;
+    if (kept.length > 0 && usedBytes + extra > maxBytes) {
+      return { content: kept.join("\n"), endLine: startIndex + kept.length, truncatedByBytes: true };
+    }
+    if (kept.length === 0 && lineBytes > maxBytes) {
+      const sliced = Buffer.from(line, "utf8").subarray(0, maxBytes).toString("utf8");
+      return { content: sliced, endLine: startIndex + 1, truncatedByBytes: true };
+    }
+    kept.push(line);
+    usedBytes += extra;
+  }
+  return { content: kept.join("\n"), endLine: startIndex + kept.length, truncatedByBytes: false };
+}
+
 export async function getMcpTools(): Promise<McpTool[]> {
   const authorizationSignal = authorizationController.signal;
   const pluginErrors: string[] = [];
   const tools: McpTool[] = [{
     name: "getAppState",
-    description: t`列出连接的 WauleFlow 页面及其 connectionId、工作目录、当前画布、已加载画布 canvasIds、项目列表和节点能力。控制多个页面时用 target.connectionId 明确操作对象；画布工具通过 canvasId 指定目标，可并行操作不同画布且不切换界面。服务端工作区工具可显式指定 target.directory。`,
+    description: t`列出连接的 WauleFlow 页面及其 connectionId、工作目录、当前画布、已加载画布 canvasIds、项目列表、节点能力以及当前已启用的全局技能列表 enabledSkills（含 name、description、uri、source、version）。控制多个页面时用 target.connectionId 明确操作对象；画布工具通过 canvasId 指定目标，可并行操作不同画布且不切换界面。服务端工作区工具可显式指定 target.directory。`,
     inputSchema: getAppStateInputSchema,
     prepareArguments: prepareGetAppStateArgs,
-    async execute() {
+    async execute(_input, signal) {
       const workspaceRoot = resolve(dirname(conf.path), "workspaces");
       await mkdir(workspaceRoot, { recursive: true });
+      const enabledSkills = await listEnabledGlobalSkills(signal).catch(() => []);
       const pluginError = pluginErrors.length ? pluginErrors.join("；") : undefined;
-      return { connections: listConnections(), workspaceRoot, ...(pluginError ? { pluginError } : {}) };
+      return { connections: listConnections(), workspaceRoot, enabledSkills, ...(pluginError ? { pluginError } : {}) };
+    },
+  }, {
+    name: "readSkill",
+    description: "按名称只读获取已启用全局技能的 SKILL.md 或指定附属资料文本，无需工作目录（target.directory）。支持 offset/limit 按行分段读取；未传分页参数且单文件超过 200KB 时自动返回前 200KB 并给出分段提示。",
+    inputSchema: readSkillJsonSchema,
+    prepareArguments: prepareReadSkillArgs,
+    async execute(input, signal) {
+      const args = parseMcpInput("readSkill", readSkillSchema, input);
+      if (!skillFile.isEnabled(args.name)) {
+        throw new Error(t`技能“${args.name}”已禁用，请在 WauleFlow 设置中启用`);
+      }
+      const { mainPath, files } = await skillFile.list(args.name);
+      const { target: mainTarget } = await skillFile.locate(args.name);
+      const skillsDir = skillFile.directory();
+      const topDir = relative(skillsDir, mainTarget).split(sep)[0] ?? "";
+      const builtin = skillFile.isBuiltin(topDir) || skillFile.isBuiltin(args.name);
+      let metadata: Record<string, unknown> = {};
+      try {
+        const mainText = await readFile(mainTarget, { encoding: "utf8", signal });
+        const { frontmatter } = parseFrontmatter(mainText);
+        if (frontmatter.metadata && typeof frontmatter.metadata === "object" && !Array.isArray(frontmatter.metadata)) {
+          metadata = frontmatter.metadata as Record<string, unknown>;
+        }
+      } catch (error) {
+        if (signal.aborted) throw error;
+      }
+      if (skillFile.isHiddenBuiltin(args.name, metadata, builtin)) {
+        throw new Error(t`技能“${args.name}”不存在`);
+      }
+
+      const requestedPath = args.path ?? mainPath;
+      const isMain = requestedPath === mainPath || requestedPath === "SKILL.md" && mainPath === "SKILL.md";
+      if (!isMain && !files.includes(requestedPath)) {
+        throw new Error(`技能“${args.name}”中不存在文件“${requestedPath}”，可用文件：${files.join("、")}`);
+      }
+      const { target } = await skillFile.locate(args.name, isMain ? undefined : requestedPath);
+      const bytes = await readFile(target, { signal });
+      if (bytes.byteLength > skillFile.maxBytes) throw new Error("技能文件不能超过 20 MB");
+      if (bytes.includes(0)) throw new Error("该附属资料为二进制文件，请使用 resources/read 按 URI 读取");
+      let rawText: string;
+      try {
+        rawText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new Error("该附属资料不是有效的 UTF-8 文本，请使用 resources/read 按 URI 读取");
+      }
+
+      const normalized = rawText.replace(/\r\n?/g, "\n");
+      const lines = normalized.split("\n");
+      const totalLines = lines.length;
+      const hasRange = args.offset !== undefined || args.limit !== undefined;
+      if (hasRange) {
+        const startLine = Math.min(Math.max(1, args.offset ?? 1), Math.max(1, totalLines));
+        const requestedEnd = Math.min(totalLines, startLine + (args.limit ?? 200) - 1);
+        const sliced = sliceLinesWithinBytes(lines, startLine - 1, requestedEnd, readSkillMaxInlineBytes);
+        const truncated = startLine > 1 || sliced.endLine < totalLines || sliced.truncatedByBytes;
+        return {
+          name: args.name,
+          path: isMain ? mainPath : requestedPath,
+          content: sliced.content,
+          totalLines,
+          startLine,
+          endLine: sliced.endLine,
+          truncated,
+          ...(isMain ? { files } : {}),
+          ...(sliced.truncatedByBytes ? { hint: "单段内容超过 200KB，已截断；请调小 limit 或继续传入更大 offset 分段读取，亦可使用 skillOperator 分段读取" } : {}),
+        };
+      }
+
+      if (Buffer.byteLength(normalized, "utf8") <= readSkillMaxInlineBytes) {
+        return {
+          name: args.name,
+          path: isMain ? mainPath : requestedPath,
+          content: normalized,
+          totalLines,
+          truncated: false,
+          ...(isMain ? { files } : {}),
+        };
+      }
+
+      const preview = sliceLinesWithinBytes(lines, 0, totalLines, readSkillMaxInlineBytes);
+      return {
+        name: args.name,
+        path: isMain ? mainPath : requestedPath,
+        content: preview.content,
+        totalLines,
+        startLine: 1,
+        endLine: preview.endLine,
+        truncated: true,
+        ...(isMain ? { files } : {}),
+        hint: "技能内容超过 200KB，已返回前段内容；请传入 offset/limit 继续分段读取，或使用 skillOperator 分段读取",
+      };
     },
   }];
 

@@ -90,17 +90,25 @@ export async function createApp({
 
   const router = await import("@/router");
   router.default(app);
-  const [{ createMcpRouter }, { getMcpTools, runInMcpRequest }, { authorizeMcp }, { skillResources }] = await Promise.all([
+  const [{ createMcpRouter }, { getMcpTools, runInMcpRequest }, { authorizeMcp }, { buildMcpInstructions, skillResources }, { registerMcpResourceNotifier }, { startOfficialSkillsAutoUpdater }] = await Promise.all([
     import("@wauleflow/mcp"),
     import("@/utils/mcp/tools"),
     import("@/utils/mcp/control"),
     import("@/utils/mcp/resources"),
+    import("@/utils/mcp/runtime"),
+    import("@/utils/skills/official"),
   ]);
-  app.use("/mcp", createMcpRouter({ getTools: getMcpTools, authorize: authorizeMcp, resources: skillResources,
+  const mcpRouter = createMcpRouter({
+    getTools: getMcpTools,
+    authorize: authorizeMcp,
+    getInstructions: buildMcpInstructions,
+    resources: skillResources,
     runInRequest: runInMcpRequest,
     translate: translateMessage,
     translateError,
-  }));
+  });
+  registerMcpResourceNotifier(mcpRouter.sendResourceListChanged);
+  app.use("/mcp", mcpRouter);
   const { createA2aRouter } = await import("@/agent/a2a");
   app.use("/a2a", createA2aRouter());
   app.use(express.static(webRoot));
@@ -116,6 +124,7 @@ export async function createApp({
 
   const { initializePeerSyncRuntime } = await import("@/utils/peerSync");
   void initializePeerSyncRuntime().catch(error => console.warn("初始化协作引擎失败：", error));
+  startOfficialSkillsAutoUpdater();
   configureModelRunners(resolveModelRunner);
   return app;
 }

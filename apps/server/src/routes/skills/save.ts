@@ -34,6 +34,7 @@ export default router.put("/", validateFields({
       }
     }
     await u.workspaceFile.writeWorkspaceFile(target, content);
+    u.mcpRuntime.notifyMcpResourcesChanged();
     res.json(success(null, "已保存"));
   } finally { release(); }
 });

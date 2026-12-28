@@ -12,6 +12,16 @@ import { closeMcpServers } from "@/utils/mcp/servers";
 
 let runtime: { app: Express; appOrigin: string; requestHeaders: Record<string, string>; server?: Server; sockets?: Set<Socket>; url?: string; port?: number; preferredPort?: number; file?: string; command: string; entry: string; error?: { cause: unknown; keepAddress: boolean } } | undefined;
 let reloadQueue = Promise.resolve();
+let resourceListNotifier: (() => Promise<void>) | undefined;
+
+export function registerMcpResourceNotifier(notifier: () => Promise<void>) {
+  resourceListNotifier = notifier;
+}
+
+export function notifyMcpResourcesChanged() {
+  if (!resourceListNotifier) return;
+  void resourceListNotifier().catch(error => console.warn("通知 MCP 资源列表变更失败：", error));
+}
 
 function removeRuntime(file?: string) {
   if (!file) return;

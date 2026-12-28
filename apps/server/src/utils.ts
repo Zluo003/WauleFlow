@@ -31,6 +31,7 @@ import * as workspaceFile from "@/utils/workspace/files";
 import * as workspaceDownload from "@/utils/workspace/download";
 import * as chatImages from "@/utils/workspace/chatImages";
 import * as skillFile from "@/utils/skills/files";
+import * as officialSkills from "@/utils/skills/official";
 import * as mcpControl from "@/utils/mcp/control";
 import * as mcpRuntime from "@/utils/mcp/runtime";
 import * as mcpServers from "@/utils/mcp/servers";
@@ -85,6 +86,7 @@ export default {
   workspaceDownload,
   chatImages,
   skillFile,
+  officialSkills,
   mcpControl,
   mcpRuntime,
   mcpServers,

@@ -58,12 +58,14 @@ async function main() {
     await client.close();
     throw new Error("目标服务未提供 MCP 工具");
   }
+  let activeServer: McpServer | undefined;
   const bridge = serveStdio(() => {
     const resources = client.getServerCapabilities()?.resources;
     const server = new McpServer({ name: "wauleflow", version: "0.0.0" }, {
-      capabilities: { tools: { listChanged: false }, ...(resources ? { resources: { subscribe: false, listChanged: false } } : {}) },
+      capabilities: { tools: { listChanged: false }, ...(resources ? { resources: { subscribe: false, listChanged: true } } : {}) },
       instructions: client.getInstructions(),
     });
+    activeServer = server;
     server.server.setRequestHandler("tools/list", (request, context) => client.listTools(request.params, { signal: context.mcpReq.signal, cacheMode: "refresh" }));
     server.server.setRequestHandler("tools/call", (request, context) => client.callTool(request.params, { signal: context.mcpReq.signal, timeout: 30 * 60_000 }));
     if (resources) {
@@ -73,6 +75,11 @@ async function main() {
     }
     return server;
   }, { onerror: error => console.error(error.message) });
+  client.setNotificationHandler("notifications/resources/list_changed", async () => {
+    if (!activeServer) return;
+    try { await activeServer.server.sendResourceListChanged(); }
+    catch { /* stdio 客户端已断开时忽略转发异常。 */ }
+  });
   const close = async () => {
     await bridge.close();
     await transport.terminateSession().catch(error => console.error(error instanceof Error ? error.message : String(error)));

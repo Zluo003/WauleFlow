@@ -6,6 +6,7 @@ import { crc32, inflateRawSync } from "node:zlib";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { PluginInstallType } from "@/types/desktop";
 import conf from "@/utils/conf";
+import { notifyMcpResourcesChanged } from "@/utils/mcp/runtime";
 import { notifyModelCatalogChange } from "@/utils/localModel/events";
 import { parseTool, toolsDirectory } from "@/utils/plugins/tools";
 import { parseNodeModels, parseNodeServerTool } from "@/utils/plugins/nodes";
@@ -461,6 +462,7 @@ export async function installSkill(fileName: string, bytes: Uint8Array, force = 
       throw error;
     }
     recordInstalledAt("skill", name);
+    notifyMcpResourcesChanged();
     return { name };
   } finally {
     try {

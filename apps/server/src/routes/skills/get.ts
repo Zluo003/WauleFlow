@@ -24,6 +24,7 @@ export default router.get("/", async (req, res) => {
     }
     const builtin = req.app.locals.builtinPlugins.skill.has(relative(skillsDirectory, skill.filePath).split(sep)[0]);
     if (u.skillFile.isHiddenBuiltin(skill.name, metadata, builtin)) return null;
+    const official = await u.officialSkills.getLocalSkillOfficialInfo(skill.name, skill.filePath, builtin);
     return {
       name: skill.name,
       marketIdentifiers: u.pluginInstall.getMarketIdentifiers("skill", skill.name),
@@ -35,6 +36,7 @@ export default router.get("/", async (req, res) => {
       author: typeof metadata.author === "string" ? metadata.author : "",
       github,
       enabled: u.skillFile.isEnabled(skill.name),
+      ...(official ? { official } : {}),
     };
   }));
   const visibleItems = items.filter((item): item is NonNullable<typeof item> => item !== null);

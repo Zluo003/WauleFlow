@@ -10,6 +10,7 @@ export default Router().delete("/", validateFields({ name: z.string().trim().min
   const release = u.workspaceFile.lockWorkspaceFiles([u.skillFile.directory()]);
   try {
     await u.skillFile.uninstall(name);
+    u.mcpRuntime.notifyMcpResourcesChanged();
     res.json(success({ name }, "技能已删除"));
   } finally { release(); }
 });
