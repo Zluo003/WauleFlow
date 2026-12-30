@@ -94,6 +94,7 @@ export async function readReference(
 
 type CloudQuoteResponse = {
   currency?: string;
+  billing_mode?: string;
   estimated_cost?: number;
   hold_amount?: number;
   pricing_rule?: string;
@@ -870,9 +871,14 @@ export async function getMediaPrice(
     if (typeof raw.estimated_cost !== "number" || !Number.isFinite(raw.estimated_cost)) return null;
     const rounded = Math.round(raw.estimated_cost * 10000) / 10000;
     const fixed2 = rounded.toFixed(2);
-    const formattedPrice = Math.abs(rounded - Number(fixed2)) < 1e-6
+    const basePrice = Math.abs(rounded - Number(fixed2)) < 1e-6
       ? `¥${fixed2}`
       : `¥${rounded.toFixed(4).replace(/0+$/, "")}`;
+    const isVideoPerRequest = mediaType === "video" && (
+      raw.billing_mode === "per_request"
+      || (!raw.billing_mode && typeof raw.pricing_rule === "string" && raw.pricing_rule.includes("按次计费"))
+    );
+    const formattedPrice = isVideoPerRequest ? `${basePrice}/次` : basePrice;
     return {
       price: formattedPrice,
       tips: raw.pricing_rule || "预估费用，以任务实际结算为准",

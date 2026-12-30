@@ -17,9 +17,9 @@ export function sumMediaPrices(prices: readonly (NodeMediaPrice | null)[]): Node
   const formattedTotal = Math.abs(totalAmount - Number(fixed2)) < 1e-6
     ? fixed2
     : totalAmount.toFixed(digits).replace(/0+$/, "");
-  // ACT: 合计沿用第一项的币种和前缀写法，只替换金额；各项明细放进提示。
+  // ACT: 合计沿用第一项的币种和前缀写法，只替换金额（并去掉单次后缀）；各项明细放进提示。
   return {
-    price: prices[0]!.price.replace(/\d[\d,]*(?:\.\d+)?/, formattedTotal),
+    price: prices[0]!.price.replace(/\/次$/, "").replace(/\d[\d,]*(?:\.\d+)?/, formattedTotal),
     tips: prices.map((price, index) => `任务 ${index + 1}：${price!.price}`).join("\n"),
     totalAmount,
   };
