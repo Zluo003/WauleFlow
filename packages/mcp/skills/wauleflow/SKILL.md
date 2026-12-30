@@ -100,7 +100,8 @@ description: 通过 WauleFlow MCP 操作工作区、多画布、全部 9 类画�
       - `seedance-2.6-flash`：支持 `480p`/`720p`/`1080p`（`480p` 为独立清晰度档位，非样片模式）、时长 `4–30` 秒整数、6 种比例（不含 `adaptive`）、最多 `10` 图 / `5` 视频 / `5` 音频且总计 ≤ `20` 参考；未传 `resolution` 时云端默认 `720p`。
       - `kling-4.5-preview`（Kling 4.5 Preview 官方）：支持 `1080p` 正片及 `other: { draft: true }` + `480p` 样片→`1080p` 一键转正、时长 `4–45` 秒整数、6 种比例（`16:9`/`4:3`/`1:1`/`3:4`/`9:16`/`21:9`，不含 `adaptive`）、支持文生、首帧/首尾帧与 **1–9 张多图参考（`images`，正片与样片均可用，与首尾帧互斥，不支持音视频参考，提示词用 `{{ref 1}}` 或 `@图片1` 按序指代）**。
       - `kling-4.5-preview-eco`（Kling 4.5 Preview 特价）：支持 `480p`/`1080p`（独立分辨率档位，**`supportsDraftMode: false`**，不支持样片模式与 480p 转 1080p 转正，亦不传 `draft`/`watermark`）、时长 `4–45` 秒整数、6 种比例（`16:9`/`4:3`/`1:1`/`3:4`/`9:16`/`21:9`）、仅文生与首帧/首尾帧（不支持多图或音视频参考）；计费方式（按秒/按次）以网关实时 `getMediaPrice` 为准。
-      - `happywan-eco`（HappyWan 特价）：能力对齐官方 `happywan`，支持 `480p`/`720p`/`1080p`、时长 `4–45` 秒整数、标准 6 种比例与 `adaptive`、文生/首尾帧、最多 `50` 图/`10` 视频/`10` 音频多模态参考及编辑/延长；计费方式（按秒/按次）以网关实时 `getMediaPrice` 为准。
+      - `happywan-eco`（HappyWan 特价）与 `happywan-prime-eco`（HappyWan Prime 特价）：能力分别对齐官方 `happywan` / `happywan-prime`，支持 `480p`/`720p`/`1080p`、时长 `4–45` 秒整数、标准 6 种比例与 `adaptive`、文生/首尾帧、最多 `50` 图/`10` 视频/`10` 音频多模态参考及编辑/延长；计费方式（按秒/按次）以网关实时 `getMediaPrice` 为准。
+      - `seedance-2.6-eco`（Seedance 2.6 特价）与 `seedance-2.6-flash-eco`（Seedance 2.6 Flash 特价）：能力分别对齐官方 `seedance-2.6`（`720p`/`1080p`/`4K`、4–30 秒、最多 `30` 图/`10` 视频/`10` 音频总上限 `50`）与 `seedance-2.6-flash`（`480p`/`720p`/`1080p`、4–30 秒、最多 `10` 图/`5` 视频/`5` 音频总上限 `20`），支持文生/首尾帧/多模态参考及编辑/延长；计费方式（按秒/按次）以网关实时 `getMediaPrice` 为准。
       - `magi-2.5-eco`（Magi-2.5 特价）：原生仅支持 `1080p`、时长 `4–30` 秒整数、标准 6 种比例与 `adaptive`、原声人脸同步、最多 `50` 图/`10` 视频/`10` 音频（总上限 `70`）多模态参考及编辑/延长；计费方式（按秒/按次）以网关实时 `getMediaPrice` 为准。
     - **`suno-v6` 与 `suno-v6.1` AI 音乐与歌曲生成约定**：
       - 仅支持 `suno-v6` / `suno-v6.1`（不支持 wild/mini、`max_mode`、`custom_model_id`、`persona_id` 或 `auto_lyrics`），按次计费，**不可传入**参考图片/视频/音频。
