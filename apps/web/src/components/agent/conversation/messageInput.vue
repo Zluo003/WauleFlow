@@ -531,9 +531,45 @@ watch(senderElement, (element, _previous, onCleanup) => {
   window.addEventListener("dragend", resetAttachmentDrag, true);
   window.addEventListener("drop", resetAttachmentDrag, true);
   window.addEventListener("blur", resetAttachmentDrag);
-  const updateCursor = (event: Event) => { if (!(event instanceof KeyboardEvent) || event.key !== "Escape") updateMentionQuery(); };
+  let composing = false;
+  let compositionPendingSync = false;
+  const onCompositionStart = () => {
+    composing = true;
+    compositionPendingSync = false;
+  };
+  // ACT: XSender 1.4.6 在 keydown 将 keyCode === 229 误判为 isComposition=true；
+  // 中文输入法下直接上屏 @ 或 / 不会触发 compositionstart/compositionend，导致 isComposition 卡死。
+  const onInputCapture = (event: Event) => {
+    const inputEvent = event as InputEvent;
+    const isComposingNow = composing || inputEvent.inputType === "insertCompositionText";
+    if (isComposingNow) {
+      compositionPendingSync = true;
+      return;
+    }
+    compositionPendingSync = false;
+    if (instance.chatEditor.isComposition) instance.chatEditor.isComposition = false;
+  };
+  const onCompositionEnd = () => {
+    composing = false;
+    instance.chatEditor.isComposition = false;
+    queueMicrotask(() => {
+      if (sender !== instance || !editor.isConnected || composing || !compositionPendingSync) return;
+      compositionPendingSync = false;
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    updateMentionQuery();
+  };
+  const updateCursor = (event: Event) => {
+    if (event instanceof KeyboardEvent) {
+      if (!composing && !event.isComposing && instance.chatEditor.isComposition) instance.chatEditor.isComposition = false;
+      if (event.key === "Escape") return;
+    }
+    updateMentionQuery();
+  };
+  editor.addEventListener("compositionstart", onCompositionStart, true);
+  editor.addEventListener("input", onInputCapture, true);
   editor.addEventListener("keyup", updateCursor);
-  editor.addEventListener("compositionend", updateCursor);
+  editor.addEventListener("compositionend", onCompositionEnd);
   onCleanup(() => {
     cancelVoiceInput();
     draftMentionTargets.value = [];
@@ -544,8 +580,10 @@ watch(senderElement, (element, _previous, onCleanup) => {
     window.removeEventListener("drop", resetAttachmentDrag, true);
     window.removeEventListener("blur", resetAttachmentDrag);
     resetAttachmentDrag();
+    editor.removeEventListener("compositionstart", onCompositionStart, true);
+    editor.removeEventListener("input", onInputCapture, true);
     editor.removeEventListener("keyup", updateCursor);
-    editor.removeEventListener("compositionend", updateCursor);
+    editor.removeEventListener("compositionend", onCompositionEnd);
     // ACT: XSender 1.4.6 的排队聚焦不会随 destroy 取消；保留回调所需字段，库修复后可恢复直接销毁。
     Object.assign(instance.chatEditor, { focusFirst: () => {}, focusLast: () => {}, focusMark: () => {}, cursorView: () => {} });
     for (const line of instance.chatEditor.NODES) for (const tag of line.children) {

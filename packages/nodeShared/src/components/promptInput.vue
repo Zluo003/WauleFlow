@@ -358,9 +358,43 @@ watch(senderElement, (element, _previous, onCleanup) => {
   editor.addEventListener("copy", copyText);
   editor.addEventListener("cut", copyText);
   const updateMentionCursor = (event: KeyboardEvent | MouseEvent) => {
-    if (event instanceof KeyboardEvent && ["Escape", "Enter", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    if (event instanceof KeyboardEvent) {
+      if (!composing && !event.isComposing && instance.chatEditor.isComposition) instance.chatEditor.isComposition = false;
+      if (["Escape", "Enter", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    }
     void instance.nextTick(() => { if (sender === instance) updateMentionMenu(); });
   };
+  let composing = false;
+  let compositionPendingSync = false;
+  const onCompositionStart = () => {
+    composing = true;
+    compositionPendingSync = false;
+  };
+  // ACT: XSender 1.4.6 在 keydown 将 keyCode === 229 误判为 isComposition=true；
+  // 中文输入法下直接上屏 @ 等字符不会触发 compositionstart/compositionend，导致 isComposition 卡死并阻断菜单。
+  // 在 XSender 处理 input 前按真实组字状态复位，并在 WebKit compositionend 后补齐未执行的节点同步。
+  const onInputCapture = (event: Event) => {
+    const inputEvent = event as InputEvent;
+    const isComposingNow = composing || inputEvent.inputType === "insertCompositionText";
+    if (isComposingNow) {
+      compositionPendingSync = true;
+      return;
+    }
+    compositionPendingSync = false;
+    if (instance.chatEditor.isComposition) instance.chatEditor.isComposition = false;
+  };
+  const onCompositionEnd = () => {
+    composing = false;
+    instance.chatEditor.isComposition = false;
+    queueMicrotask(() => {
+      if (sender !== instance || !editor.isConnected || composing || !compositionPendingSync) return;
+      compositionPendingSync = false;
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  editor.addEventListener("compositionstart", onCompositionStart, true);
+  editor.addEventListener("input", onInputCapture, true);
+  editor.addEventListener("compositionend", onCompositionEnd);
   editor.addEventListener("keyup", updateMentionCursor);
   editor.addEventListener("click", updateMentionCursor);
   const selectReference = (event: MouseEvent) => {
@@ -388,6 +422,9 @@ watch(senderElement, (element, _previous, onCleanup) => {
     closeMentionMenu();
     editor.removeEventListener("copy", copyText);
     editor.removeEventListener("cut", copyText);
+    editor.removeEventListener("compositionstart", onCompositionStart, true);
+    editor.removeEventListener("input", onInputCapture, true);
+    editor.removeEventListener("compositionend", onCompositionEnd);
     editor.removeEventListener("keyup", updateMentionCursor);
     editor.removeEventListener("click", updateMentionCursor);
     document.removeEventListener("pointerdown", closeOutside, true);
