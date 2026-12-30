@@ -46,6 +46,11 @@ export interface AccountSessionProfile {
   pendingInvitationsCount: number;
 }
 
+export interface ClientHelpLink {
+  title: string;
+  url: string;
+}
+
 export interface PublicAuthSettings {
   registrationEnabled?: boolean;
   emailVerifyEnabled?: boolean;
@@ -67,6 +72,8 @@ export interface PublicAuthSettings {
   paymentEnabled?: boolean;
   subscriptionEnabled?: boolean;
   siteName?: string;
+  docUrl?: string;
+  clientHelpLinks?: ClientHelpLink[];
 }
 
 export interface CheckoutMethod {
@@ -331,6 +338,27 @@ export const sessionLoading = ref(false);
 export const sessionError = ref("");
 export const reloginVisible = ref(false);
 export const sessionRevision = ref(0);
+export const publicSettings = ref<PublicAuthSettings | null>(null);
+
+function normalizeClientHelpLinks(raw: unknown): ClientHelpLink[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(item => {
+    if (!item || typeof item !== "object") return [];
+    const record = item as { title?: unknown; url?: unknown };
+    const title = typeof record.title === "string" ? record.title.trim() : "";
+    const url = typeof record.url === "string" ? record.url.trim() : "";
+    if (!title || !url) return [];
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return [];
+    } catch {
+      return [];
+    }
+    return [{ title, url }];
+  });
+}
+
+export const clientHelpLinks = computed<ClientHelpLink[]>(() => normalizeClientHelpLinks(publicSettings.value?.clientHelpLinks));
 
 export const isLoggedIn = computed(() => accountSession.value.loggedIn);
 export const accountType = computed<AccountType>(() => accountSession.value.accountType);
@@ -409,6 +437,39 @@ export async function loadAccountSession(force = false, signal?: AbortSignal): P
 
 export async function refreshAccountSession(signal?: AbortSignal) {
   return loadAccountSession(true, signal);
+}
+
+let publicSettingsFetchedAt = 0;
+let inFlightPublicSettings: Promise<PublicAuthSettings | null> | undefined;
+
+export async function loadPublicSettings(force = false, signal?: AbortSignal): Promise<PublicAuthSettings | null> {
+  if (!force && publicSettings.value && Date.now() - publicSettingsFetchedAt < 30_000) {
+    return publicSettings.value;
+  }
+  if (inFlightPublicSettings && !force) return inFlightPublicSettings;
+  let task!: Promise<PublicAuthSettings | null>;
+  task = (async () => {
+    try {
+      const result = await http<PublicAuthSettings>({
+        method: "GET",
+        url: "/api/channel/user/publicSettings",
+        signal,
+        skipAuthGuard: true,
+      });
+      if (result && typeof result === "object") {
+        publicSettings.value = result;
+        publicSettingsFetchedAt = Date.now();
+        return result;
+      }
+      return publicSettings.value;
+    } catch {
+      return publicSettings.value;
+    } finally {
+      if (inFlightPublicSettings === task) inFlightPublicSettings = undefined;
+    }
+  })();
+  inFlightPublicSettings = task;
+  return task;
 }
 
 export async function updateAccountProfile(patch: { username?: string; avatarUrl?: string }) {

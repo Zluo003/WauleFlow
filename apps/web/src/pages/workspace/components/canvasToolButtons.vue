@@ -27,7 +27,19 @@
             <el-button class="toolButton" text aria-label="帮助"><icon-help :size="18" /></el-button>
           </template>
           <div class="helpMenu">
-            <el-button text :icon="IconBook" @click="openGuide">快速上手提示</el-button>
+            <template v-if="clientHelpLinks.length">
+              <el-button
+                v-for="(item, index) in clientHelpLinks"
+                :key="`${item.url}-${index}`"
+                class="helpLinkButton"
+                text
+                :icon="IconBook"
+                @click="openHelpLink(item.url)">
+                <span class="helpLinkTitle">{{ item.title }}</span>
+                <icon-external-link :size="14" class="helpLinkExternal" aria-hidden="true" />
+              </el-button>
+            </template>
+            <el-button v-else text :icon="IconBook" @click="openGuide">快速上手提示</el-button>
           </div>
         </el-popover>
       </span>
@@ -45,8 +57,9 @@
 <script setup lang="ts">
 import { markMessages, translate } from "@wauleflow/i18n/vue";
 import { computed, ref, watch } from "vue";
-import { IconPointer, IconHandStop, IconMarquee2, IconPlus, IconSearch, IconFolders, IconHelp, IconBook } from "@tabler/icons-vue";
+import { IconPointer, IconHandStop, IconMarquee2, IconPlus, IconSearch, IconFolders, IconHelp, IconBook, IconExternalLink } from "@tabler/icons-vue";
 import { touchScreen } from "@/lib/platform";
+import { clientHelpLinks, loadPublicSettings } from "@/stores/accountSession";
 
 export type CanvasToolButton = "add" | "pointer" | "search" | "assets" | "help";
 export type CanvasPointerTool = "move" | "hand" | "select";
@@ -71,14 +84,26 @@ const hasHelp = computed(() => props.buttons.includes("help"));
 const helpVisible = ref(false);
 const guideVisible = ref(false);
 watch(hasHelp, visible => {
-  if (visible) return;
+  if (visible) {
+    void loadPublicSettings();
+    return;
+  }
   helpVisible.value = false;
   guideVisible.value = false;
+}, { immediate: true });
+watch(helpVisible, visible => {
+  if (visible) void loadPublicSettings(true);
 });
 
 function openGuide() {
   helpVisible.value = false;
   guideVisible.value = true;
+}
+
+function openHelpLink(url: string) {
+  helpVisible.value = false;
+  // Electrobun 原生主进程会拦截 window.open 并经 Utils.openExternal 拉起系统默认浏览器
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 </script>
 
@@ -113,6 +138,24 @@ function openGuide() {
   display: flex;
   flex-direction: column;
   gap: 4px;
+
+  .helpLinkButton.el-button {
+    justify-content: flex-start;
+    margin-left: 0;
+
+    .helpLinkTitle {
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .helpLinkExternal {
+      margin-left: 6px;
+      opacity: 0.65;
+      flex-shrink: 0;
+    }
+  }
 }
 
 .contactContent {

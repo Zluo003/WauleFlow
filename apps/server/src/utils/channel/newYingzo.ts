@@ -432,6 +432,21 @@ export class NewYingzoChannel extends LegacyChannel {
         };
       })
       : [];
+    const clientHelpLinks = Array.isArray(raw.client_help_links)
+      ? raw.client_help_links.flatMap(item => {
+        const row = asRecord(item);
+        const title = asString(row.title).trim();
+        const url = asString(row.url).trim();
+        if (!title || !url) return [];
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return [];
+        } catch {
+          return [];
+        }
+        return [{ title, url }];
+      })
+      : [];
     return {
       registrationEnabled: asBoolean(raw.registration_enabled, true),
       emailVerifyEnabled: asBoolean(raw.email_verify_enabled, true),
@@ -452,6 +467,8 @@ export class NewYingzoChannel extends LegacyChannel {
       siteName: asString(raw.site_name, "WauleFlow"),
       siteLogo: asString(raw.site_logo),
       siteSubtitle: asString(raw.site_subtitle),
+      docUrl: asString(raw.doc_url).trim(),
+      clientHelpLinks,
       apiBaseUrl: asString(raw.api_base_url, getCloudApiBaseUrl()),
       paymentEnabled: asBoolean(raw.payment_enabled, true),
       subscriptionEnabled: false,

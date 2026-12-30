@@ -395,6 +395,11 @@ export type LoginAgreementDocument = {
   content?: string;
 };
 
+export type ClientHelpLink = {
+  title: string;
+  url: string;
+};
+
 export type PublicAuthSettings = {
   registrationEnabled: boolean;
   emailVerifyEnabled: boolean;
@@ -415,6 +420,8 @@ export type PublicAuthSettings = {
   siteName: string;
   siteLogo: string;
   siteSubtitle: string;
+  docUrl: string;
+  clientHelpLinks: ClientHelpLink[];
   apiBaseUrl: string;
   paymentEnabled: boolean;
   subscriptionEnabled: boolean;
