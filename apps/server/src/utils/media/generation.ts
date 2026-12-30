@@ -211,6 +211,14 @@ function resolveVideoTaskType(rawOther: Record<string, unknown> | undefined): st
 
 const seedAudioModelId = "seed-audio-1.5";
 const kling45ModelId = "kling-4.5-preview";
+const kling45Aliases = new Set([
+  kling45ModelId,
+  "kling-4.5",
+  "kling-4-5-preview",
+  "kling_4_5_preview",
+  "kling4.5",
+  "kling4.5-preview",
+]);
 const kling45EcoModelId = "kling-4.5-preview-eco";
 const kling45EcoAliases = new Set([
   kling45EcoModelId,
@@ -229,8 +237,7 @@ function isSeedAudioModel(modelId: string): boolean {
 }
 
 function isKling45Model(modelId: string): boolean {
-  const normalized = modelId.trim().toLowerCase();
-  return normalized === kling45ModelId || normalized === "kling-4.5" || normalized === "kling-4-5-preview";
+  return kling45Aliases.has(modelId.trim().toLowerCase());
 }
 
 function isKling45EcoModel(modelId: string): boolean {
@@ -341,6 +348,9 @@ function validateKling45VideoRequest(request: MediaGenerationRequest): void {
     if (isDraft) {
       invalid("样片转正请求不能同时开启样片模式（draft）");
     }
+    if (request.firstFrame || request.lastFrame || request.images?.length || request.videos?.length || request.audios?.length) {
+      invalid("Kling 4.5 Preview 样片转正沿用源样片素材，不能传入首尾帧或参考图片/视频/音频");
+    }
     const res = (request.resolution ?? "").trim().toLowerCase();
     if (res && res !== "1080p") {
       invalid("Kling 4.5 Preview 样片转正仅支持 1080p 分辨率");
@@ -348,11 +358,23 @@ function validateKling45VideoRequest(request: MediaGenerationRequest): void {
     return;
   }
 
-  if (request.images?.length || request.videos?.length || request.audios?.length) {
-    invalid("Kling 4.5 Preview 仅支持首帧与首尾帧图片，不支持参考图、参考视频或参考音频");
+  const imageCount = request.images?.length ?? 0;
+  const hasFrameInput = Boolean(request.firstFrame || request.lastFrame);
+
+  if (request.videos?.length || request.audios?.length) {
+    invalid("Kling 4.5 Preview 支持首尾帧与最多 9 张参考图片，不支持参考视频或参考音频");
+  }
+  if (imageCount > 9) {
+    invalid("Kling 4.5 Preview 最多支持 9 张参考图片");
+  }
+  if (imageCount > 0 && hasFrameInput) {
+    invalid("Kling 4.5 Preview 多图参考与首尾帧互斥，不能同时传入");
   }
   if (request.lastFrame && !request.firstFrame) {
     invalid("使用尾帧时必须同时提供首帧图片");
+  }
+  if (countPromptChars(request.prompt) > 22000) {
+    invalid("Kling 4.5 Preview 提示词最长支持 22,000 个字符");
   }
   const res = (request.resolution ?? "").trim().toLowerCase();
   if (isDraft) {

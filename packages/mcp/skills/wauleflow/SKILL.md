@@ -98,6 +98,7 @@ description: 通过 WauleFlow MCP 操作工作区、多画布、全部 9 类画�
       - `muse-image-2.0`：仅支持 `2K` 尺寸档位与 7 种常用比例（**不含 `21:9`**），支持多图参考（上限以 `listModels` 的 `maxRefImages` 为准）。
       - `muse-video-2.0`：仅 `720p`、时长 `4–30` 秒整数；多参考上限 `20` 图 / `5` 视频 / `5` 音频且总计 ≤ `30`，与首尾帧（`firstFrame`/`lastFrame`）**互斥**；传入首尾帧时 `frameModeOmitsRatio: true`（不传 `ratio`，发往网关自动省略）。
       - `seedance-2.6-flash`：支持 `480p`/`720p`/`1080p`（`480p` 为独立清晰度档位，非样片模式）、时长 `4–30` 秒整数、6 种比例（不含 `adaptive`）、最多 `10` 图 / `5` 视频 / `5` 音频且总计 ≤ `20` 参考；未传 `resolution` 时云端默认 `720p`。
+      - `kling-4.5-preview`（Kling 4.5 Preview 官方）：支持 `1080p` 正片及 `other: { draft: true }` + `480p` 样片→`1080p` 一键转正、时长 `4–45` 秒整数、6 种比例（`16:9`/`4:3`/`1:1`/`3:4`/`9:16`/`21:9`，不含 `adaptive`）、支持文生、首帧/首尾帧与 **1–9 张多图参考（`images`，正片与样片均可用，与首尾帧互斥，不支持音视频参考，提示词用 `{{ref 1}}` 或 `@图片1` 按序指代）**。
       - `kling-4.5-preview-eco`（Kling 4.5 Preview 特价）：支持 `480p`/`1080p`（独立分辨率档位，**`supportsDraftMode: false`**，不支持样片模式与 480p 转 1080p 转正，亦不传 `draft`/`watermark`）、时长 `4–45` 秒整数、6 种比例（`16:9`/`4:3`/`1:1`/`3:4`/`9:16`/`21:9`）、仅文生与首帧/首尾帧（不支持多图或音视频参考）。
     - **`suno-v6` 与 `suno-v6.1` AI 音乐与歌曲生成约定**：
       - 仅支持 `suno-v6` / `suno-v6.1`（不支持 wild/mini、`max_mode`、`custom_model_id`、`persona_id` 或 `auto_lyrics`），按次计费，**不可传入**参考图片/视频/音频。

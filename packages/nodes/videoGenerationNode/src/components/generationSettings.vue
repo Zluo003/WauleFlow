@@ -104,9 +104,13 @@ const filteredRules = computed(() => filterVideoRules(props.model?.rules));
 const modeLabels: Record<string, string> = {
   text: "文生视频", singleImage: "单图参考", startEndRequired: "首尾帧必填", endFrameOptional: "首尾帧", startFrameOptional: "首帧可选",
 };
+function formatArrayModeLabel(items: string[]) {
+  const hasNonImageReference = items.some(entry => /^(videoReference|audioReference):[1-9]\d*$/.test(entry));
+  return hasNonImageReference ? "混合参考" : "多图参考";
+}
 const modes = computed(() => (props.model?.mode ?? []).map(item => ({
   value: JSON.stringify(item),
-  label: Array.isArray(item) ? "混合参考" : modeLabels[item] ?? item,
+  label: Array.isArray(item) ? formatArrayModeLabel(item) : modeLabels[item] ?? item,
 })));
 const mappings = computed(() => props.model?.durationResolutionMap ?? []);
 const durations = computed(() => props.retake ? [] : [...new Set(mappings.value.flatMap(item => item.duration))].sort((a, b) => a - b));
